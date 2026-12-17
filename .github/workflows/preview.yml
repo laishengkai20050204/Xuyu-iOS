@@ -13,6 +13,9 @@ on:
       - '.github/workflows/preview.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: preview
   cancel-in-progress: true
@@ -107,8 +110,16 @@ jobs:
           done
           ls -lh
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: preview-shots
-          path: shots/
-          retention-days: 14
+      - name: Publish to preview branch
+        run: |
+          mkdir -p pub
+          cp shots/*.png pub/ 2>/dev/null || true
+          cp shots/*-small.mp4 pub/ 2>/dev/null || true
+          cd pub
+          echo "${GITHUB_SHA}" > COMMIT
+          git init -q -b preview
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "预览 ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" preview
