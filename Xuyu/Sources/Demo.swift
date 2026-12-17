@@ -34,35 +34,64 @@ enum Demo {
     static func sampleConversations() -> [Conversation] {
         let now = Date()
         func conv(_ title: String, _ q: String, _ a: String, hoursAgo: Double) -> Conversation {
-            Conversation(title: title,
-                         messages: [ChatMessage(role: .user, content: q),
-                                    ChatMessage(role: .assistant, content: a)],
-                         updatedAt: now.addingTimeInterval(-hoursAgo * 3600))
+            let id = UUID().uuidString
+            return Conversation(id: id, title: title,
+                                updatedAt: now.addingTimeInterval(-hoursAgo * 3600),
+                                preview: a,
+                                messages: [ChatMessage(id: id + "-q", role: .user, content: q),
+                                           ChatMessage(id: id + "-a", role: .assistant, content: a)],
+                                loaded: true)
         }
-        return [
+        var list = [
             conv("408 页面置换算法", "LRU 和 Clock 算法有什么区别？",
                  "LRU 淘汰最久没被访问的页面，Clock 用一个访问位近似 LRU，开销更小。", hoursAgo: 2),
             conv("今天的复习计划", "帮我排一下今天的复习", "上午数学二真题，下午 408，晚上政治背诵。", hoursAgo: 30),
             conv("润色自我介绍", "帮我润色一段自我介绍", "好的，这是润色后的版本……", hoursAgo: 24 * 9)
         ]
+        list[0].running = true
+        return list
     }
 
-    /// 假的流式回复：先吐思考过程，停一下，再一点点吐正文。
-    static func stream() -> AsyncThrowingStream<StreamDelta, Error> {
-        AsyncThrowingStream { continuation in
+    /// 假的一次回复：会话信息、思考、几个工具步骤、逐字正文、结束。
+    static func events() -> AsyncStream<RunEvent> {
+        AsyncStream { continuation in
             let task = Task {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                for piece in chunks(reasoning, size: 4) {
-                    if Task.isCancelled { break }
-                    continuation.yield(.reasoning(piece))
-                    try? await Task.sleep(nanoseconds: 60_000_000)
+                var seq = 0
+                func emit(_ type: String, _ fill: (inout RunEvent.Payload) -> Void) {
+                    seq += 1
+                    var p = RunEvent.Payload()
+                    fill(&p)
+                    continuation.yield(RunEvent(seq: seq, type: type, data: p))
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
+
+                emit("meta") { $0.text = "🆕 新会话 | 模型 `claude-code` | 思考 high" }
+                await wait(0.5)
+                for piece in chunks(reasoning, size: 5) {
+                    if Task.isCancelled { break }
+                    emit("thinking_delta") { $0.block = 0; $0.text = piece }
+                    await wait(0.05)
+                }
+                let steps: [(String, String, String, String)] = [
+                    ("Bash", "ls ~/notes", "{\"command\": \"ls ~/notes\"}", "408.md\nmath.md\npolitics.md"),
+                    ("Read", "~/notes/408.md", "{\"file_path\": \"~/notes/408.md\"}", "## 排序\n快速排序：分治……"),
+                    ("WebSearch", "快速排序 最坏情况", "{\"query\": \"快速排序 最坏情况\"}", "找到 8 条结果")
+                ]
+                for (i, s) in steps.enumerated() {
+                    if Task.isCancelled { break }
+                    emit("step") { $0.id = "t\(i)"; $0.name = s.0; $0.detail = s.1; $0.input = s.2 }
+                    await wait(0.9)
+                    emit("result") { $0.id = "t\(i)"; $0.text = s.3; $0.isError = false }
+                    await wait(0.2)
+                }
                 for piece in chunks(answer, size: 3) {
                     if Task.isCancelled { break }
-                    continuation.yield(.content(piece))
-                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    emit("text_delta") { $0.block = 1; $0.text = piece }
+                    await wait(0.03)
                 }
+                emit("meta") { $0.text = "✅ 完成 | 耗时 `9.8s` | 4 轮" }
+                emit("content") { $0.text = answer }
+                emit("end") { $0.status = Task.isCancelled ? "stopped" : "done" }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }

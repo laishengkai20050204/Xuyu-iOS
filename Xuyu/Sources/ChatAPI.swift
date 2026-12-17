@@ -1,10 +1,5 @@
 import Foundation
 
-enum StreamDelta {
-    case content(String)
-    case reasoning(String)
-}
-
 enum APIError: LocalizedError {
     case notConfigured
     case badResponse
@@ -53,19 +48,6 @@ private struct ChatRequest: Encodable {
     let max_tokens: Int?
 }
 
-private struct StreamChunk: Decodable {
-    struct Choice: Decodable {
-        struct Delta: Decodable {
-            let content: String?
-            let reasoning_content: String?
-            let reasoning: String?
-        }
-        let delta: Delta?
-    }
-    let choices: [Choice]?
-    let error: ErrorEnvelope.Inner?
-}
-
 private struct FullResponse: Decodable {
     struct Choice: Decodable {
         struct Msg: Decodable { let content: String? }
@@ -95,84 +77,6 @@ enum ChatAPI {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         return req
-    }
-
-    private static func payload(_ messages: [ChatMessage], config: APIConfig) -> [RequestMessage] {
-        var out: [RequestMessage] = []
-        let system = config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !system.isEmpty { out.append(RequestMessage(role: "system", content: system)) }
-        out += messages.map { RequestMessage(role: $0.role.rawValue, content: $0.content) }
-        return out
-    }
-
-    /// 流式请求 /v1/chat/completions，逐段返回新增的文字。
-    static func stream(messages: [ChatMessage], config: APIConfig) -> AsyncThrowingStream<StreamDelta, Error> {
-        if Demo.isOn { return Demo.stream() }
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    guard config.isComplete, let url = config.chatURL else { throw APIError.notConfigured }
-                    var req = request(url: url, config: config)
-                    req.httpMethod = "POST"
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    req.httpBody = try JSONEncoder().encode(ChatRequest(
-                        model: config.model.trimmingCharacters(in: .whitespaces),
-                        messages: payload(messages, config: config),
-                        stream: true,
-                        temperature: config.temperature,
-                        max_tokens: nil))
-
-                    let (bytes, response) = try await session.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-
-                    if !(200..<300).contains(http.statusCode) {
-                        var data = Data()
-                        for try await b in bytes {
-                            data.append(b)
-                            if data.count > 8000 { break }
-                        }
-                        throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
-                    }
-
-                    var gotAnything = false
-                    var plainBody = ""
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        guard line.hasPrefix("data:") else {
-                            plainBody += line
-                            continue
-                        }
-                        let body = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if body == "[DONE]" { break }
-                        guard let data = body.data(using: .utf8),
-                              let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data) else { continue }
-                        if let err = chunk.error?.message { throw APIError.server(err) }
-                        guard let delta = chunk.choices?.first?.delta else { continue }
-                        if let r = delta.reasoning_content ?? delta.reasoning, !r.isEmpty {
-                            continuation.yield(.reasoning(r))
-                        }
-                        if let text = delta.content, !text.isEmpty {
-                            gotAnything = true
-                            continuation.yield(.content(text))
-                        }
-                    }
-
-                    // 有的网关不按流式返回，直接给一个 JSON。
-                    if !gotAnything, !plainBody.isEmpty {
-                        if let msg = APIError.extractMessage(plainBody) { throw APIError.server(msg) }
-                        if let data = plainBody.data(using: .utf8),
-                           let full = try? JSONDecoder().decode(FullResponse.self, from: data),
-                           let text = full.choices?.first?.message?.content {
-                            continuation.yield(.content(text))
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
     }
 
     /// 读取 /v1/models。
@@ -207,5 +111,195 @@ enum ChatAPI {
             return text
         }
         throw APIError.server(APIError.extractMessage(body) ?? "返回格式无法识别")
+    }
+}
+
+// MARK: - 絮语后端 /v2：对话存在服务器上，回复在服务器上跑，App 只是看和发
+
+private struct ConversationDTO: Decodable {
+    let id: String
+    let title: String?
+    let model: String?
+    let updated_at: Double?
+    let running: Bool?
+    let preview: String?
+}
+
+private struct MessageDTO: Decodable {
+    let id: String
+    let role: String
+    let content: String?
+    let status: String?
+    let model: String?
+    let run_id: String?
+    let created_at: Double?
+    let events: [RunEvent]?
+
+    var message: ChatMessage {
+        ChatMessage(id: id,
+                    role: ChatMessage.Role(rawValue: role) ?? .assistant,
+                    content: content ?? "",
+                    status: status ?? "done",
+                    model: model,
+                    runID: run_id,
+                    date: created_at.map { Date(timeIntervalSince1970: $0) } ?? Date(),
+                    events: events ?? [])
+    }
+}
+
+private struct ListDTO: Decodable { let data: [ConversationDTO] }
+private struct DetailDTO: Decodable {
+    let conversation: ConversationDTO
+    let messages: [MessageDTO]
+}
+private struct SendDTO: Decodable {
+    let conversation: ConversationDTO
+    let user_message: MessageDTO
+    let assistant_message: MessageDTO
+}
+
+private struct SendBody: Encodable {
+    let text: String
+    let model: String
+    let system: String
+}
+
+private struct RenameBody: Encodable { let title: String }
+
+extension Conversation {
+    fileprivate mutating func apply(_ d: ConversationDTO) {
+        if let t = d.title, !t.isEmpty { title = t }
+        if let m = d.model { model = m }
+        if let u = d.updated_at { updatedAt = Date(timeIntervalSince1970: u) }
+        if let r = d.running { running = r }
+        if let p = d.preview { preview = p }
+    }
+
+    fileprivate init(_ d: ConversationDTO) {
+        self.init(id: d.id)
+        apply(d)
+    }
+}
+
+enum BackendAPI {
+    /// 等回复用的连接：服务器每 14 秒发一次心跳，所以单次读取 60 秒没动静就算断了。
+    static let eventSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 4 * 3600
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func url(_ path: String, config: APIConfig) throws -> URL {
+        guard var root = config.v1Root else { throw APIError.notConfigured }
+        if root.hasSuffix("/v1") { root.removeLast(3) }
+        guard let u = URL(string: root + "/v2" + path) else { throw APIError.notConfigured }
+        return u
+    }
+
+    private static func request(_ method: String, _ path: String, config: APIConfig, body: Data? = nil) throws -> URLRequest {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        var req = URLRequest(url: try url(path, config: config))
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+                     forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        return req
+    }
+
+    private static func call<T: Decodable>(_ method: String, _ path: String, config: APIConfig,
+                                           body: Data? = nil, as type: T.Type) async throws -> T {
+        let req = try request(method, path, config: config, body: body)
+        let (data, response) = try await ChatAPI.session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw APIError.badResponse
+        }
+    }
+
+    private struct OK: Decodable {}
+
+    static func listConversations(config: APIConfig) async throws -> [Conversation] {
+        try await call("GET", "/conversations", config: config, as: ListDTO.self).data.map { Conversation($0) }
+    }
+
+    /// 读一个对话的全部消息（含每条回复的过程事件）。
+    static func conversation(_ id: String, config: APIConfig) async throws -> Conversation {
+        let d = try await call("GET", "/conversations/\(id)", config: config, as: DetailDTO.self)
+        var c = Conversation(d.conversation)
+        c.messages = d.messages.map(\.message)
+        c.running = c.messages.contains { $0.isActive }
+        c.loaded = true
+        return c
+    }
+
+    /// 发一条消息。服务器马上返回，回复在服务器上接着跑。
+    static func send(_ text: String, conversationID: String, config: APIConfig)
+        async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
+        let body = try JSONEncoder().encode(SendBody(
+            text: text,
+            model: config.model.trimmingCharacters(in: .whitespaces),
+            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
+                               body: body, as: SendDTO.self)
+        return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
+    }
+
+    static func stop(runID: String, config: APIConfig) async throws {
+        _ = try await call("POST", "/runs/\(runID)/stop", config: config, body: Data("{}".utf8), as: OK.self)
+    }
+
+    static func delete(_ id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/conversations/\(id)", config: config, as: OK.self)
+    }
+
+    static func rename(_ id: String, to title: String, config: APIConfig) async throws {
+        let body = try JSONEncoder().encode(RenameBody(title: title))
+        _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
+    }
+
+    /// 订阅一条回复的过程事件，从 after 之后开始（断线重连时不会重复）。
+    static func events(runID: String, after: Int, config: APIConfig) -> AsyncThrowingStream<RunEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var req = try request("GET", "/runs/\(runID)/events?after=\(after)", config: config)
+                    req.timeoutInterval = 60
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    let (bytes, response) = try await eventSession.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+                    if !(200..<300).contains(http.statusCode) {
+                        var data = Data()
+                        for try await b in bytes {
+                            data.append(b)
+                            if data.count > 4000 { break }
+                        }
+                        throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+                    }
+                    let decoder = JSONDecoder()
+                    for try await line in bytes.lines {
+                        try Task.checkCancellation()
+                        guard line.hasPrefix("data:") else { continue }
+                        let body = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        guard let data = body.data(using: .utf8),
+                              let e = try? decoder.decode(RunEvent.self, from: data) else { continue }
+                        continuation.yield(e)
+                        if e.type == "end" { break }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 }

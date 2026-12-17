@@ -26,9 +26,7 @@ struct ChatScreen: View {
                 } else {
                     LazyVStack(spacing: 14) {
                         ForEach(messages) { m in
-                            MessageRow(message: m,
-                                       isLast: m.id == messages.last?.id,
-                                       isStreaming: store.isStreaming && m.id == messages.last?.id)
+                            MessageRow(message: m, isLast: m.id == messages.last?.id)
                                 .id(m.id)
                                 .transition(.messageIn)
                         }
@@ -53,7 +51,10 @@ struct ChatScreen: View {
             .animation(.spring(response: 0.35, dampingFraction: 0.8), value: atBottom)
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
-            .onChange(of: messages.last?.content) { _, _ in
+            .refreshable {
+                if let id = store.currentID { await store.reload(id) }
+            }
+            .onChange(of: messages.last?.events.count) { _, _ in
                 if store.isStreaming && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: messages.count) { _, _ in
@@ -83,11 +84,8 @@ struct ChatScreen: View {
     // MARK: 顶栏
 
     private var statusText: String {
-        switch store.phase {
-        case .thinking: return "正在思考…"
-        case .writing: return "正在回复…"
-        case .idle: return settings.model.isEmpty ? "未选择模型" : settings.model
-        }
+        if let a = store.activity { return a }
+        return settings.model.isEmpty ? "未选择模型" : settings.model
     }
 
     private var topBar: some View {

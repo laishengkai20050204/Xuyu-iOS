@@ -16,6 +16,9 @@ struct InputBar: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// 正在回复、输入框又是空的：按钮变成停止。输入了新内容就还是发送（排在后面处理）。
+    private var showStop: Bool { store.isStreaming && !canSend }
+
     var body: some View {
         GlassGroup(spacing: 8) {
             HStack(alignment: .bottom, spacing: 8) {
@@ -68,7 +71,7 @@ struct InputBar: View {
                 }
 
                 Button {
-                    if store.isStreaming {
+                    if showStop {
                         store.stop()
                     } else if canSend {
                         if speech.isRecording { speech.stop() }
@@ -78,29 +81,30 @@ struct InputBar: View {
                         text = ""
                     }
                 } label: {
-                    Image(systemName: store.isStreaming ? "stop.fill" : "arrow.up")
-                        .font(.system(size: store.isStreaming ? 15 : 18, weight: .bold))
-                        .foregroundStyle(canSend && !store.isStreaming ? Color.white : Color(uiColor: .systemBackground))
+                    Image(systemName: showStop ? "stop.fill" : "arrow.up")
+                        .font(.system(size: showStop ? 15 : 18, weight: .bold))
+                        .foregroundStyle(canSend ? Color.white : Color(uiColor: .systemBackground))
                         .frame(width: 42, height: 42)
                         .background {
                             ZStack {
-                                Circle().fill(Color.primary.opacity(store.isStreaming ? 1 : 0.22))
+                                Circle().fill(Color.primary.opacity(showStop ? 1 : 0.22))
                                 Circle().fill(Theme.accentGradient)
-                                    .opacity(canSend && !store.isStreaming ? 1 : 0)
-                                    .scaleEffect(canSend && !store.isStreaming ? 1 : 0.4)
+                                    .opacity(canSend ? 1 : 0)
+                                    .scaleEffect(canSend ? 1 : 0.4)
                             }
                         }
-                        .shadow(color: Theme.accent.opacity(canSend && !store.isStreaming ? 0.35 : 0), radius: 8, y: 3)
+                        .shadow(color: Theme.accent.opacity(canSend ? 0.35 : 0), radius: 8, y: 3)
                         .contentTransition(.symbolEffect(.replace))
                         .symbolEffect(.bounce.up, value: sendTick)
                 }
                 .buttonStyle(PressableStyle(scale: 0.88))
-                .disabled(!store.isStreaming && !canSend)
+                .disabled(!showStop && !canSend)
+                .accessibilityLabel(showStop ? "停止" : "发送")
             }
             .padding(6)
             .padding(.leading, 0)
             .animation(.spring(response: 0.32, dampingFraction: 0.72), value: canSend)
-            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: store.isStreaming)
+            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: showStop)
             .glass(RoundedRectangle(cornerRadius: 27, style: .continuous), interactive: true)
             .overlay {
                 RoundedRectangle(cornerRadius: 27, style: .continuous)

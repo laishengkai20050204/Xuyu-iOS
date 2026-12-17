@@ -23,6 +23,7 @@ enum AppTab: Hashable, CaseIterable {
 struct RootView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var tab: AppTab = .chat
     @State private var draft = ""
@@ -56,10 +57,22 @@ struct RootView: View {
                 await runDemo()
                 return
             }
+            store.connect(settings.config)
             // 每次启动从后端刷新模型列表，后端加了新模型这里就能看到。
             if settings.config.hasAccessCode {
                 try? await settings.refreshModels()
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard !Demo.isOn else { return }
+            if phase == .active {
+                store.setActive(true)
+            } else if phase == .background {
+                store.setActive(false)
+            }
+        }
+        .onChange(of: settings.baseURL + "|" + settings.apiKey) { _, _ in
+            store.connect(settings.config)
         }
     }
 

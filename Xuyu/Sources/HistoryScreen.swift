@@ -10,6 +10,7 @@ struct HistoryScreen: View {
         guard !q.isEmpty else { return store.sorted }
         return store.sorted.filter { c in
             c.title.localizedCaseInsensitiveContains(q) ||
+            c.preview.localizedCaseInsensitiveContains(q) ||
             c.messages.contains { $0.content.localizedCaseInsensitiveContains(q) }
         }
     }
@@ -57,22 +58,37 @@ struct HistoryScreen: View {
                     .scrollContentBackground(.hidden)
                 }
             }
+            .refreshable { await store.refreshList() }
+            .task { await store.refreshList() }
             .background(AmbientBackground())
             .navigationTitle("历史对话")
             .searchable(text: $query, prompt: "搜索标题或内容")
         }
     }
 
+    private func previewText(_ c: Conversation) -> String {
+        let last = c.messages.last(where: { !$0.content.isEmpty })?.content ?? c.preview
+        return last.hiddenStripped.replacingOccurrences(of: "\n", with: " ")
+    }
+
     private func row(_ c: Conversation) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
+                if c.running {
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 7, height: 7)
+                }
                 Text(c.title).font(.body.weight(.medium)).lineLimit(1)
                 Spacer()
                 Text(c.updatedAt, format: .dateTime.month().day().hour().minute())
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let last = c.messages.last(where: { !$0.content.isEmpty }) {
-                Text(last.content.replacingOccurrences(of: "\n", with: " "))
+            if c.running {
+                Text("正在回复…")
+                    .font(.subheadline).foregroundStyle(Theme.accent).lineLimit(1)
+            } else if !previewText(c).isEmpty {
+                Text(previewText(c))
                     .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
             }
         }
