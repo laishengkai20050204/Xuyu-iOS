@@ -18,7 +18,11 @@ targets:
     info:
       path: Xuyu/Info.plist
       properties:
-        CFBundleDisplayName: 絮语
+        # Apple 的 App ID 名称只接受英文字母和数字，SideStore 签名时会读这里，
+        # 所以这里写 Xuyu；主屏幕上的“絮语”来自 Resources/*.lproj/InfoPlist.strings。
+        CFBundleDisplayName: Xuyu
+        CFBundleName: Xuyu
+        CFBundleDevelopmentRegion: zh-Hans
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}

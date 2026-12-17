@@ -51,10 +51,11 @@ source = {
     "tintColor": "#5B5CE6",
     "apps": [
         {
-            "name": "絮语",
+            # 用英文名：SideStore 会拿它注册 App ID，苹果不接受中文
+            "name": "Xuyu",
             "bundleIdentifier": a.bundle_id,
             "developerName": "絮语",
-            "subtitle": "AI 聊天",
+            "subtitle": "絮语 · AI 聊天",
             "localizedDescription": desc,
             "iconURL": icon,
             "tintColor": "#5B5CE6",
