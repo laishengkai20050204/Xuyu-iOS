@@ -68,7 +68,12 @@ struct HistoryScreen: View {
 
     private func previewText(_ c: Conversation) -> String {
         let last = c.messages.last(where: { !$0.content.isEmpty })?.content ?? c.preview
-        return last.hiddenStripped.replacingOccurrences(of: "\n", with: " ")
+        // 列表里只看大意：去掉 Markdown 符号，换行变空格
+        var t = last.hiddenStripped
+        for mark in ["```", "**", "`", "#"] { t = t.replacingOccurrences(of: mark, with: "") }
+        t = t.replacingOccurrences(of: #"(?m)^\s*[-*+]\s+"#, with: "", options: .regularExpression)
+        return t.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     private func row(_ c: Conversation) -> some View {
