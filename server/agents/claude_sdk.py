@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import time
+import urllib.request
 
 from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage,
                               StreamEvent, SystemMessage, TextBlock, ThinkingBlock, ToolResultBlock,
@@ -41,6 +42,42 @@ def claude_model():
     except Exception:
         pass
     return os.getenv("ANTHROPIC_MODEL")
+
+
+PREFIX = "claude-agent/"      # App 里的模型名：claude-agent/<Modelflare 上的模型>
+_models_cache = {"at": 0.0, "list": []}
+
+
+def upstream_models():
+    """Claude Code 用的上游（ANTHROPIC_BASE_URL，现在是 Modelflare）有哪些模型。10 分钟缓存一次。"""
+    if time.time() - _models_cache["at"] < 600 and _models_cache["list"]:
+        return _models_cache["list"]
+    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
+    ids = []
+    try:
+        req = urllib.request.Request(base + "/v1/models?limit=1000", headers={
+            "x-api-key": token, "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
+            "User-Agent": "xuyu-backend"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read())
+        ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+    except Exception as e:
+        print(f"[claude-sdk] 读取上游模型列表失败：{type(e).__name__}", flush=True)
+    if ids:
+        _models_cache.update(at=time.time(), list=ids)
+    return ids
+
+
+def model_choices():
+    """给 App 的模型列表：现在默认用的模型排第一，后面是上游的其他模型。"""
+    default = claude_model()
+    ids = upstream_models()
+    ordered = ([default] if default else []) + [m for m in ids if m != default]
+    host = (os.getenv("ANTHROPIC_BASE_URL") or "").split("//")[-1].split("/")[0]
+    group = "Claude Agent" + (f" · {host.split('.')[0].capitalize()}" if host else "")
+    return [{"id": PREFIX + m, "label": m, "agent": "claude-sdk", "group": group,
+             "default": m == default} for m in ordered]
 
 
 def short(s, n):
@@ -90,14 +127,24 @@ class ClaudeSDKAgent(Agent):
         self.sem = None
         self.clients = {}
 
+    def model_choices(self):
+        return model_choices()
+
     def handles(self, model):
-        return model == "claude-code" or model.startswith("claude")
+        return model.startswith(PREFIX) or model == "claude-code" or model.startswith("claude")
+
+    @staticmethod
+    def upstream_model(model):
+        """App 选了具体模型就用它；旧名字 claude-code 用 agent-bridge 控制页设的模型。"""
+        if model.startswith(PREFIX) and len(model) > len(PREFIX):
+            return model[len(PREFIX):]
+        return claude_model()
 
     # ---- 给 Claude 的环境 ----
 
-    def env(self):
+    def env(self, app_model=""):
         env = {}
-        model = claude_model()
+        model = self.upstream_model(app_model or "")
         if model:
             # 只用环境变量指定模型，子智能体和后台小任务也用同一个（和 agent-bridge 做法一致）
             env.update(ANTHROPIC_MODEL=model, CLAUDE_CODE_SUBAGENT_MODEL=model, ANTHROPIC_DEFAULT_HAIKU_MODEL=model)
@@ -158,7 +205,7 @@ class ClaudeSDKAgent(Agent):
             self.sem = asyncio.Semaphore(MAX_CONCURRENT)
         sid = ctx.state.get("session_id")
         prompt = ctx.text if sid else self.first_prompt(ctx)
-        env, model = self.env()
+        env, model = self.env(ctx.model)
         err_tail = []
         options = ClaudeAgentOptions(
             cwd=WORKDIR,

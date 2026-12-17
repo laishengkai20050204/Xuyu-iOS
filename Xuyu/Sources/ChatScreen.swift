@@ -85,7 +85,7 @@ struct ChatScreen: View {
 
     private var statusText: String {
         if let a = store.activity { return a }
-        return settings.model.isEmpty ? "未选择模型" : settings.model
+        return settings.model.isEmpty ? "未选择模型" : settings.label(settings.model)
     }
 
     private var topBar: some View {
@@ -140,14 +140,18 @@ struct ChatScreen: View {
                     if settings.knownModels.isEmpty {
                         Text("到设置里填访问密码后自动读取")
                     }
-                    ForEach(settings.knownModels, id: \.self) { id in
-                        Button {
-                            settings.model = id
-                        } label: {
-                            if id == settings.model {
-                                Label(id, systemImage: "checkmark")
-                            } else {
-                                Text(id)
+                    ForEach(settings.modelGroups, id: \.0) { group, items in
+                        Section(group) {
+                            ForEach(items) { m in
+                                Button {
+                                    settings.model = m.id
+                                } label: {
+                                    if m.id == settings.model {
+                                        Label(m.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(m.label)
+                                    }
+                                }
                             }
                         }
                     }

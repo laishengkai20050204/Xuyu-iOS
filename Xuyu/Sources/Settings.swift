@@ -49,7 +49,7 @@ final class SettingsStore: ObservableObject {
         static let model = "settings.backendModel"
         static let systemPrompt = "settings.systemPrompt"
         static let temperature = "settings.temperature"
-        static let models = "settings.backendModels"
+        static let models = "settings.modelInfos"
     }
 
     private let defaults = UserDefaults.standard
@@ -59,7 +59,30 @@ final class SettingsStore: ObservableObject {
     @Published var model: String { didSet { defaults.set(model, forKey: Key.model) } }
     @Published var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
     @Published var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
-    @Published var knownModels: [String] { didSet { defaults.set(knownModels, forKey: Key.models) } }
+    @Published var models: [ModelInfo] {
+        didSet {
+            if !Demo.isOn, let data = try? JSONEncoder().encode(models) { defaults.set(data, forKey: Key.models) }
+        }
+    }
+
+    var knownModels: [String] { models.map(\.id) }
+
+    /// 模型在界面上显示的名字（去掉 claude-agent/ 这类前缀）。
+    func label(_ id: String) -> String {
+        if let m = models.first(where: { $0.id == id }) { return m.label }
+        return id.components(separatedBy: "/").last ?? id
+    }
+
+    /// 按分组排好：Claude Agent 在前，其他智能体在后。
+    var modelGroups: [(String, [ModelInfo])] {
+        var order: [String] = []
+        var map: [String: [ModelInfo]] = [:]
+        for m in models {
+            if map[m.group] == nil { order.append(m.group) }
+            map[m.group, default: []].append(m)
+        }
+        return order.map { ($0, map[$0] ?? []) }
+    }
 
     init() {
         baseURL = defaults.string(forKey: Key.server) ?? Self.defaultServer
@@ -67,12 +90,17 @@ final class SettingsStore: ObservableObject {
         model = defaults.string(forKey: Key.model) ?? ""
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
-        knownModels = defaults.stringArray(forKey: Key.models) ?? []
+        if let data = defaults.data(forKey: Key.models),
+           let list = try? JSONDecoder().decode([ModelInfo].self, from: data) {
+            models = list
+        } else {
+            models = []
+        }
         if Demo.isOn {
             // 演示模式不碰真实设置（init 里赋值不会触发保存）
             apiKey = "demo"
-            knownModels = Demo.models
-            model = "agy-agent"
+            models = Demo.models
+            model = Demo.models[0].id
         }
     }
 
@@ -85,10 +113,13 @@ final class SettingsStore: ObservableObject {
 
     /// 从后端读取模型列表；当前模型不在列表里时自动选第一个。
     @discardableResult
-    func refreshModels() async throws -> [String] {
-        let list = try await ChatAPI.fetchModels(config: config)
-        knownModels = list
-        if !list.contains(model), let first = list.first { model = first }
+    func refreshModels() async throws -> [ModelInfo] {
+        let list = try await BackendAPI.models(config: config)
+        models = list
+        if !list.contains(where: { $0.id == model }),
+           let pick = list.first(where: \.isDefault) ?? list.first {
+            model = pick.id
+        }
         return list
     }
 }

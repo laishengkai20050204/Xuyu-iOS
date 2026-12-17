@@ -303,3 +303,58 @@ enum BackendAPI {
         }
     }
 }
+
+// MARK: - 模型列表
+
+/// 后端给的一个可选模型：Claude Agent（Modelflare 上的模型）或者其他智能体。
+struct ModelInfo: Codable, Hashable, Identifiable {
+    var id: String
+    var label: String
+    var group: String
+    var agent: String
+    var isDefault: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, group, agent
+        case isDefault = "default"
+    }
+
+    init(id: String, label: String, group: String, agent: String, isDefault: Bool = false) {
+        self.id = id
+        self.label = label
+        self.group = group
+        self.agent = agent
+        self.isDefault = isDefault
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? id
+        group = (try? c.decodeIfPresent(String.self, forKey: .group)) ?? "模型"
+        agent = (try? c.decodeIfPresent(String.self, forKey: .agent)) ?? ""
+        isDefault = (try? c.decodeIfPresent(Bool.self, forKey: .isDefault)) ?? false
+    }
+}
+
+private struct ModelListV2: Decodable { let data: [ModelInfo] }
+
+extension BackendAPI {
+    static func models(config: APIConfig) async throws -> [ModelInfo] {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        guard var root = config.v1Root else { throw APIError.notConfigured }
+        if root.hasSuffix("/v1") { root.removeLast(3) }
+        guard let url = URL(string: root + "/v2/models") else { throw APIError.notConfigured }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+                     forHTTPHeaderField: "Authorization")
+        let (data, response) = try await ChatAPI.session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        guard let list = try? JSONDecoder().decode(ModelListV2.self, from: data) else { throw APIError.badResponse }
+        return list.data
+    }
+}

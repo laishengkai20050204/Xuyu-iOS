@@ -5,7 +5,13 @@ import Foundation
 enum Demo {
     static let isOn = ProcessInfo.processInfo.arguments.contains("-XuyuDemo")
 
-    static let models = ["claude-code", "atomic-agent", "agy-agent"]
+    static let models = [
+        ModelInfo(id: "claude-agent/gpt-6.2-sol", label: "gpt-6.2-sol", group: "Claude Agent · Modelflare",
+                  agent: "claude-sdk", isDefault: true),
+        ModelInfo(id: "claude-agent/claude-opus-4-6", label: "claude-opus-4-6", group: "Claude Agent · Modelflare",
+                  agent: "claude-sdk"),
+        ModelInfo(id: "atomic-agent", label: "atomic-agent", group: "其他智能体", agent: "bridge")
+    ]
 
     static let question = "帮我讲讲快速排序，再给一段 Swift 代码"
 

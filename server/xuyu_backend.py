@@ -620,17 +620,32 @@ class Handler(BaseHTTPRequestHandler):
     # ---- v2 ----
 
     def r_models(self, query):
-        conn = upstream_conn(30)
+        """模型列表：先是 Claude Agent SDK 能用的上游模型（默认的排第一），
+        再是 agent-bridge 里的其他智能体（它的 claude-code 已由 SDK 代替，不再列出）。"""
+        out = []
+        for a in AGENTS:
+            choices = getattr(a, "model_choices", None)
+            if choices:
+                out += choices()
         try:
-            conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {UP_KEY}"})
-            resp = conn.getresponse()
-            data = resp.read()
-        finally:
-            conn.close()
-        if resp.status != 200:
-            return self._err(502, f"模型接口返回 {resp.status}")
-        ids = [m.get("id") for m in json.loads(data).get("data", []) if m.get("id")]
-        self._send(200, {"data": [{"id": i, "agent": agent_for(i).id} for i in ids]})
+            conn = upstream_conn(30)
+            try:
+                conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {UP_KEY}"})
+                resp = conn.getresponse()
+                data = resp.read()
+            finally:
+                conn.close()
+            if resp.status == 200:
+                for m in json.loads(data).get("data", []):
+                    i = m.get("id")
+                    if i and agent_for(i).id == "bridge":
+                        out.append({"id": i, "label": i, "agent": "bridge", "group": "其他智能体",
+                                    "default": False})
+        except OSError:
+            pass
+        if not out:
+            return self._err(502, "读不到模型列表。")
+        self._send(200, {"data": out})
 
     def r_list(self, query):
         self._send(200, {"data": list_conversations()})

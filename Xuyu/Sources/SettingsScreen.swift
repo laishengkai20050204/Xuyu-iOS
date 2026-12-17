@@ -47,9 +47,13 @@ struct SettingsScreen: View {
                     } else {
                         Picker("当前模型", selection: $settings.model) {
                             if !settings.knownModels.contains(settings.model) {
-                                Text(settings.model.isEmpty ? "未选择" : settings.model).tag(settings.model)
+                                Text(settings.model.isEmpty ? "未选择" : settings.label(settings.model)).tag(settings.model)
                             }
-                            ForEach(settings.knownModels, id: \.self) { Text($0).tag($0) }
+                            ForEach(settings.modelGroups, id: \.0) { group, items in
+                                Section(group) {
+                                    ForEach(items) { m in Text(m.label).tag(m.id) }
+                                }
+                            }
                         }
                         .pickerStyle(.navigationLink)
                     }
@@ -154,9 +158,9 @@ struct SettingsScreen: View {
         defer { testing = false }
         let start = Date()
         do {
-            let reply = try await ChatAPI.ping(config: settings.config)
+            let list = try await BackendAPI.models(config: settings.config)
             let secs = Date().timeIntervalSince(start)
-            note = (true, String(format: "连接成功（%.1f 秒）：", secs) + reply.hiddenStripped.prefix(40))
+            note = (true, String(format: "连接成功（%.1f 秒），后端有 %d 个模型", secs, list.count))
         } catch {
             note = (false, "连接失败：\(error.localizedDescription)")
         }
