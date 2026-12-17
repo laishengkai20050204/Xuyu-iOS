@@ -142,7 +142,8 @@ struct ChatScreen: View {
                     }
                     ForEach(settings.modelGroups, id: \.0) { group, items in
                         Section(group) {
-                            ForEach(items) { m in
+                            // 这里只放前几个，全部模型在设置里选
+                            ForEach(Array(items.prefix(8))) { m in
                                 Button {
                                     settings.model = m.id
                                 } label: {
@@ -156,7 +157,7 @@ struct ChatScreen: View {
                         }
                     }
                     Divider()
-                    Button { tab = .settings } label: { Label("接口设置", systemImage: "gearshape") }
+                    Button { tab = .settings } label: { Label("全部模型和设置", systemImage: "gearshape") }
                 } label: {
                     Mascot(size: 34, active: store.isStreaming)
                         .frame(width: 62, height: 62)

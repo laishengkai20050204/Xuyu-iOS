@@ -8,6 +8,7 @@ SDK 给的是结构化消息：逐字的文字和思考、工具调用、工具�
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.request
@@ -46,6 +47,9 @@ def claude_model():
 
 PREFIX = "claude-agent/"      # App 里的模型名：claude-agent/<Modelflare 上的模型>
 _models_cache = {"at": 0.0, "list": []}
+# 上游列表里画图、做视频的模型不能当 Claude Code 的大脑，不列出来
+NOT_CHAT = re.compile(r"image|banana|video|[itr]2v|kling|seedance|^wan\d|happyhorse|auto-review|embed|tts|whisper",
+                      re.I)
 
 
 def upstream_models():
@@ -62,6 +66,7 @@ def upstream_models():
         with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read())
         ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+        ids = [i for i in ids if not NOT_CHAT.search(i)]
     except Exception as e:
         print(f"[claude-sdk] 读取上游模型列表失败：{type(e).__name__}", flush=True)
     if ids:
@@ -73,7 +78,9 @@ def model_choices():
     """给 App 的模型列表：现在默认用的模型排第一，后面是上游的其他模型。"""
     default = claude_model()
     ids = upstream_models()
-    ordered = ([default] if default else []) + [m for m in ids if m != default]
+    rest = [m for m in ids if m != default]
+    rest.sort(key=lambda m: (not m.startswith("claude"), m))     # Claude 的模型排在前面
+    ordered = ([default] if default else []) + rest
     host = (os.getenv("ANTHROPIC_BASE_URL") or "").split("//")[-1].split("/")[0]
     group = "Claude Agent" + (f" · {host.split('.')[0].capitalize()}" if host else "")
     return [{"id": PREFIX + m, "label": m, "agent": "claude-sdk", "group": group,
