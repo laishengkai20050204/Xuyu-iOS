@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""絮语后端：App 只连这里，接口密钥留在服务器上。
+"""絮语后端：App 只连这里，模型和密钥都留在服务器上。
 
 - 监听 127.0.0.1:8095，nginx 把 https://rakazo.laiapi.cn:8443/xuyu/api/ 转到这里
-- App 用访问密码（XUYU_ACCESS_CODE）认证；上游是本机的 agent-bridge（127.0.0.1:8000），
-  用它自己的 AGENT_API_KEY，由 systemd 从 agent-bridge 的 .env 注入，不另存一份
+- App 用访问密码（XUYU_ACCESS_CODE）认证
+- claude-code 用 Claude Agent SDK 直接驱动（agents/claude_sdk.py），
+  其余模型经本机 agent-bridge（127.0.0.1:8000）转发（agents/bridge.py）
 
-v1（旧版 App 用）：原样转发 GET /v1/models、POST /v1/chat/completions。
+v1（旧版 App 用）：原样转发 GET /v1/models、POST /v1/chat/completions 到 agent-bridge。
 
 v2（新版 App 用）：对话和回复都存在服务器上，回复在后台跑，和手机的连接无关。
   GET    /v2/models
@@ -13,45 +14,60 @@ v2（新版 App 用）：对话和回复都存在服务器上，回复在后台�
   GET    /v2/conversations/{id}                  对话详情（消息 + 每条回复的过程事件）
   PATCH  /v2/conversations/{id}                  改标题 {"title"}
   DELETE /v2/conversations/{id}
-  POST   /v2/conversations/{id}/messages         发消息 {"text","model","system"?}，对话不存在就新建
+  POST   /v2/conversations/{id}/messages         发消息 {"text","model","system"?}；对话不存在就新建，
+                                                 上一条还在跑就排在后面
   GET    /v2/runs/{id}/events?after=N            SSE：从第 N 个事件之后回放，再实时跟随，结束时发 end
-  POST   /v2/runs/{id}/stop                      停止（让 agent-bridge 真的终止任务）
-
-每次回复按对话 ID 作为 session_id 交给 agent-bridge，由它续接各个智能体自己的会话；
-agent-bridge 在思考过程里给出的工具调用等进度，这里拆成结构化事件存进 SQLite。
+  POST   /v2/runs/{id}/stop                      停止（排队中的直接取消）
+事件格式见 agents/__init__.py。
 """
+import asyncio
 import hmac
 import http.client
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# 密钥读进来以后从环境变量里拿掉，免得传给 Claude Code 子进程
+UP_KEY = os.environ.pop("AGENT_API_KEY")
+ACCESS = os.environ.pop("XUYU_ACCESS_CODE").strip()
+os.environ.pop("ATOMIC_SERVE_KEY", None)
+
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
 UP_HOST = os.getenv("XUYU_UPSTREAM_HOST", "127.0.0.1")
 UP_PORT = int(os.getenv("XUYU_UPSTREAM_PORT", "8000"))
-UP_KEY = os.environ["AGENT_API_KEY"]
-ACCESS = os.environ["XUYU_ACCESS_CODE"].strip()
 DB_PATH = os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db")
 V1_ALLOWED = {("GET", "/v1/models"), ("POST", "/v1/chat/completions")}
 MAX_BODY = 20 * 1024 * 1024
-STOP_GRACE = 20          # 请求停止后最多等这么久，上游还不结束就直接断开
-HISTORY_CHARS = 60000    # 换了智能体时补发历史的总字数上限
+FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))   # 请求停止后这么久还没结束，就直接取消
+MAX_RUNTIME = 7200
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def strip_hidden(s):
+    """去掉 agent-bridge 嵌在回复里的零宽令牌（这里按对话 ID 续接，不需要它们）。"""
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" or ch == "\u200d")
+
 
 # ================= 数据库 =================
 
 db_lock = threading.RLock()
 db = None
-changed = threading.Condition()     # 有新事件或回复结束时通知等待中的 SSE
-gen = [0]                           # 每次通知加一，SSE 用它判断等待期间有没有新东西
-upstreams = {}                      # run_id -> 正在读的上游连接（停止时用来强制断开）
-stopping = set()
+changed = threading.Condition()     # 有新事件时通知等待中的 SSE
+gen = [0]
 
 
 def db_init():
@@ -74,7 +90,13 @@ def db_init():
     CREATE INDEX IF NOT EXISTS runs_conv ON runs(conv_id);
     CREATE TABLE IF NOT EXISTS events(
         run_id TEXT, seq INTEGER, type TEXT, data TEXT, PRIMARY KEY(run_id, seq));
+    CREATE TABLE IF NOT EXISTS agent_state(
+        conv_id TEXT, agent TEXT, state TEXT, PRIMARY KEY(conv_id, agent));
     """)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
+    for col in ("user_text", "system", "started_at"):
+        if col not in cols:
+            db.execute(f"ALTER TABLE runs ADD COLUMN {col} {'REAL' if col == 'started_at' else 'TEXT'}")
 
 
 def q(sql, args=()):
@@ -100,203 +122,333 @@ def notify():
 
 def add_event(run_id, typ, data):
     with db_lock:
-        row = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()
-        seq = row[0] + 1
+        seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0] + 1
         db.execute("INSERT INTO events(run_id, seq, type, data) VALUES(?,?,?,?)",
                    (run_id, seq, typ, json.dumps(data, ensure_ascii=False)))
     notify()
     return seq
 
 
-def strip_hidden(s):
-    """去掉 agent-bridge 嵌在回复里的零宽令牌（这里按对话 ID 续接，不需要它们）。"""
-    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" or ch == "\u200d")
+def load_events(run_id):
+    return [{"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])}
+            for e in q("SELECT seq, type, data FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
 
 
-# ================= 把 agent-bridge 的进度文字拆成事件 =================
+# ================= 一次回复的上下文（交给智能体） =================
 
-_TOOL = re.compile(r"^🛠️?\s*\*\*(.+?)\*\*\s*(.*)$", re.S)
-_WORKER = re.compile(r"^👷\s*\*\*(.+?)\*\*\s*(.*)$", re.S)
-_META_START = ("🆕", "🔄", "🔗", "📥")
+class RunContext:
+    DELTA_FLUSH = 0.15   # 逐字输出攒一小段再存一次，免得每个字一行
+
+    def __init__(self, run, conv, history, agent, resumed):
+        self.run_id = run["id"]
+        self.conv_id = run["conv_id"]
+        self.model = run["model"]
+        self.text = run["user_text"] or ""
+        self.system = run["system"] or ""
+        self.title = conv["title"] if conv else ""
+        self.history = history
+        self.agent_id = agent.id
+        st = q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (self.conv_id, agent.id))
+        self.state = json.loads(st["state"]) if st else {}
+        self.resumed = resumed
+        self.stop_requested = False
+        self.closed = False
+        self.loop = None
+        self.task = None
+        self._buf = None          # [kind, block, text, t0]
+        self._block = 0
+        self._texts = {}          # block -> 文字（用来拼出停止时已有的回答）
+        self._last_text_block = None
+
+    # ---- 智能体调用 ----
+    def emit(self, typ, data):
+        if self.closed:
+            return
+        self.flush()
+        if typ == "text":
+            b = self.next_block()
+            self._texts[b] = data.get("text", "")
+            self._last_text_block = b
+        add_event(self.run_id, typ, data)
+
+    def emit_threadsafe(self, typ, data):
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(self.emit, typ, data)
+
+    def delta(self, kind, block, text):
+        if self.closed or not text:
+            return
+        if kind == "text":
+            self._texts[block] = self._texts.get(block, "") + text
+            self._last_text_block = block
+        b = self._buf
+        if b and (b[0], b[1]) == (kind, block):
+            b[2] += text
+        else:
+            self.flush()
+            self._buf = b = [kind, block, text, time.monotonic()]
+        if time.monotonic() - b[3] >= self.DELTA_FLUSH or len(b[2]) > 400:
+            self.flush()
+
+    def flush(self):
+        b, self._buf = self._buf, None
+        if b and b[2]:
+            add_event(self.run_id, f"{b[0]}_delta", {"block": b[1], "text": b[2]})
+
+    def flush_if_stale(self):
+        if self._buf and time.monotonic() - self._buf[3] >= self.DELTA_FLUSH:
+            self.flush()
+
+    def next_block(self):
+        self._block += 1
+        return self._block
+
+    def partial_text(self):
+        if self._last_text_block is None:
+            return ""
+        return self._texts.get(self._last_text_block, "").strip()
+
+    def save_state(self, state):
+        self.state = state
+        x("INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
+          (self.conv_id, self.agent_id, json.dumps(state, ensure_ascii=False)))
+
+    def save_request(self, req):
+        x("UPDATE runs SET request=? WHERE id=?", (json.dumps(req, ensure_ascii=False), self.run_id))
+
+    def saved_request(self):
+        r = q1("SELECT request FROM runs WHERE id=?", (self.run_id,))
+        try:
+            return json.loads(r["request"]) if r and r["request"] else None
+        except ValueError:
+            return None
 
 
-def _unquote(s):
-    s = s.strip()
-    if len(s) >= 2 and s[0] == "`" and s[-1] == "`":
-        s = s[1:-1]
-    return s.strip()
+# ================= 给智能体用的运行时（也给 Claude 的 xuyu 工具用） =================
+
+class Runtime:
+    up_host, up_port, up_key = UP_HOST, UP_PORT, UP_KEY
+
+    @staticmethod
+    def log(msg):
+        log(msg)
+
+    @staticmethod
+    def strip_hidden(s):
+        return strip_hidden(s)
+
+    @staticmethod
+    def _ago(t):
+        if not t:
+            return "?"
+        s = int(time.time() - t)
+        if s < 60:
+            return f"{s}秒"
+        if s < 3600:
+            return f"{s // 60}分{s % 60}秒"
+        return f"{s // 3600}小时{s % 3600 // 60}分"
+
+    @staticmethod
+    def _steps(run_id, n):
+        evs = q("SELECT type, data FROM events WHERE run_id=? AND type IN ('step','result') "
+                "ORDER BY seq DESC LIMIT ?", (run_id, n * 2))
+        out = []
+        for e in reversed(evs):
+            d = json.loads(e["data"])
+            if e["type"] == "step":
+                out.append(f"  · {d.get('name')} {d.get('detail') or ''}".rstrip())
+            elif out:
+                out[-1] += f" → {(d.get('text') or '')[:80]}"
+        return out[-n:]
+
+    def describe_tasks(self, current_run=None, brief=False):
+        rows = q("""SELECT r.id, r.status, r.model, r.created_at, r.started_at, r.finished_at, r.user_text,
+                    c.title FROM runs r LEFT JOIN conversations c ON c.id=r.conv_id
+                    WHERE r.status IN ('running','queued') OR r.finished_at > ?
+                    ORDER BY r.created_at DESC LIMIT 20""", (time.time() - 6 * 3600,))
+        if brief:
+            active_rows = [r for r in rows if r["status"] in ("running", "queued") and r["id"] != current_run]
+            return "\n".join(f"- 「{r['title']}」{'在跑' if r['status'] == 'running' else '排队中'}，"
+                             f"已 {self._ago(r['started_at'] or r['created_at'])}：{(r['user_text'] or '')[:40]}"
+                             for r in active_rows)
+        lines = []
+        for r in rows:
+            mark = "（就是你现在这条）" if r["id"] == current_run else ""
+            if r["status"] == "running":
+                head = f"● 在跑 {self._ago(r['started_at'] or r['created_at'])}"
+            elif r["status"] == "queued":
+                head = "○ 排队中"
+            else:
+                head = {"done": "✓ 完成", "stopped": "■ 已停止", "error": "✗ 出错"}.get(r["status"], r["status"])
+                head += f"（{self._ago(r['finished_at'])}前）"
+            lines.append(f"{head} 对话「{r['title']}」{mark} 模型 {r['model']}\n  用户说：{(r['user_text'] or '')[:80]}")
+            if r["status"] == "running" and r["id"] != current_run:
+                lines += self._steps(r["id"], 4)
+        return "\n".join(lines) or "最近 6 小时没有任务。"
+
+    def task_detail(self, key):
+        key = key.strip()
+        conv = q1("SELECT * FROM conversations WHERE id=?", (key,)) or \
+            q1("SELECT * FROM conversations WHERE title LIKE ? ORDER BY updated_at DESC LIMIT 1", (f"%{key}%",))
+        if not conv:
+            return f"没找到标题包含“{key}”的对话。"
+        run = q1("SELECT * FROM runs WHERE conv_id=? ORDER BY created_at DESC LIMIT 1", (conv["id"],))
+        if not run:
+            return f"对话「{conv['title']}」还没有任务。"
+        out = [f"对话「{conv['title']}」最近一次任务：{run['status']}，模型 {run['model']}",
+               f"用户说：{(run['user_text'] or '')[:300]}", "步骤："]
+        out += self._steps(run["id"], 30) or ["  （还没有工具调用）"]
+        msg = q1("SELECT content FROM messages WHERE id=?", (run["asst_msg_id"],))
+        if msg and msg["content"]:
+            out.append("回答：" + msg["content"][:1500])
+        if run["error"]:
+            out.append("错误：" + run["error"])
+        return "\n".join(out)
 
 
-def parse_reasoning(chunk):
-    """agent-bridge 每次推一段完整的进度（一次 emit），按开头的符号分类。"""
-    s = chunk.strip("\n")
-    t = s.strip()
-    if not t:
-        return None
-    m = _TOOL.match(t)
-    if m:
-        return "step", {"name": m.group(1).strip(), "detail": _unquote(m.group(2))}
-    m = _WORKER.match(t)
-    if m:
-        return "step", {"name": m.group(1).strip(), "detail": _unquote(m.group(2)), "kind": "worker"}
-    if t.startswith("↳"):
-        body = t[1:].strip()
-        if body.startswith("📤"):
-            body = body[1:].strip()
-        return "result", {"text": _unquote(body)}
-    if t.startswith("💬"):
-        return "text", {"text": t[1:].strip()}
-    if t.startswith(_META_START) or "| 耗时" in t or "工作目录" in t:
-        return "meta", {"text": t}
-    if t[0] in "📝⏳⚠❌🛑⏱":
-        return "note", {"text": t}
-    return "thinking", {"text": chunk}
+RUNTIME = Runtime()
+AGENTS = []
+LOOP = asyncio.new_event_loop()
+active = {}          # run_id -> RunContext
 
 
-# ================= 后台跑一次回复 =================
-
-def upstream_conn(timeout=900):
-    return http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=timeout)
+def agent_for(model):
+    return next(a for a in AGENTS if a.handles(model))
 
 
-def up_headers(stream=True):
-    h = {"Authorization": f"Bearer {UP_KEY}", "Content-Type": "application/json"}
-    if stream:
-        h["Accept"] = "text/event-stream"
-    return h
+# ================= 跑回复（都在 LOOP 线程里） =================
+
+def history_before(conv_id, ord_):
+    rows = q("SELECT role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
+             "AND content != '' ORDER BY ord", (conv_id, ord_))
+    return [{"role": r["role"], "content": r["content"]} for r in rows]
 
 
-def run_worker(run_id):
+async def execute(run_id, resumed=False):
+    from agents import Outcome
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
     if not run:
         return
-    req = json.loads(run["request"])
-    parts, status, error = [], "done", None
-    conn = upstream_conn()
-    upstreams[run_id] = conn
-    try:
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(req).encode(), headers=up_headers())
-        resp = conn.getresponse()
-        if resp.status != 200:
-            body = resp.read(8000).decode("utf-8", "replace")
-            try:
-                msg = json.loads(body).get("detail") or json.loads(body)["error"]["message"]
-            except Exception:
-                msg = body[:300]
-            raise RuntimeError(f"模型接口返回 {resp.status}：{msg}")
-        while True:
-            raw = resp.readline()
-            if not raw:
-                break
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                obj = json.loads(data)
-            except ValueError:
-                continue
-            ch = (obj.get("choices") or [{}])[0]
-            delta = ch.get("delta") or {}
-            r = delta.get("reasoning_content") or delta.get("reasoning")
-            if r:
-                ev = parse_reasoning(r)
-                if ev:
-                    add_event(run_id, *ev)
-            c = delta.get("content")
-            if c:
-                parts.append(c)
-        if run_id in stopping:
-            status = "stopped"
-    except Exception as e:
-        if run_id in stopping:
-            status = "stopped"
-        else:
-            status, error = "error", (str(e) or type(e).__name__)
-    finally:
-        upstreams.pop(run_id, None)
-        try:
-            conn.close()
-        except Exception:
-            pass
+    conv = q1("SELECT * FROM conversations WHERE id=?", (run["conv_id"],))
+    asst = q1("SELECT ord FROM messages WHERE id=?", (run["asst_msg_id"],))
+    agent = agent_for(run["model"])
+    ctx = RunContext(run, conv, history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1), agent, resumed)
+    ctx.loop = LOOP
+    ctx.task = asyncio.current_task()
+    active[run_id] = ctx
+    if not resumed:
+        x("UPDATE runs SET started_at=? WHERE id=?", (time.time(), run_id))
 
-    content = strip_hidden("".join(parts)).strip()
-    if not content and status == "stopped":
+    async def ticker():
+        while True:
+            await asyncio.sleep(RunContext.DELTA_FLUSH)
+            ctx.flush_if_stale()
+    tick = asyncio.create_task(ticker())
+    try:
+        if resumed and not agent.can_reattach:
+            ctx.emit("note", {"text": "⚠️ 服务器上的后端重启了，这条回复被中断"})
+            out = Outcome("error", "", "后端重启，回复中断了，可以再发一次")
+        else:
+            if resumed:
+                ctx.emit("meta", {"text": "🔗 后端重启，重新接上任务"})
+            out = await asyncio.wait_for(agent.run(ctx), MAX_RUNTIME)
+    except asyncio.CancelledError:
+        out = Outcome("stopped", ctx.partial_text())
+    except asyncio.TimeoutError:
+        out = Outcome("error", ctx.partial_text(), f"超过最长运行时间 {MAX_RUNTIME // 60} 分钟")
+    except Exception as e:
+        log(traceback.format_exc())
+        out = Outcome("error", ctx.partial_text(), str(e) or type(e).__name__)
+    finally:
+        tick.cancel()
+        ctx.flush()
+    if ctx.stop_requested and out.status == "error":
+        out.status = "stopped"
+    finish(ctx, out)
+
+
+def finish(ctx, out):
+    run_id = ctx.run_id
+    active.pop(run_id, None)
+    run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
+    if not run:      # 对话在运行中被删了
+        ctx.closed = True
+        x("DELETE FROM events WHERE run_id=?", (run_id,))
+        return
+    content = strip_hidden(out.content or "").strip()
+    if not content and out.status == "stopped":
         content = "（已停止）"
     if content:
-        add_event(run_id, "content", {"text": content})
+        ctx.emit("content", {"text": content})
+    ctx.closed = True
     now = time.time()
-    if not q1("SELECT id FROM runs WHERE id=?", (run_id,)):   # 对话在运行中被删了
-        x("DELETE FROM events WHERE run_id=?", (run_id,))
-        stopping.discard(run_id)
-        return
     with db_lock:
-        db.execute("UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", (status, error, now, run_id))
-        db.execute("UPDATE messages SET content=?, status=? WHERE id=?",
-                   (content, status if not error else "error", run["asst_msg_id"]))
+        db.execute("UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", (out.status, out.error, now, run_id))
+        db.execute("UPDATE messages SET content=?, status=? WHERE id=?", (content, out.status, run["asst_msg_id"]))
         db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, run["conv_id"]))
-    add_event(run_id, "end", {"status": status, "error": error})
-    stopping.discard(run_id)
+    add_event(run_id, "end", {"status": out.status, "error": out.error})
+    start_next(run["conv_id"])
 
 
-def start_run(run_id):
-    threading.Thread(target=run_worker, args=(run_id,), daemon=True, name=f"run-{run_id[:8]}").start()
+def start_next(conv_id):
+    """这个对话里还有排队的消息就接着跑。"""
+    nxt = q1("SELECT id FROM runs WHERE conv_id=? AND status='queued' ORDER BY created_at LIMIT 1", (conv_id,))
+    if nxt and not q1("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,)):
+        with db_lock:
+            db.execute("UPDATE runs SET status='running' WHERE id=?", (nxt["id"],))
+            db.execute("UPDATE messages SET status='running' WHERE run_id=?", (nxt["id"],))
+        LOOP.create_task(execute(nxt["id"]))
 
 
-def stop_run(run_id):
+async def request_stop(run_id):
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
-    if not run or run["status"] != "running" or run_id in stopping:
+    if not run:
         return
-    stopping.add(run_id)
-    add_event(run_id, "note", {"text": "🛑 正在停止…"})
-    req = json.loads(run["request"])
-    stop_req = {"model": req["model"], "stream": False, "session_id": req["session_id"],
-                "messages": [m for m in req["messages"] if m.get("role") != "system"]
-                + [{"role": "user", "content": "/stop"}]}
-    try:
-        conn = upstream_conn(timeout=30)
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(stop_req).encode(), headers=up_headers(False))
-        conn.getresponse().read()
-        conn.close()
-    except Exception:
-        pass
+    if run["status"] == "queued":
+        with db_lock:
+            db.execute("UPDATE runs SET status='stopped', finished_at=? WHERE id=?", (time.time(), run_id))
+            db.execute("UPDATE messages SET status='stopped', content='（已取消）' WHERE id=?", (run["asst_msg_id"],))
+        add_event(run_id, "content", {"text": "（已取消）"})
+        add_event(run_id, "end", {"status": "stopped", "error": None})
+        return
+    ctx = active.get(run_id)
+    if not ctx or ctx.stop_requested:
+        return
+    ctx.stop_requested = True
+    ctx.emit("note", {"text": "🛑 正在停止…"})
 
-    def force():
-        time.sleep(STOP_GRACE)
-        c = upstreams.get(run_id)
-        if c is not None:
-            try:
-                c.sock and c.sock.shutdown(2)
-            except Exception:
-                pass
-            try:
-                c.close()
-            except Exception:
-                pass
-    threading.Thread(target=force, daemon=True).start()
+    async def force():
+        await asyncio.sleep(FORCE_STOP_AFTER)
+        if active.get(run_id) is ctx and ctx.task:
+            ctx.task.cancel()
+    LOOP.create_task(force())
+    try:
+        await agent_for(ctx.model).stop(ctx)
+    except Exception:
+        log(traceback.format_exc())
+
+
+def submit(coro):
+    return asyncio.run_coroutine_threadsafe(coro, LOOP)
 
 
 def resume_unfinished():
-    """服务重启时还在跑的回复：用同样的请求重新接上 agent-bridge 里的任务。"""
     for r in q("SELECT id FROM runs WHERE status='running'"):
-        add_event(r["id"], "meta", {"text": "🔗 后端重启，重新接上任务"})
-        start_run(r["id"])
+        submit(execute(r["id"], resumed=True))
+    for c in q("SELECT DISTINCT conv_id FROM runs WHERE status='queued'"):
+        LOOP.call_soon_threadsafe(start_next, c["conv_id"])
 
 
 # ================= 对话 =================
 
 def conv_title(text):
-    one = " ".join(text.split())
-    return one[:24] or "新对话"
+    return " ".join(text.split())[:24] or "新对话"
 
 
 def message_out(m):
     out = {k: m[k] for k in ("id", "role", "content", "status", "model", "run_id", "created_at")}
     if m["role"] == "assistant" and m["run_id"]:
-        evs = q("SELECT seq, type, data FROM events WHERE run_id=? ORDER BY seq", (m["run_id"],))
-        out["events"] = [{"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])} for e in evs]
+        out["events"] = load_events(m["run_id"])
     return out
 
 
@@ -311,50 +463,36 @@ def create_message(conv_id, body):
     now = time.time()
     with db_lock:
         conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
-        if conv and q1("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,)):
-            return 409, {"error": {"message": "上一条回复还在进行，可以先停止它。"}}
         if not conv:
             db.execute("INSERT INTO conversations(id, title, model, created_at, updated_at) VALUES(?,?,?,?,?)",
                        (conv_id, conv_title(text), model, now, now))
         else:
             db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
-        prev = q("SELECT role, content FROM messages WHERE conv_id=? AND status IN ('done','stopped') "
-                 "AND content != '' ORDER BY ord", (conv_id,))
-        used = q1("SELECT 1 AS x FROM runs WHERE conv_id=? AND model=? AND status != 'error'", (conv_id, model))
-        n = (q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,)) or {"n": 0})["n"]
-
-        msgs = []
-        if system:
-            msgs.append({"role": "system", "content": system})
-        if prev and not used:
-            # 这个智能体还没参与过这个对话：把之前的内容一起发过去，让它接得上
-            hist, total = [], 0
-            for m in reversed(prev):
-                total += len(m["content"])
-                if total > HISTORY_CHARS:
-                    break
-                hist.append({"role": m["role"], "content": m["content"]})
-            msgs += list(reversed(hist))
-        msgs.append({"role": "user", "content": text})
-        req = {"model": model, "stream": True, "session_id": conv_id, "messages": msgs}
-
+        busy = q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
+        status = "queued" if busy else "running"
+        n = q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,))["n"]
         user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)",
                    (user_id, conv_id, n + 1, "user", text, "done", model, None, now))
         db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)",
-                   (asst_id, conv_id, n + 2, "assistant", "", "running", model, run_id, now))
-        db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?)",
-                   (run_id, conv_id, asst_id, model, json.dumps(req, ensure_ascii=False), "running", None, now, None))
+                   (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now))
+        db.execute("INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, "
+                   "finished_at, user_text, system) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system))
         conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         user_m = q1("SELECT * FROM messages WHERE id=?", (user_id,))
         asst_m = q1("SELECT * FROM messages WHERE id=?", (asst_id,))
-    start_run(run_id)
+    if status == "queued":
+        add_event(run_id, "note", {"text": "⏳ 等上一条回复完成后接着处理"})
+    else:
+        submit(execute(run_id))
     return 200, {"conversation": conv, "user_message": message_out(user_m),
                  "assistant_message": message_out(asst_m), "run_id": run_id}
 
 
 def list_conversations():
-    rows = q("""SELECT c.*, (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status='running') AS running,
+    rows = q("""SELECT c.*,
+                (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
                 (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
                 FROM conversations c ORDER BY updated_at DESC LIMIT 500""")
     for r in rows:
@@ -371,16 +509,29 @@ def get_conversation(conv_id):
     return {"conversation": conv, "messages": [message_out(m) for m in msgs]}
 
 
+async def _stop_deleted(ctx):
+    ctx.stop_requested = True
+    try:
+        await agent_for(ctx.model).stop(ctx)
+    finally:
+        await asyncio.sleep(FORCE_STOP_AFTER)
+        if ctx.task and not ctx.task.done():
+            ctx.task.cancel()
+
+
 def delete_conversation(conv_id):
-    for r in q("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,)):
-        stop_run(r["id"])
+    runs = q("SELECT id, status FROM runs WHERE conv_id=?", (conv_id,))
     with db_lock:
-        runs = [r["id"] for r in q("SELECT id FROM runs WHERE conv_id=?", (conv_id,))]
-        for rid in runs:
-            db.execute("DELETE FROM events WHERE run_id=?", (rid,))
+        for r in runs:
+            db.execute("DELETE FROM events WHERE run_id=?", (r["id"],))
         db.execute("DELETE FROM runs WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
+        db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
+    for r in runs:     # 还在跑的停掉（行已删，结束时不会再写回）
+        ctx = active.get(r["id"])
+        if ctx:
+            submit(_stop_deleted(ctx))
 
 
 # ================= HTTP =================
@@ -396,6 +547,10 @@ ROUTES = [
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "events"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
 ]
+
+
+def upstream_conn(timeout):
+    return http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=timeout)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -458,15 +613,16 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as e:
                     return self._err(400, str(e) or "请求格式不对。")
                 except Exception as e:
+                    log(traceback.format_exc())
                     return self._err(500, f"后端出错：{type(e).__name__}")
         return self._err(404, "没有这个接口。")
 
     # ---- v2 ----
 
     def r_models(self, query):
-        conn = upstream_conn(timeout=30)
+        conn = upstream_conn(30)
         try:
-            conn.request("GET", "/v1/models", headers=up_headers(False))
+            conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {UP_KEY}"})
             resp = conn.getresponse()
             data = resp.read()
         finally:
@@ -474,7 +630,7 @@ class Handler(BaseHTTPRequestHandler):
         if resp.status != 200:
             return self._err(502, f"模型接口返回 {resp.status}")
         ids = [m.get("id") for m in json.loads(data).get("data", []) if m.get("id")]
-        self._send(200, {"data": [{"id": i} for i in ids]})
+        self._send(200, {"data": [{"id": i, "agent": agent_for(i).id} for i in ids]})
 
     def r_list(self, query):
         self._send(200, {"data": list_conversations()})
@@ -499,12 +655,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, obj)
 
     def r_stop(self, run_id, query):
-        threading.Thread(target=stop_run, args=(run_id,), daemon=True).start()
+        submit(request_stop(run_id))
         self._send(200, {"ok": True})
 
     def r_events(self, run_id, query):
-        run = q1("SELECT id FROM runs WHERE id=?", (run_id,))
-        if not run:
+        if not q1("SELECT id FROM runs WHERE id=?", (run_id,)):
             return self._err(404, "没有这条回复。")
         try:
             after = int((query.get("after") or ["0"])[0])
@@ -523,19 +678,21 @@ class Handler(BaseHTTPRequestHandler):
                 seen = gen[0]
             evs = q("SELECT seq, type, data FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 500",
                     (run_id, after))
-            for e in evs:
-                payload = json.dumps({"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])},
-                                     ensure_ascii=False)
-                self._chunk(f"id: {e['seq']}\ndata: {payload}\n\n".encode())
-                after = e["seq"]
-                if e["type"] == "end":
-                    self._chunk(b"")  # 结束
-                    return
             if evs:
+                out = []
+                for e in evs:
+                    payload = json.dumps({"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])},
+                                         ensure_ascii=False)
+                    out.append(f"id: {e['seq']}\ndata: {payload}\n\n")
+                    after = e["seq"]
+                    if e["type"] == "end":
+                        self._chunk("".join(out).encode())
+                        self._chunk(b"")
+                        return
+                self._chunk("".join(out).encode())
                 continue
             status = (q1("SELECT status FROM runs WHERE id=?", (run_id,)) or {}).get("status")
-            if status != "running":
-                # 结束前可能刚好又写进了事件，再查一遍
+            if status not in ("running", "queued"):
                 if q1("SELECT seq FROM events WHERE run_id=? AND seq>? LIMIT 1", (run_id, after)):
                     continue
                 end = {"seq": after, "type": "end", "data": {"status": status}}
@@ -558,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
             if n <= 0 or n > MAX_BODY:
                 return self._err(400, "请求内容为空或太大。")
             body = self.rfile.read(n)
-        conn = upstream_conn(timeout=3600)
+        conn = upstream_conn(3600)
         try:
             headers = {"Authorization": f"Bearer {UP_KEY}", "Accept": self.headers.get("Accept", "*/*")}
             if body is not None:
@@ -601,7 +758,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    from agents import build_agents
     db_init()
+    AGENTS.extend(build_agents(RUNTIME))
+    log("智能体：" + "、".join(a.id for a in AGENTS))
+    threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
     resume_unfinished()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(LISTEN, Handler).serve_forever()
