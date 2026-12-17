@@ -3,10 +3,9 @@
 
 - 监听 127.0.0.1:8095，nginx 把 https://rakazo.laiapi.cn:8443/xuyu/api/ 转到这里
 - App 用访问密码（XUYU_ACCESS_CODE）认证
-- claude-code 用 Claude Agent SDK 直接驱动（agents/claude_sdk.py），
-  其余模型经本机 agent-bridge（127.0.0.1:8000）转发（agents/bridge.py）
-
-v1（旧版 App 用）：原样转发 GET /v1/models、POST /v1/chat/completions 到 agent-bridge。
+- 所有回复都由 Claude Agent SDK 驱动 Claude Code 来跑（agents/claude_sdk.py），
+  上游是 ANTHROPIC_BASE_URL（Modelflare），App 选的模型就是上游的模型名。
+  不再经过 agent-bridge；旧版 App 用的 /v1 接口已停用。
 
 v2（新版 App 用）：对话和回复都存在服务器上，回复在后台跑，和手机的连接无关。
   GET    /v2/models
@@ -22,7 +21,6 @@ v2（新版 App 用）：对话和回复都存在服务器上，回复在后台�
 """
 import asyncio
 import hmac
-import http.client
 import json
 import os
 import re
@@ -39,15 +37,12 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 密钥读进来以后从环境变量里拿掉，免得传给 Claude Code 子进程
-UP_KEY = os.environ.pop("AGENT_API_KEY")
+os.environ.pop("AGENT_API_KEY", None)
 ACCESS = os.environ.pop("XUYU_ACCESS_CODE").strip()
 os.environ.pop("ATOMIC_SERVE_KEY", None)
 
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
-UP_HOST = os.getenv("XUYU_UPSTREAM_HOST", "127.0.0.1")
-UP_PORT = int(os.getenv("XUYU_UPSTREAM_PORT", "8000"))
 DB_PATH = os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db")
-V1_ALLOWED = {("GET", "/v1/models"), ("POST", "/v1/chat/completions")}
 MAX_BODY = 20 * 1024 * 1024
 FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))   # 请求停止后这么久还没结束，就直接取消
 MAX_RUNTIME = 7200
@@ -58,7 +53,7 @@ def log(msg):
 
 
 def strip_hidden(s):
-    """去掉 agent-bridge 嵌在回复里的零宽令牌（这里按对话 ID 续接，不需要它们）。"""
+    """去掉回复里的零宽字符。"""
     return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" or ch == "\u200d")
 
 
@@ -227,8 +222,6 @@ class RunContext:
 # ================= 给智能体用的运行时（也给 Claude 的 xuyu 工具用） =================
 
 class Runtime:
-    up_host, up_port, up_key = UP_HOST, UP_PORT, UP_KEY
-
     @staticmethod
     def log(msg):
         log(msg)
@@ -549,10 +542,6 @@ ROUTES = [
 ]
 
 
-def upstream_conn(timeout):
-    return http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=timeout)
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "xuyu-backend"
@@ -596,11 +585,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self._send(200, {"ok": True})
         if path.startswith("/v1/"):
-            if (method, path) not in V1_ALLOWED:
-                return self._err(404, "没有这个接口。")
-            if not self._authorized():
-                return self._err(401, "访问密码不对，请到设置里重新填写。")
-            return self._proxy_v1(method, path)
+            return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in ROUTES:
             mt = rx.match(path)
             if m == method and mt:
@@ -620,29 +605,12 @@ class Handler(BaseHTTPRequestHandler):
     # ---- v2 ----
 
     def r_models(self, query):
-        """模型列表：先是 Claude Agent SDK 能用的上游模型（默认的排第一），
-        再是 agent-bridge 里的其他智能体（它的 claude-code 已由 SDK 代替，不再列出）。"""
+        """模型列表：Claude Agent SDK 能用的上游模型，默认的排第一。"""
         out = []
         for a in AGENTS:
             choices = getattr(a, "model_choices", None)
             if choices:
                 out += choices()
-        try:
-            conn = upstream_conn(30)
-            try:
-                conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {UP_KEY}"})
-                resp = conn.getresponse()
-                data = resp.read()
-            finally:
-                conn.close()
-            if resp.status == 200:
-                for m in json.loads(data).get("data", []):
-                    i = m.get("id")
-                    if i and agent_for(i).id == "bridge":
-                        out.append({"id": i, "label": i, "agent": "bridge", "group": "其他智能体",
-                                    "default": False})
-        except OSError:
-            pass
         if not out:
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
@@ -721,43 +689,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._chunk(b": ping\n\n")
                 last_ping = time.monotonic()
 
-    # ---- v1 ----
-
-    def _proxy_v1(self, method, path):
-        body = None
-        if method == "POST":
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > MAX_BODY:
-                return self._err(400, "请求内容为空或太大。")
-            body = self.rfile.read(n)
-        conn = upstream_conn(3600)
-        try:
-            headers = {"Authorization": f"Bearer {UP_KEY}", "Accept": self.headers.get("Accept", "*/*")}
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            self.send_response(resp.status)
-            self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            while True:
-                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
-                if not chunk:
-                    break
-                self._chunk(chunk)
-            self._chunk(b"")
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            try:
-                self._err(502, f"后端连不上模型接口：{type(e).__name__}")
-            except Exception:
-                pass
-        finally:
-            conn.close()
 
     def do_GET(self):
         self._handle("GET")

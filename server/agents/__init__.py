@@ -46,12 +46,6 @@ class Agent:
 
 
 def build_agents(runtime):
-    from .bridge import BridgeAgent
-    agents = []
-    try:
-        from .claude_sdk import ClaudeSDKAgent
-        agents.append(ClaudeSDKAgent(runtime))
-    except ImportError as e:          # 没装 SDK 时退回中转
-        runtime.log(f"Claude Agent SDK 不可用，claude-code 走中转：{e}")
-    agents.append(BridgeAgent(runtime))   # 兜底：其余模型都交给 agent-bridge
-    return agents
+    # 只用 Claude Agent SDK：所有模型都交给它
+    from .claude_sdk import ClaudeSDKAgent
+    return [ClaudeSDKAgent(runtime)]

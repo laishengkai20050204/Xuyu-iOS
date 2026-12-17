@@ -4,3 +4,4 @@ out/
 DerivedData/
 .DS_Store
 Xuyu/Info.plist
+__pycache__/

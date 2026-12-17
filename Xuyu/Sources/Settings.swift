@@ -73,7 +73,7 @@ final class SettingsStore: ObservableObject {
         return id.components(separatedBy: "/").last ?? id
     }
 
-    /// 按分组排好：Claude Agent 在前，其他智能体在后。
+    /// 按后端给的分组排好。
     var modelGroups: [(String, [ModelInfo])] {
         var order: [String] = []
         var map: [String: [ModelInfo]] = [:]

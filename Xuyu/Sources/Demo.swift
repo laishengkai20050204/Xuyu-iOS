@@ -10,7 +10,8 @@ enum Demo {
                   agent: "claude-sdk", isDefault: true),
         ModelInfo(id: "claude-agent/claude-opus-4-6", label: "claude-opus-4-6", group: "Claude Agent · Modelflare",
                   agent: "claude-sdk"),
-        ModelInfo(id: "atomic-agent", label: "atomic-agent", group: "其他智能体", agent: "bridge")
+        ModelInfo(id: "claude-agent/claude-sonnet-5-5", label: "claude-sonnet-5-5", group: "Claude Agent · Modelflare",
+                  agent: "claude-sdk")
     ]
 
     static let question = "帮我讲讲快速排序，再给一段 Swift 代码"

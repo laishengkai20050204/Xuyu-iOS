@@ -9,7 +9,6 @@ import asyncio
 import json
 import os
 import re
-import sqlite3
 import time
 import urllib.request
 
@@ -22,7 +21,6 @@ from . import Agent, Outcome
 WORKDIR = os.getenv("CLAUDE_WORKDIR") or os.path.expanduser("~")
 MAX_CONCURRENT = int(os.getenv("XUYU_CLAUDE_MAX", "2"))     # 4G 内存的服务器，同时最多跑两个
 EFFORT = os.getenv("XUYU_CLAUDE_EFFORT", "high")
-BRIDGE_DB = os.getenv("XUYU_BRIDGE_DB", "/home/ubuntu/agent-bridge/sessions.sqlite")
 HISTORY_CHARS = 60000
 
 # 每个工具调用在列表里显示哪一项
@@ -33,16 +31,8 @@ PRIMARY = {"Bash": "command", "Read": "file_path", "Write": "file_path", "Edit":
 
 
 def claude_model():
-    """和 agent-bridge 控制页面设的 Claude Code 模型保持一致；读不到就用 .env 的 ANTHROPIC_MODEL。"""
-    try:
-        c = sqlite3.connect(f"file:{BRIDGE_DB}?mode=ro", uri=True, timeout=2)
-        row = c.execute("SELECT v FROM settings WHERE k='claude_model'").fetchone()
-        c.close()
-        if row and row[0]:
-            return row[0]
-    except Exception:
-        pass
-    return os.getenv("ANTHROPIC_MODEL")
+    """默认模型：XUYU_DEFAULT_MODEL，没设就用 ANTHROPIC_MODEL。"""
+    return os.getenv("XUYU_DEFAULT_MODEL") or os.getenv("ANTHROPIC_MODEL")
 
 
 PREFIX = "claude-agent/"      # App 里的模型名：claude-agent/<Modelflare 上的模型>
@@ -138,11 +128,11 @@ class ClaudeSDKAgent(Agent):
         return model_choices()
 
     def handles(self, model):
-        return model.startswith(PREFIX) or model == "claude-code" or model.startswith("claude")
+        return True       # 只有这一个智能体，旧对话里的其他模型名也按默认模型跑
 
     @staticmethod
     def upstream_model(model):
-        """App 选了具体模型就用它；旧名字 claude-code 用 agent-bridge 控制页设的模型。"""
+        """App 选了具体模型就用它；旧名字（claude-code 等）用默认模型。"""
         if model.startswith(PREFIX) and len(model) > len(PREFIX):
             return model[len(PREFIX):]
         return claude_model()
@@ -153,7 +143,7 @@ class ClaudeSDKAgent(Agent):
         env = {}
         model = self.upstream_model(app_model or "")
         if model:
-            # 只用环境变量指定模型，子智能体和后台小任务也用同一个（和 agent-bridge 做法一致）
+            # 只用环境变量指定模型，子智能体和后台小任务也用同一个
             env.update(ANTHROPIC_MODEL=model, CLAUDE_CODE_SUBAGENT_MODEL=model, ANTHROPIC_DEFAULT_HAIKU_MODEL=model)
         if EFFORT in ("none", "off"):
             env.update(CLAUDE_CODE_DISABLE_THINKING="1", MAX_THINKING_TOKENS="0")

@@ -306,7 +306,7 @@ enum BackendAPI {
 
 // MARK: - 模型列表
 
-/// 后端给的一个可选模型：Claude Agent（Modelflare 上的模型）或者其他智能体。
+/// 后端给的一个可选模型：Claude Agent 能用的 Modelflare 模型。
 struct ModelInfo: Codable, Hashable, Identifiable {
     var id: String
     var label: String
