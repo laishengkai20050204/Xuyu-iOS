@@ -42,14 +42,12 @@ enum Demo {
                                            ChatMessage(id: id + "-a", role: .assistant, content: a)],
                                 loaded: true)
         }
-        var list = [
+        return [
             conv("408 页面置换算法", "LRU 和 Clock 算法有什么区别？",
                  "LRU 淘汰最久没被访问的页面，Clock 用一个访问位近似 LRU，开销更小。", hoursAgo: 2),
             conv("今天的复习计划", "帮我排一下今天的复习", "上午数学二真题，下午 408，晚上政治背诵。", hoursAgo: 30),
             conv("润色自我介绍", "帮我润色一段自我介绍", "好的，这是润色后的版本……", hoursAgo: 24 * 9)
         ]
-        list[0].running = true
-        return list
     }
 
     /// 假的一次回复：会话信息、思考、几个工具步骤、逐字正文、结束。
