@@ -14,12 +14,19 @@ p.add_argument("--min-os", required=True)
 p.add_argument("--bundle-id", required=True)
 p.add_argument("--commit-msg", default="")
 p.add_argument("--out", required=True)
+p.add_argument("--download-base", default="",
+               help="国内镜像地址（服务器上的 /xuyu 目录）；留空就用 GitHub 地址")
 a = p.parse_args()
 
 base = f"https://github.com/{a.repo}"
 raw = f"https://raw.githubusercontent.com/{a.repo}/main"
-icon = f"{raw}/Xuyu/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
-ipa = f"{base}/releases/download/{a.tag}/Xuyu.ipa"
+if a.download_base:
+    mirror = a.download_base.rstrip("/")
+    icon = f"{mirror}/icon.png"
+    ipa = f"{mirror}/Xuyu-{a.build}.ipa"
+else:
+    icon = f"{raw}/Xuyu/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+    ipa = f"{base}/releases/download/{a.tag}/Xuyu.ipa"
 now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
 notes = a.commit_msg or f"构建 {a.build}"
 desc = "一个简洁的 AI 聊天 App，连接任何 OpenAI 兼容接口。对话只保存在手机上。"

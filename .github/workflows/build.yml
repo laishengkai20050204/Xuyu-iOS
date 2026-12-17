@@ -21,6 +21,8 @@ jobs:
       APP_NAME: Xuyu
       BUNDLE_ID: app.xuyu.chat
       MIN_OS: "17.0"
+      # 国内镜像：服务器上的 xuyu-sync.timer 每 5 分钟把最新 Release 同步过去
+      DOWNLOAD_BASE: https://rakazo.laiapi.cn:8443/xuyu
     steps:
       - uses: actions/checkout@v4
 
@@ -85,7 +87,9 @@ jobs:
             --min-os "$MIN_OS" \
             --bundle-id "$BUNDLE_ID" \
             --commit-msg "$(git log -1 --pretty=%s)" \
+            --download-base "$DOWNLOAD_BASE" \
             --out out/source.json
+          cp Xuyu/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png out/icon.png
           cat out/source.json
 
       - name: Publish release
@@ -93,7 +97,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "build-$BUILD_NUM" \
-            out/$APP_NAME.ipa out/source.json \
+            out/$APP_NAME.ipa out/source.json out/icon.png \
             --title "絮语 $APP_VERSION" \
             --notes "$(git log -1 --pretty=%B)" \
             --latest

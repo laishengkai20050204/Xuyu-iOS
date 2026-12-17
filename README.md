@@ -14,10 +14,14 @@
 
 ## 用 SideStore 安装和更新
 
-源地址（在 SideStore 的「Sources」里添加）：
+源地址（在 SideStore 的「Sources」里添加，国内不用代理也能下载）：
 
 ```
-https://github.com/laishengkai20050204/Xuyu-iOS/releases/latest/download/source.json
+https://rakazo.laiapi.cn:8443/xuyu/source.json
 ```
+
+这是服务器上的镜像：服务器每 5 分钟检查一次最新的 Release，有新版本就把 ipa、图标和源文件同步过去。
+海外也可以直接用 GitHub 上的源：
+`https://github.com/laishengkai20050204/Xuyu-iOS/releases/latest/download/source.json`
 
 本地开发：`brew install xcodegen && xcodegen generate`，再用 Xcode 打开 `Xuyu.xcodeproj`。
