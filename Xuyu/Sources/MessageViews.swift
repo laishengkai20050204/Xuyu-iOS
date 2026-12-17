@@ -29,7 +29,7 @@ struct MessageRow: View {
     @ViewBuilder
     private var menuItems: some View {
         Button {
-            UIPasteboard.general.string = message.content
+            UIPasteboard.general.string = message.content.hiddenStripped
         } label: { Label("复制", systemImage: "doc.on.doc") }
         if message.role == .assistant && isLast && !store.isStreaming {
             Button {
@@ -206,7 +206,7 @@ struct CodeBlock: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    UIPasteboard.general.string = code
+                    UIPasteboard.general.string = code.hiddenStripped
                     Haptics.soft()
                     copied = true
                     Task {

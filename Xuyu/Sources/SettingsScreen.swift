@@ -6,43 +6,46 @@ struct SettingsScreen: View {
     @State private var loadingModels = false
     @State private var testing = false
     @State private var note: (ok: Bool, text: String)?
-    @State private var showKey = false
+    @State private var showCode = false
+    @State private var codeDraft = ""
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("例如 https://api.example.com/v1", text: $settings.baseURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                     HStack {
                         Group {
-                            if showKey {
-                                TextField("API Key", text: $settings.apiKey)
+                            if showCode {
+                                TextField("访问密码", text: $codeDraft)
                             } else {
-                                SecureField("API Key", text: $settings.apiKey)
+                                SecureField("访问密码", text: $codeDraft)
                             }
                         }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        Button { showKey.toggle() } label: {
-                            Image(systemName: showKey ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                        .submitLabel(.done)
+                        .onSubmit { Task { await saveCode() } }
+                        Button { showCode.toggle() } label: {
+                            Image(systemName: showCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
+                    if codeDraft != settings.apiKey {
+                        Button("保存并连接") { Task { await saveCode() } }
+                            .disabled(codeDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
                 } header: {
-                    Text("接口")
+                    Text("连接")
                 } footer: {
-                    Text("支持任何 OpenAI 兼容接口（比如 New API）。Key 只保存在这台手机的钥匙串里。")
+                    Text("模型接口和密钥都在你的服务器上配置，这里只需要填一次访问密码。密码只保存在这台手机的钥匙串里。")
                 }
 
                 Section("模型") {
-                    TextField("模型名称", text: $settings.model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if !settings.knownModels.isEmpty {
-                        Picker("从列表选择", selection: $settings.model) {
+                    if settings.knownModels.isEmpty {
+                        Text(settings.config.hasAccessCode ? "还没读到模型列表" : "填好访问密码后自动读取")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("当前模型", selection: $settings.model) {
                             if !settings.knownModels.contains(settings.model) {
                                 Text(settings.model.isEmpty ? "未选择" : settings.model).tag(settings.model)
                             }
@@ -54,12 +57,12 @@ struct SettingsScreen: View {
                         Task { await loadModels() }
                     } label: {
                         HStack {
-                            Text("获取模型列表")
+                            Text("刷新模型列表")
                             Spacer()
                             if loadingModels { ProgressView() }
                         }
                     }
-                    .disabled(loadingModels || settings.config.modelsURL == nil)
+                    .disabled(loadingModels || !settings.config.hasAccessCode)
                     Button {
                         Task { await test() }
                     } label: {
@@ -98,6 +101,16 @@ struct SettingsScreen: View {
                 }
 
                 Section {
+                    DisclosureGroup("高级") {
+                        TextField("后端地址", text: $settings.baseURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.footnote)
+                        if settings.baseURL != SettingsStore.defaultServer {
+                            Button("恢复默认地址") { settings.baseURL = SettingsStore.defaultServer }
+                        }
+                    }
                     LabeledContent("版本", value: appVersion)
                 } footer: {
                     Text("絮语 · 对话只保存在这台手机上。")
@@ -107,6 +120,7 @@ struct SettingsScreen: View {
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("设置")
             .scrollDismissesKeyboard(.interactively)
+            .onAppear { codeDraft = settings.apiKey }
         }
     }
 
@@ -117,16 +131,21 @@ struct SettingsScreen: View {
         return "\(v)（\(b)）"
     }
 
+    private func saveCode() async {
+        settings.apiKey = codeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        codeDraft = settings.apiKey
+        guard settings.config.hasAccessCode else { return }
+        await loadModels()
+    }
+
     private func loadModels() async {
         loadingModels = true
         defer { loadingModels = false }
         do {
-            let list = try await ChatAPI.fetchModels(config: settings.config)
-            settings.knownModels = list
-            if settings.model.isEmpty, let first = list.first { settings.model = first }
-            note = (true, "找到 \(list.count) 个模型")
+            let list = try await settings.refreshModels()
+            note = (true, "已连接，找到 \(list.count) 个模型")
         } catch {
-            note = (false, "获取失败：\(error.localizedDescription)")
+            note = (false, "连接失败：\(error.localizedDescription)")
         }
     }
 
@@ -137,9 +156,16 @@ struct SettingsScreen: View {
         do {
             let reply = try await ChatAPI.ping(config: settings.config)
             let secs = Date().timeIntervalSince(start)
-            note = (true, String(format: "连接成功（%.1f 秒）：", secs) + reply.prefix(40))
+            note = (true, String(format: "连接成功（%.1f 秒）：", secs) + reply.hiddenStripped.prefix(40))
         } catch {
             note = (false, "连接失败：\(error.localizedDescription)")
         }
+    }
+}
+
+extension String {
+    /// 去掉看不见的格式字符（后端用它们在回复里标记会话，复制时不需要）。
+    var hiddenStripped: String {
+        String(String.UnicodeScalarView(unicodeScalars.filter { $0.properties.generalCategory != .format }))
     }
 }

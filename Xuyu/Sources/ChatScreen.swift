@@ -115,7 +115,7 @@ struct ChatScreen: View {
             VStack(spacing: 6) {
                 Menu {
                     if settings.knownModels.isEmpty {
-                        Text("到设置里点“获取模型列表”")
+                        Text("到设置里填访问密码后自动读取")
                     }
                     ForEach(settings.knownModels, id: \.self) { id in
                         Button {
@@ -157,7 +157,7 @@ struct ChatScreen: View {
     }
 
     private func transcript() -> String {
-        messages.map { ($0.role == .user ? "我：" : "AI：") + $0.content }.joined(separator: "\n\n")
+        messages.map { ($0.role == .user ? "我：" : "AI：") + $0.content.hiddenStripped }.joined(separator: "\n\n")
     }
 }
 
@@ -185,7 +185,7 @@ struct EmptyState: View {
                 .multilineTextAlignment(.center)
             if !configured {
                 Button(action: openSettings) {
-                    Text("先去设置里填接口")
+                    Text("先去设置里填访问密码")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)

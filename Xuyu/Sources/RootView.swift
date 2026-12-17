@@ -51,6 +51,12 @@ struct RootView: View {
         .onAppear {
             if !settings.isConfigured { tab = .settings }
         }
+        .task {
+            // 每次启动从后端刷新模型列表，后端加了新模型这里就能看到。
+            if settings.config.hasAccessCode {
+                try? await settings.refreshModels()
+            }
+        }
     }
 
     private var bottomBars: some View {

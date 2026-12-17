@@ -15,7 +15,7 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "还没填好 API 地址或模型，请先到设置里填写。"
+            return "还没填访问密码或还没选模型，请先到设置里填写。"
         case .badResponse:
             return "服务器返回了无法识别的内容。"
         case .http(let code, let body):
