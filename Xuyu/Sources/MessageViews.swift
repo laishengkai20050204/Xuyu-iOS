@@ -17,12 +17,29 @@ struct MessageRow: View {
                     .textSelection(.enabled)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
-                    .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .background {
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Theme.userBubble)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(Theme.accent.opacity(0.14), lineWidth: 0.6)
+                            }
+                    }
                     .contextMenu { menuItems }
             }
         } else {
-            AssistantCard(message: message, isStreaming: isStreaming)
-                .contextMenu { menuItems }
+            VStack(alignment: .leading, spacing: 6) {
+                AssistantCard(message: message, isStreaming: isStreaming)
+                    .contextMenu { menuItems }
+                if isLast && !store.isStreaming && !message.content.isEmpty {
+                    MessageActions(message: message) {
+                        store.regenerate(config: settings.config)
+                    }
+                    .padding(.leading, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.isStreaming)
         }
     }
 
@@ -44,33 +61,67 @@ struct MessageRow: View {
     }
 }
 
+/// 最后一条回复下面的小按钮：复制、重新生成。
+struct MessageActions: View {
+    let message: ChatMessage
+    let regenerate: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button {
+                UIPasteboard.general.string = message.content.hiddenStripped
+                Haptics.soft()
+                copied = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    copied = false
+                }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 34, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("复制")
+            Button {
+                Haptics.tap()
+                regenerate()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(width: 34, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("重新生成")
+        }
+        .font(.system(size: 14, weight: .medium))
+        .foregroundStyle(.secondary)
+        .buttonStyle(PressableStyle(scale: 0.85))
+    }
+}
+
 struct AssistantCard: View {
     let message: ChatMessage
     let isStreaming: Bool
     @State private var showReasoning = false
 
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 26, style: .continuous) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let r = message.reasoning, !r.isEmpty {
-                DisclosureGroup(isExpanded: $showReasoning) {
-                    Text(r)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
-                } label: {
-                    Label(isStreaming && message.content.isEmpty ? "思考中" : "思考过程", systemImage: "brain")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .tint(.secondary)
+                ReasoningView(text: r,
+                              thinking: isStreaming && message.content.isEmpty,
+                              expanded: $showReasoning)
             }
 
             if message.content.isEmpty && message.errorText == nil {
                 TypingDots()
                     .padding(.vertical, 6)
+                    .transition(.opacity)
             } else if !message.content.isEmpty {
                 MarkdownText(text: message.content)
+                    .transition(.opacity)
             }
 
             if let err = message.errorText {
@@ -80,27 +131,80 @@ struct AssistantCard: View {
                     .textSelection(.enabled)
             }
         }
+        .animation(.easeOut(duration: 0.25), value: message.content.isEmpty)
         .padding(.horizontal, 18)
         .padding(.vertical, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.assistantCard, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(Theme.assistantCard, in: shape)
+        .overlay {
+            if isStreaming {
+                StreamingGlow(shape: shape)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.5), value: isStreaming)
     }
 }
 
-struct TypingDots: View {
-    @State private var on = false
+/// 思考过程：可以展开收起，思考中时文字上有一道光扫过。
+struct ReasoningView: View {
+    let text: String
+    let thinking: Bool
+    @Binding var expanded: Bool
+
     var body: some View {
-        HStack(spacing: 5) {
-            ForEach(0..<3) { i in
-                Circle()
-                    .fill(Color.secondary)
-                    .frame(width: 7, height: 7)
-                    .opacity(on ? 1 : 0.25)
-                    .scaleEffect(on ? 1 : 0.8)
-                    .animation(.easeInOut(duration: 0.6).repeatForever().delay(Double(i) * 0.18), value: on)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Haptics.tap()
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .symbolEffect(.pulse, isActive: thinking)
+                    Text(thinking ? "思考中" : "思考过程")
+                        .shimmer(thinking)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                Text(text)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.3)).frame(width: 2)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .onAppear { on = true }
+    }
+}
+
+/// 等第一个字时的三个跳动小点
+struct TypingDots: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 5) {
+                ForEach(0..<3, id: \.self) { i in
+                    let v = (sin(t * 6.0 - Double(i) * 0.8) + 1.0) / 2.0
+                    Circle()
+                        .fill(Theme.accent.opacity(0.3 + 0.7 * v))
+                        .frame(width: 7, height: 7)
+                        .offset(y: CGFloat(-4.0 * v))
+                }
+            }
+        }
+        .accessibilityLabel("正在回复")
     }
 }
 

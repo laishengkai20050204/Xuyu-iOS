@@ -4,6 +4,11 @@ import UIKit
 enum Theme {
     static let accent = Color(red: 0.357, green: 0.361, blue: 0.902)
     static let accentTeal = Color(red: 0.23, green: 0.65, blue: 0.76)
+    static let accentPink = Color(red: 0.93, green: 0.45, blue: 0.62)
+
+    /// 发送按钮、你的消息用的渐变
+    static let accentGradient = LinearGradient(colors: [accent, Color(red: 0.42, green: 0.36, blue: 0.95)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing)
 
     private static func dynamic(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> Color {
         Color(UIColor { trait in
@@ -93,13 +98,18 @@ extension View {
     /// 让页面顶部、底部有一条渐隐，内容从玻璃按钮下面滑过时更好看。
     func edgeFade(_ edge: VerticalEdge) -> some View {
         background {
-            LinearGradient(
-                colors: [Theme.background, Theme.background.opacity(0.85), Theme.background.opacity(0)],
-                startPoint: edge == .top ? .top : .bottom,
-                endPoint: edge == .top ? .bottom : .top
-            )
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            // 一层逐渐变淡的毛玻璃，背景的彩光还能透出来。
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .mask {
+                    LinearGradient(
+                        colors: [.black, .black.opacity(0.75), .black.opacity(0)],
+                        startPoint: edge == .top ? .top : .bottom,
+                        endPoint: edge == .top ? .bottom : .top
+                    )
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
         }
     }
 }

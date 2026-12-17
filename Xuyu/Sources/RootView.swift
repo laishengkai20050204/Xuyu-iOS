@@ -30,21 +30,21 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
+            AmbientBackground()
 
             switch tab {
             case .chat:
                 ChatScreen(tab: $tab)
-                    .transition(.opacity)
+                    .transition(.blurReplace)
             case .history:
                 HistoryScreen(tab: $tab)
-                    .transition(.opacity)
+                    .transition(.blurReplace)
             case .settings:
                 SettingsScreen()
-                    .transition(.opacity)
+                    .transition(.blurReplace)
             }
         }
-        .animation(.smooth(duration: 0.25), value: tab)
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: tab)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBars
         }
@@ -100,6 +100,7 @@ struct TabCapsule: View {
                     Image(systemName: t.icon)
                         .font(.system(size: 20, weight: selection == t ? .semibold : .regular))
                         .foregroundStyle(selection == t ? Color.primary : Color.secondary)
+                        .symbolEffect(.bounce.down, value: selection == t)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
                         .background {

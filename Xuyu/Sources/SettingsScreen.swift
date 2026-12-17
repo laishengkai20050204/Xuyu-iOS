@@ -117,7 +117,7 @@ struct SettingsScreen: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.background.ignoresSafeArea())
+            .background(AmbientBackground())
             .navigationTitle("设置")
             .scrollDismissesKeyboard(.interactively)
             .onAppear { codeDraft = settings.apiKey }

@@ -10,6 +10,7 @@ struct InputBar: View {
     var focused: FocusState<Bool>.Binding
 
     @State private var textBeforeSpeech = ""
+    @State private var sendTick = 0
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -62,7 +63,8 @@ struct InputBar: View {
                             .background(speech.isRecording ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.primary.opacity(0.05)),
                                         in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableStyle(scale: 0.88))
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
                 }
 
                 Button {
@@ -71,23 +73,41 @@ struct InputBar: View {
                     } else if canSend {
                         if speech.isRecording { speech.stop() }
                         Haptics.tap()
+                        sendTick += 1
                         store.send(text, config: settings.config)
                         text = ""
                     }
                 } label: {
                     Image(systemName: store.isStreaming ? "stop.fill" : "arrow.up")
                         .font(.system(size: store.isStreaming ? 15 : 18, weight: .bold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .foregroundStyle(canSend && !store.isStreaming ? Color.white : Color(uiColor: .systemBackground))
                         .frame(width: 42, height: 42)
-                        .background(Color.primary.opacity(store.isStreaming || canSend ? 1 : 0.25), in: Circle())
+                        .background {
+                            ZStack {
+                                Circle().fill(Color.primary.opacity(store.isStreaming ? 1 : 0.22))
+                                Circle().fill(Theme.accentGradient)
+                                    .opacity(canSend && !store.isStreaming ? 1 : 0)
+                                    .scaleEffect(canSend && !store.isStreaming ? 1 : 0.4)
+                            }
+                        }
+                        .shadow(color: Theme.accent.opacity(canSend && !store.isStreaming ? 0.35 : 0), radius: 8, y: 3)
                         .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.bounce.up, value: sendTick)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableStyle(scale: 0.88))
                 .disabled(!store.isStreaming && !canSend)
             }
             .padding(6)
             .padding(.leading, 0)
+            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: canSend)
+            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: store.isStreaming)
             .glass(RoundedRectangle(cornerRadius: 27, style: .continuous), interactive: true)
+            .overlay {
+                RoundedRectangle(cornerRadius: 27, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(focused.wrappedValue ? 0.35 : 0), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         }
         .onChange(of: speech.transcript) { _, t in
             guard speech.isRecording || !t.isEmpty else { return }

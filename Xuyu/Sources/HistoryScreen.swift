@@ -57,7 +57,7 @@ struct HistoryScreen: View {
                     .scrollContentBackground(.hidden)
                 }
             }
-            .background(Theme.background.ignoresSafeArea())
+            .background(AmbientBackground())
             .navigationTitle("历史对话")
             .searchable(text: $query, prompt: "搜索标题或内容")
         }

@@ -6,6 +6,7 @@ struct ChatScreen: View {
     @Binding var tab: AppTab
 
     @State private var renaming = false
+    @State private var atBottom = true
     @State private var newTitle = ""
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
@@ -14,7 +15,12 @@ struct ChatScreen: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if messages.isEmpty {
-                    EmptyState(configured: settings.isConfigured) { tab = .settings }
+                    EmptyState(configured: settings.isConfigured,
+                               openSettings: { tab = .settings },
+                               pick: { prompt in
+                                   Haptics.tap()
+                                   store.send(prompt, config: settings.config)
+                               })
                         .frame(maxWidth: .infinity)
                         .containerRelativeFrame(.vertical)
                 } else {
@@ -24,17 +30,31 @@ struct ChatScreen: View {
                                        isLast: m.id == messages.last?.id,
                                        isStreaming: store.isStreaming && m.id == messages.last?.id)
                                 .id(m.id)
+                                .transition(.messageIn)
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.84), value: messages.count)
                 }
             }
+            .modifier(BottomTracker(atBottom: $atBottom))
+            .overlay(alignment: .bottom) {
+                if !atBottom && !messages.isEmpty {
+                    GlassIconButton(systemName: "arrow.down", size: 42) {
+                        Haptics.soft()
+                        withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                    .padding(.bottom, 10)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: atBottom)
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
             .onChange(of: messages.last?.content) { _, _ in
-                if store.isStreaming { proxy.scrollTo("bottom", anchor: .bottom) }
+                if store.isStreaming && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: messages.count) { _, _ in
                 withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -42,6 +62,11 @@ struct ChatScreen: View {
             .onChange(of: store.currentID) { _, _ in
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
+        }
+        .sensoryFeedback(trigger: store.phase) { old, new in
+            if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.6) }
+            if new == .idle && old != .idle { return .success }
+            return nil
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             topBar
@@ -142,6 +167,7 @@ struct ChatScreen: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(store.isStreaming ? Color.primary : Color.secondary)
                     .lineLimit(1)
+                    .shimmer(store.isStreaming)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .glass(Capsule())
@@ -161,10 +187,29 @@ struct ChatScreen: View {
     }
 }
 
-/// 没有消息时的欢迎页
+/// 没有消息时的欢迎页：吉祥物、问候语、几条可以直接点的开场白，依次浮现。
 struct EmptyState: View {
     let configured: Bool
     let openSettings: () -> Void
+    let pick: (String) -> Void
+
+    private struct Starter: Identifiable {
+        let id = UUID()
+        let icon: String
+        let title: String
+        let prompt: String
+    }
+
+    private let starters: [Starter] = [
+        Starter(icon: "lightbulb", title: "讲清楚一个概念",
+                prompt: "用通俗的话给我讲清楚一个概念，先问我想了解哪个。"),
+        Starter(icon: "checklist", title: "帮我排个计划",
+                prompt: "帮我把今天要做的事排一个合理的计划，先问我有哪些事。"),
+        Starter(icon: "pencil.and.scribble", title: "润色一段文字",
+                prompt: "帮我润色一段文字，让它更通顺自然。我接下来把文字发给你。"),
+        Starter(icon: "cup.and.saucer", title: "随便聊聊",
+                prompt: "我们随便聊聊吧，你先起个话题。")
+    ]
 
     private var greeting: String {
         let h = Calendar.current.component(.hour, from: Date())
@@ -179,10 +224,12 @@ struct EmptyState: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Mascot(size: 46)
+            Mascot(size: 52)
+                .appearIn(delay: 0.0, offset: 8)
             Text(greeting)
                 .font(.system(size: 28, weight: .regular, design: .serif))
                 .multilineTextAlignment(.center)
+                .appearIn(delay: 0.08)
             if !configured {
                 Button(action: openSettings) {
                     Text("先去设置里填访问密码")
@@ -190,12 +237,54 @@ struct EmptyState: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableStyle())
                 .foregroundStyle(Theme.accent)
                 .glass(Capsule(), interactive: true, tint: Theme.accent.opacity(0.12))
+                .appearIn(delay: 0.16)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                          spacing: 10) {
+                    ForEach(Array(starters.enumerated()), id: \.element.title) { index, s in
+                        Button { pick(s.prompt) } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Image(systemName: s.icon)
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                                Text(s.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        }
+                        .buttonStyle(PressableStyle(scale: 0.96))
+                        .glass(RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
+                        .appearIn(delay: 0.18 + Double(index) * 0.06)
+                    }
+                }
+                .padding(.top, 10)
             }
         }
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 24)
         .padding(.bottom, 60)
+    }
+}
+
+/// 记录列表是否已经滚到底（iOS 18 起可用；更早的系统就一直当作在底部）。
+struct BottomTracker: ViewModifier {
+    @Binding var atBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: Bool.self) { geo in
+                geo.visibleRect.maxY >= geo.contentSize.height - 120
+            } action: { _, isAtBottom in
+                atBottom = isAtBottom
+            }
+        } else {
+            content
+        }
     }
 }

@@ -10,6 +10,13 @@ struct Mascot: View {
 
     var body: some View {
         ZStack {
+            // 回复时身后有一圈柔和的光
+            Circle()
+                .fill(Theme.accent.opacity(active ? 0.45 : 0))
+                .blur(radius: size * 0.32)
+                .scaleEffect(active ? (bounce ? 1.35 : 1.1) : 0.8)
+                .animation(.easeInOut(duration: 0.45), value: bounce)
+                .animation(.easeInOut(duration: 0.4), value: active)
             BubbleShape()
                 .fill(LinearGradient(colors: [Theme.accent, Theme.accentTeal],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
