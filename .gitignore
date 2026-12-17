@@ -1,0 +1,6 @@
+*.xcodeproj
+build/
+out/
+DerivedData/
+.DS_Store
+Xuyu/Info.plist

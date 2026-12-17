@@ -1,0 +1,99 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    env:
+      APP_NAME: Xuyu
+      BUNDLE_ID: app.xuyu.chat
+      MIN_OS: "17.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use newest Xcode 26
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1); fi
+          echo "Using $XC"
+          sudo xcode-select -s "$XC/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install tools
+        run: brew install xcodegen xcbeautify
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Set version
+        run: |
+          echo "BUILD_NUM=${{ github.run_number }}" >> $GITHUB_ENV
+          echo "APP_VERSION=0.1.${{ github.run_number }}" >> $GITHUB_ENV
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project $APP_NAME.xcodeproj \
+            -scheme $APP_NAME \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            MARKETING_VERSION=$APP_VERSION \
+            CURRENT_PROJECT_VERSION=$BUILD_NUM \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | xcbeautify --renderer github-actions
+
+      - name: Package IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/$APP_NAME.app"
+          test -d "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry $APP_NAME.ipa Payload)
+          ls -lh out/$APP_NAME.ipa
+          echo "IPA_SIZE=$(stat -f%z out/$APP_NAME.ipa)" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-ipa
+          path: out/${{ env.APP_NAME }}.ipa
+          retention-days: 30
+
+      - name: Write SideStore source
+        run: |
+          python3 scripts/make_source.py \
+            --repo "${{ github.repository }}" \
+            --tag "build-$BUILD_NUM" \
+            --version "$APP_VERSION" \
+            --build "$BUILD_NUM" \
+            --size "$IPA_SIZE" \
+            --min-os "$MIN_OS" \
+            --bundle-id "$BUNDLE_ID" \
+            --commit-msg "$(git log -1 --pretty=%s)" \
+            --out out/source.json
+          cat out/source.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$BUILD_NUM" \
+            out/$APP_NAME.ipa out/source.json \
+            --title "絮语 $APP_VERSION" \
+            --notes "$(git log -1 --pretty=%B)" \
+            --latest
