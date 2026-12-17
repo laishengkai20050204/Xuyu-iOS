@@ -68,6 +68,12 @@ final class SettingsStore: ObservableObject {
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
         knownModels = defaults.stringArray(forKey: Key.models) ?? []
+        if Demo.isOn {
+            // 演示模式不碰真实设置（init 里赋值不会触发保存）
+            apiKey = "demo"
+            knownModels = Demo.models
+            model = "agy-agent"
+        }
     }
 
     var config: APIConfig {

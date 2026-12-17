@@ -52,11 +52,36 @@ struct RootView: View {
             if !settings.isConfigured { tab = .settings }
         }
         .task {
+            if Demo.isOn {
+                await runDemo()
+                return
+            }
             // 每次启动从后端刷新模型列表，后端加了新模型这里就能看到。
             if settings.config.hasAccessCode {
                 try? await settings.refreshModels()
             }
         }
+    }
+
+    /// 演示模式的自动脚本：欢迎页 → 打字 → 发送 → 看回复 → 历史 → 设置 → 回到聊天。
+    /// 模拟器截图的时间点按这个节奏来（见 .github/workflows/preview.yml）。
+    private func runDemo() async {
+        func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
+        tab = .chat
+        await wait(4)
+        for ch in Demo.question {
+            draft.append(ch)
+            await wait(0.07)
+        }
+        await wait(0.8)
+        store.send(draft, config: settings.config)
+        draft = ""
+        await wait(12)
+        tab = .history
+        await wait(3)
+        tab = .settings
+        await wait(3)
+        tab = .chat
     }
 
     private var bottomBars: some View {

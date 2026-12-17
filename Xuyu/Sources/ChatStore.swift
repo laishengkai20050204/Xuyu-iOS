@@ -21,7 +21,11 @@ final class ChatStore: ObservableObject {
     }()
 
     init() {
-        load()
+        if Demo.isOn {
+            conversations = Demo.sampleConversations()
+        } else {
+            load()
+        }
     }
 
     var current: Conversation? {

@@ -107,7 +107,8 @@ enum ChatAPI {
 
     /// 流式请求 /v1/chat/completions，逐段返回新增的文字。
     static func stream(messages: [ChatMessage], config: APIConfig) -> AsyncThrowingStream<StreamDelta, Error> {
-        AsyncThrowingStream { continuation in
+        if Demo.isOn { return Demo.stream() }
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     guard config.isComplete, let url = config.chatURL else { throw APIError.notConfigured }
