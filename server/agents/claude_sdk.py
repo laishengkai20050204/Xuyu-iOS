@@ -40,6 +40,11 @@ _models_cache = {"at": 0.0, "list": []}
 # 上游列表里画图、做视频的模型不能当 Claude Code 的大脑，不列出来
 NOT_CHAT = re.compile(r"image|banana|video|[itr]2v|kling|seedance|^wan\d|happyhorse|auto-review|embed|tts|whisper",
                       re.I)
+# 12/17–18 用 Claude Code 实测过，在 Modelflare 上跑不通的（报参数错误或几分钟没回应），也不列出来；
+# 带 6 位日期后缀的快照版本都没回应
+NOT_WORKING = re.compile(r"^grok-|-\d{6}$", re.I)
+NOT_WORKING_IDS = {"MiniMax-H3", "gpt-5.5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+                   "gemini-3.8-flash-high", "gemini-4-argon", "minimax-m3.1-flash"}
 
 
 def upstream_models():
@@ -56,7 +61,8 @@ def upstream_models():
         with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read())
         ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
-        ids = [i for i in ids if not NOT_CHAT.search(i)]
+        ids = [i for i in ids if not NOT_CHAT.search(i)
+               and not NOT_WORKING.search(i) and i not in NOT_WORKING_IDS]
     except Exception as e:
         print(f"[claude-sdk] 读取上游模型列表失败：{type(e).__name__}", flush=True)
     if ids:
