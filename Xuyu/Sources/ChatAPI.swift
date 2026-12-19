@@ -44,7 +44,7 @@ enum ChatAPI {
     }()
 }
 
-// MARK: - 絮语后端 v2.1：异步整包返回 + 任意文件上传下载
+// MARK: - 絮语后端 v2.2：极简快照轮询（含实时有序 trace）+ 任意文件上传下载
 
 private struct ConversationDTO: Decodable {
     let id: String
@@ -67,6 +67,7 @@ private struct MessageDTO: Decodable {
     let artifacts: [FileAttachment]?
     let cards: [ArtifactCard]?
     let steps: [ToolStep]?
+    let trace: [TraceItem]?
     let thinking: String?
     let stats: MessageStats?
     let error: String?
@@ -85,6 +86,7 @@ private struct MessageDTO: Decodable {
             artifacts: artifacts ?? [],
             cards: cards ?? [],
             steps: steps ?? [],
+            trace: trace ?? [],
             thinking: thinking ?? "",
             stats: stats,
             errorText: error,
@@ -111,6 +113,9 @@ private struct RunPollDTO: Decodable {
     let status: String
     let rev: Int?
     let progress: RunProgress?
+    let trace: [TraceItem]?
+    let artifacts: [FileAttachment]?
+    let cards: [ArtifactCard]?
     let error: String?
     let message: MessageDTO?
 }
@@ -141,7 +146,14 @@ extension Conversation {
 
 enum RunPollResult {
     case notModified
-    case active(status: String, progress: RunProgress?, etag: String?)
+    case active(
+        status: String,
+        progress: RunProgress?,
+        trace: [TraceItem],
+        artifacts: [FileAttachment],
+        cards: [ArtifactCard],
+        etag: String?
+    )
     case finished(status: String, message: ChatMessage?, error: String?, etag: String?)
 }
 
@@ -196,7 +208,6 @@ enum BackendAPI {
         return c
     }
 
-    /// 发消息（可仅带附件），服务器立即落库并在后台执行，返回 run_id。
     static func send(_ text: String, attachments: [String], conversationID: String, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let body = try JSONEncoder().encode(SendBody(
@@ -209,7 +220,6 @@ enum BackendAPI {
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
     }
 
-    /// 轻量轮询任务状态：带 If-None-Match 命中 304 零刷新；完成后一次拿回整包 message。
     static func pollRun(runID: String, etag: String?, config: APIConfig) async throws -> RunPollResult {
         var req = try request("GET", "/runs/\(runID)", config: config)
         req.timeoutInterval = 20
@@ -226,7 +236,14 @@ enum BackendAPI {
             throw APIError.badResponse
         }
         if dto.status == "running" || dto.status == "queued" {
-            return .active(status: dto.status, progress: dto.progress, etag: nextEtag)
+            return .active(
+                status: dto.status,
+                progress: dto.progress,
+                trace: dto.trace ?? [],
+                artifacts: dto.artifacts ?? [],
+                cards: dto.cards ?? [],
+                etag: nextEtag
+            )
         }
         return .finished(status: dto.status, message: dto.message?.message, error: dto.error, etag: nextEtag)
     }
@@ -244,7 +261,6 @@ enum BackendAPI {
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 
-    /// 上传任意文件（原始二进制流），返回服务端登记的 FileAttachment。
     static func uploadFile(data: Data, filename: String, mime: String, conversationID: String?, config: APIConfig) async throws -> FileAttachment {
         guard config.hasAccessCode else { throw APIError.notConfigured }
         var req = URLRequest(url: try url("/files", config: config))
@@ -269,7 +285,6 @@ enum BackendAPI {
         return dto.file
     }
 
-    /// 下载并本地缓存文件（带 Bearer 认证），返回可直接传给 QuickLook / WKWebView / UIImage 的本地 URL。
     static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)", isDirectory: true)
         let safeName = file.name.replacingOccurrences(of: "/", with: "_")

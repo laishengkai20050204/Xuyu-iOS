@@ -1,38 +1,112 @@
-"""智能体层（v2.1 异步整包模式）：后端只通过这里的小接口和具体智能体打交道。
+"""极简内部智能体接口（submit / query / stop）。
 
-一次回复的生命周期：
-    后端建好 RunContext（本轮文本、附带文件列表、历史对话、工作区路径、智能体状态）
-    -> await agent.run(ctx)
-       期间通过 ctx.set_progress(label) 报告轻量进度，
-       通过 ctx.add_artifact(...) / ctx.add_card(...) / ctx.add_step(...) 登记产物与步骤
-    -> 返回 Outcome（完整最终回答、状态、统计信息）
-停止：后端调用 await agent.stop(ctx)，run() 应尽快结束；超时后后端直接取消任务。
+后端与具体智能体引擎之间完全单向解耦：
+- 零回调、零 RunContext、零 SQLite/HTTP 依赖；
+- 输入只传纯数据 AgentInput（文本、本地文件路径、工作区目录、历史上下文）；
+- 输出只靠引擎维护内存快照 AgentSnapshot（含按时间顺序交错排列的 trace 数组：
+  thinking / step / note，以及 artifacts / cards / content / stats）；
+- 后端只需调用：
+    1. task_id = await engine.submit(inp)
+    2. snap = engine.query(task_id)
+    3. await engine.stop(task_id)
 """
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 
 
 @dataclass
-class Outcome:
-    status: str = "done"          # done / stopped / error
+class InputFile:
+    name: str
+    path: str
+    mime: str
+    size: int
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class ArtifactRef:
+    path: str
+    title: str = ""
+    kind: str | None = None
+
+
+@dataclass
+class AgentInput:
+    session_key: str
+    title: str
+    text: str
+    model: str
+    files: list[InputFile] = field(default_factory=list)
+    workspace_dir: str = ""
+    inbox_dir: str = ""
+    outbox_dir: str = ""
+    scratch_dir: str = ""
+    system_prompt: str = ""
+    history: list[dict] = field(default_factory=list)
+    prior_state: dict = field(default_factory=dict)
+
+
+@dataclass
+class AgentSnapshot:
+    task_id: str
+    status: str = "queued"          # queued / running / done / stopped / error
+    rev: int = 1
+    progress: str = ""
+    trace: list[dict] = field(default_factory=list)
     content: str = ""
-    error: str | None = None
+    artifacts: list[ArtifactRef] = field(default_factory=list)
+    cards: list[dict] = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    error: str | None = None
+    state_update: dict | None = None
+    started_at: float | None = None
+    finished_at: float | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in ("done", "stopped", "error")
+
+    def clone(self) -> AgentSnapshot:
+        return AgentSnapshot(
+            task_id=self.task_id,
+            status=self.status,
+            rev=self.rev,
+            progress=self.progress,
+            trace=[dict(item) for item in self.trace],
+            content=self.content,
+            artifacts=list(self.artifacts),
+            cards=[dict(c) for c in self.cards],
+            stats=dict(self.stats),
+            error=self.error,
+            state_update=dict(self.state_update) if self.state_update is not None else None,
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+        )
 
 
-class Agent:
-    id = "base"
-    can_reattach = False
+class AgentEngine:
+    id: str = "base"
 
     def handles(self, model: str) -> bool:
         raise NotImplementedError
 
-    async def run(self, ctx) -> Outcome:
+    def model_choices(self) -> list[dict]:
+        return []
+
+    async def submit(self, inp: AgentInput) -> str:
         raise NotImplementedError
 
-    async def stop(self, ctx) -> None:
+    def query(self, task_id: str) -> AgentSnapshot | None:
+        raise NotImplementedError
+
+    async def stop(self, task_id: str) -> None:
+        pass
+
+    def release(self, task_id: str) -> None:
         pass
 
 
-def build_agents(runtime):
+def build_agents(inspector=None) -> list[AgentEngine]:
     from .claude_sdk import ClaudeSDKAgent
-    return [ClaudeSDKAgent(runtime)]
+    return [ClaudeSDKAgent(inspector=inspector)]

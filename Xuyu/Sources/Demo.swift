@@ -15,7 +15,8 @@ enum Demo {
 
     static let question = "帮我讲讲快速排序，再给一段 Swift 代码"
 
-    static let reasoning = "用户想了解快速排序。先用三句话讲清思路：选基准、分两边、递归。再给一段简短的 Swift 实现，最后用表格和指标卡总结复杂度。"
+    static let reasoning1 = "用户想了解快速排序。先翻一下笔记里的 408 排序要点，再写一段简洁的 Swift 代码。"
+    static let reasoning2 = "已经确认要点：分治思想、基准划分、平均 O(n log n) 与最坏 O(n²)，可以整理成表格和指标卡一起输出。"
 
     static let answer = """
     **快速排序**的思路很简单：
@@ -64,8 +65,28 @@ enum Demo {
         ]
     }
 
+    static func liveSnapshots() -> [(String, Int, Int, [TraceItem])] {
+        let k1 = TraceItem(id: "k1", kind: "thinking", text: reasoning1)
+        let s1Run = TraceItem(id: "s1", kind: "step", name: "Read", detail: "~/notes/408.md",
+                              input: "{\"file_path\": \"~/notes/408.md\"}", sub: false, result: nil, failed: false, running: true)
+        let s1Done = TraceItem(id: "s1", kind: "step", name: "Read", detail: "~/notes/408.md",
+                               input: "{\"file_path\": \"~/notes/408.md\"}", sub: false, result: "## 排序\n快速排序：分治……", failed: false, running: false)
+        let s2Run = TraceItem(id: "s2", kind: "step", name: "WebSearch", detail: "快速排序 最坏情况",
+                              input: "{\"query\": \"快速排序 最坏情况\"}", sub: false, result: nil, failed: false, running: true)
+        let s2Done = TraceItem(id: "s2", kind: "step", name: "WebSearch", detail: "快速排序 最坏情况",
+                               input: "{\"query\": \"快速排序 最坏情况\"}", sub: false, result: "找到 8 条结果", failed: false, running: false)
+        let k2 = TraceItem(id: "k2", kind: "thinking", text: reasoning2)
+        return [
+            ("正在思考…", 0, 900, [k1]),
+            ("正在用 读文件 · ~/notes/408.md", 1, 2100, [k1, s1Run]),
+            ("正在用 搜索网页 · 快速排序 最坏情况", 2, 3400, [k1, s1Done, s2Run]),
+            ("正在整理回复…", 2, 4900, [k1, s1Done, s2Done, k2]),
+        ]
+    }
+
     static func finalReply(id: String) -> ChatMessage {
-        ChatMessage(
+        let finalTrace = liveSnapshots().last?.3 ?? []
+        return ChatMessage(
             id: id,
             role: .assistant,
             content: answer,
@@ -83,11 +104,8 @@ enum Demo {
                     ]
                 )
             ],
-            steps: [
-                ToolStep(id: "t0", name: "Read", detail: "~/notes/408.md", input: "{\"file_path\": \"~/notes/408.md\"}", result: "## 排序\n快速排序：分治……"),
-                ToolStep(id: "t1", name: "WebSearch", detail: "快速排序 最坏情况", input: "{\"query\": \"快速排序 最坏情况\"}", result: "找到 8 条结果")
-            ],
-            thinking: reasoning,
+            trace: finalTrace,
+            thinking: reasoning1 + "\n\n" + reasoning2,
             stats: MessageStats(durationMs: 6400, turns: 3, costUsd: 0.0082, model: "gpt-6.2-sol")
         )
     }

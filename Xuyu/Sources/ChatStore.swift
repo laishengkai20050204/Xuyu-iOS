@@ -2,8 +2,8 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// v2.1 异步整包状态管理：
-/// 砍掉逐字流式与高频重绘，采用轻量 ETag 304 轮询进度，完成后一次性交付多模态成品包。
+/// v2.2 异步快照状态管理：
+/// 轻量 ETag 304 轮询实时同步思考过程与工具调用轨迹（trace），完成后无缝交付最终正文与多模态产物。
 @MainActor
 @Observable
 final class ChatStore {
@@ -16,6 +16,7 @@ final class ChatStore {
     private(set) var syncError: String?
     private(set) var stopping: Set<String> = []
     private(set) var sendPulse: Int = 0
+    private(set) var tracePulse: Int = 0
     private(set) var finishPulse: Int = 0
 
     @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
@@ -27,7 +28,7 @@ final class ChatStore {
 
     @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("conversations-v21.json")
+        return dir.appendingPathComponent("conversations-v22.json")
     }()
 
     init() {
@@ -57,7 +58,6 @@ final class ChatStore {
         activeReply != nil ? .working : .idle
     }
 
-    /// 顶栏轻量进度一句话
     var activity: String? {
         guard let m = activeReply else { return nil }
         if stopping.contains(m.id) { return "正在停止…" }
@@ -143,24 +143,32 @@ final class ChatStore {
         }
     }
 
-    /// 轻量 ETag 轮询：每 1.5s 查一次，304 零重绘；完成后一次性交付整包成品。
+    /// 轻量 ETag 轮询：每 1.2s 查一次快照，304 零刷新；有新思考/工具步骤实时更新，终态一次交付整包。
     private func attach(run: String, message: String, in convID: String) {
         guard pollers[run] == nil, active, let config else { return }
         let token = UUID()
         let task = Task { [weak self] in
             var etag: String?
-            var backoffMs: UInt64 = 1500
+            var backoffMs: UInt64 = 1200
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
                     let res = try await BackendAPI.pollRun(runID: run, etag: etag, config: config)
-                    backoffMs = 1500
+                    backoffMs = 1200
                     switch res {
                     case .notModified:
                         break
-                    case .active(let status, let progress, let nextEtag):
+                    case .active(let status, let progress, let trace, let artifacts, let cards, let nextEtag):
                         etag = nextEtag ?? etag
-                        self.updateProgress(messageID: message, in: convID, status: status, progress: progress)
+                        self.applyLiveSnapshot(
+                            messageID: message,
+                            in: convID,
+                            status: status,
+                            progress: progress,
+                            trace: trace,
+                            artifacts: artifacts,
+                            cards: cards
+                        )
                     case .finished(let status, let serverMsg, let err, _):
                         self.applyFinished(messageID: message, in: convID, status: status, serverMsg: serverMsg, error: err)
                         if self.pollers[run]?.token == token { self.pollers[run] = nil }
@@ -184,11 +192,28 @@ final class ChatStore {
         pollers[run] = (token, task)
     }
 
-    private func updateProgress(messageID: String, in convID: String, status: String, progress: RunProgress?) {
+    private func applyLiveSnapshot(
+        messageID: String,
+        in convID: String,
+        status: String,
+        progress: RunProgress?,
+        trace: [TraceItem],
+        artifacts: [FileAttachment],
+        cards: [ArtifactCard]
+    ) {
         guard let i = index(of: convID),
               let j = conversations[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let grew = trace.count > conversations[i].messages[j].trace.count
+            || artifacts.count > conversations[i].messages[j].artifacts.count
+            || cards.count > conversations[i].messages[j].cards.count
         conversations[i].messages[j].status = status
         conversations[i].messages[j].progress = progress
+        conversations[i].messages[j].trace = trace
+        conversations[i].messages[j].artifacts = artifacts
+        conversations[i].messages[j].cards = cards
+        if grew {
+            tracePulse &+= 1
+        }
     }
 
     private func applyFinished(messageID: String, in convID: String, status: String, serverMsg: ChatMessage?, error: String?) {
@@ -202,6 +227,9 @@ final class ChatStore {
             conversations[i].messages[j].status = status
             conversations[i].messages[j].errorText = error
             conversations[i].messages[j].progress = nil
+            for idx in conversations[i].messages[j].trace.indices {
+                conversations[i].messages[j].trace[idx].running = false
+            }
         }
         let finishedMsg = conversations[i].messages[j]
         conversations[i].running = conversations[i].messages.contains { $0.isActive }
@@ -369,25 +397,23 @@ final class ChatStore {
         applyFinished(messageID: messageID, in: convID, status: "error", serverMsg: nil, error: text)
     }
 
-    // MARK: 演示模式（模拟异步进度 -> 整包成品交付）
+    // MARK: 演示模式（模拟实时交错 trace：思考 -> 工具调用 -> 思考 -> 整包交付）
 
     private func runDemo(replyID: String, in convID: String) {
         demoTask = Task { [weak self] in
-            let stages: [(String, Int, Int)] = [
-                ("正在思考…", 0, 800),
-                ("正在用 读文件 · ~/notes/408.md", 1, 2200),
-                ("正在用 搜索网页 · 快速排序 最坏情况", 2, 4100),
-                ("正在整理回复…", 3, 5600),
-            ]
-            for (label, count, ms) in stages {
+            let snapshots = Demo.liveSnapshots()
+            for (label, stepCount, ms, trace) in snapshots {
                 guard !Task.isCancelled else { return }
-                self?.updateProgress(
+                self?.applyLiveSnapshot(
                     messageID: replyID,
                     in: convID,
                     status: "running",
-                    progress: RunProgress(label: label, stepCount: count, elapsedMs: ms)
+                    progress: RunProgress(label: label, stepCount: stepCount, elapsedMs: ms),
+                    trace: trace,
+                    artifacts: [],
+                    cards: []
                 )
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
             }
             guard !Task.isCancelled else { return }
             let finalMsg = Demo.finalReply(id: replyID)

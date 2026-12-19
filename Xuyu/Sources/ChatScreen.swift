@@ -97,6 +97,13 @@ struct ChatScreen: View {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
                     }
+                    .onChange(of: store.tracePulse) { _, _ in
+                        if autoScroll {
+                            withAnimation(.snappy(duration: 0.25)) {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
+                        }
+                    }
                     .onChange(of: store.finishPulse) { _, _ in
                         if autoScroll {
                             withAnimation(.snappy(duration: 0.3)) {

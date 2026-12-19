@@ -69,7 +69,7 @@ struct CardItem: Identifiable, Codable, Equatable {
     var label: String
     var value: String?
     var detail: String?
-    var tone: String?          // accent / positive / warning / neutral
+    var tone: String?
     var checked: Bool?
 }
 
@@ -80,18 +80,79 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
     var items: [CardItem]
 }
 
-// MARK: - 工具步骤、统计与运行进度
+// MARK: - 有序执行轨迹（thinking / step / note）与工具步骤
+
+struct TraceItem: Identifiable, Codable, Equatable {
+    var id: String
+    var kind: String           // thinking / step / note
+    var text: String?
+    var name: String?
+    var detail: String?
+    var input: String?
+    var sub: Bool?
+    var result: String?
+    var failed: Bool?
+    var running: Bool?
+
+    var asToolStep: ToolStep {
+        ToolStep(
+            id: id,
+            name: name ?? "工具",
+            detail: detail ?? "",
+            input: input ?? "",
+            sub: sub ?? false,
+            result: result,
+            failed: failed ?? false,
+            running: running ?? false
+        )
+    }
+}
 
 struct ToolStep: Identifiable, Codable, Equatable {
     var id: String
     var name: String
     var detail: String
     var input: String
-    var sub: Bool = false
+    var sub: Bool
     var result: String?
-    var failed: Bool = false
+    var failed: Bool
+    var running: Bool
 
-    var done: Bool { result != nil }
+    enum CodingKeys: String, CodingKey {
+        case id, name, detail, input, sub, result, failed, running
+    }
+
+    init(id: String,
+         name: String,
+         detail: String,
+         input: String,
+         sub: Bool = false,
+         result: String? = nil,
+         failed: Bool = false,
+         running: Bool = false) {
+        self.id = id
+        self.name = name
+        self.detail = detail
+        self.input = input
+        self.sub = sub
+        self.result = result
+        self.failed = failed
+        self.running = running
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "工具"
+        detail = (try? c.decodeIfPresent(String.self, forKey: .detail)) ?? ""
+        input = (try? c.decodeIfPresent(String.self, forKey: .input)) ?? ""
+        sub = (try? c.decodeIfPresent(Bool.self, forKey: .sub)) ?? false
+        result = try? c.decodeIfPresent(String.self, forKey: .result)
+        failed = (try? c.decodeIfPresent(Bool.self, forKey: .failed)) ?? false
+        running = (try? c.decodeIfPresent(Bool.self, forKey: .running)) ?? false
+    }
+
+    var done: Bool { !running && result != nil }
 }
 
 struct MessageStats: Codable, Equatable {
@@ -142,7 +203,6 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 
     var id: String
-    /// 稳定视图标识：本地创建到服务器回包与完成全程不变，零闪烁。
     var clientID: String
     var role: Role
     var content: String
@@ -154,6 +214,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var artifacts: [FileAttachment]
     var cards: [ArtifactCard]
     var steps: [ToolStep]
+    var trace: [TraceItem]
     var thinking: String
     var stats: MessageStats?
     var errorText: String?
@@ -161,7 +222,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, clientID, role, content, status, model, runID, date
-        case attachments, artifacts, cards, steps, thinking, stats, errorText, progress
+        case attachments, artifacts, cards, steps, trace, thinking, stats, errorText, progress
     }
 
     init(id: String,
@@ -176,6 +237,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
          artifacts: [FileAttachment] = [],
          cards: [ArtifactCard] = [],
          steps: [ToolStep] = [],
+         trace: [TraceItem] = [],
          thinking: String = "",
          stats: MessageStats? = nil,
          errorText: String? = nil,
@@ -192,6 +254,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.artifacts = artifacts
         self.cards = cards
         self.steps = steps
+        self.trace = trace
         self.thinking = thinking
         self.stats = stats
         self.errorText = errorText
@@ -213,6 +276,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         artifacts = (try? c.decodeIfPresent([FileAttachment].self, forKey: .artifacts)) ?? []
         cards = (try? c.decodeIfPresent([ArtifactCard].self, forKey: .cards)) ?? []
         steps = (try? c.decodeIfPresent([ToolStep].self, forKey: .steps)) ?? []
+        trace = (try? c.decodeIfPresent([TraceItem].self, forKey: .trace)) ?? []
         thinking = (try? c.decodeIfPresent(String.self, forKey: .thinking)) ?? ""
         stats = try? c.decodeIfPresent(MessageStats.self, forKey: .stats)
         errorText = try? c.decodeIfPresent(String.self, forKey: .errorText)
@@ -221,6 +285,30 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     var stableID: String { clientID }
     var isActive: Bool { status == "running" || status == "queued" }
+
+    /// 优先使用有序交错 trace；兼容旧缓存或旧消息时自动回退拼装。
+    var effectiveTrace: [TraceItem] {
+        if !trace.isEmpty { return trace }
+        var out: [TraceItem] = []
+        let t = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty {
+            out.append(TraceItem(id: "k_fallback", kind: "thinking", text: t))
+        }
+        for s in steps {
+            out.append(TraceItem(
+                id: s.id,
+                kind: "step",
+                name: s.name,
+                detail: s.detail,
+                input: s.input,
+                sub: s.sub,
+                result: s.result,
+                failed: s.failed,
+                running: s.running
+            ))
+        }
+        return out
+    }
 }
 
 struct Conversation: Identifiable, Codable, Equatable {

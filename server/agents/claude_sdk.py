@@ -1,19 +1,24 @@
-"""用 Claude Agent SDK 直接驱动 Claude Code（v2.1 异步整包 + 任意文件 + 多模态产物）。
+"""Claude Agent SDK 引擎实现（严格遵循 submit / query / stop 极简接口）。
 
-- 关闭逐字流式（include_partial_messages=False），大幅降低 CPU 与数据库写入开销；
-- 每个对话保留自己的 Claude session_id，自动 resume 续聊；
-- 用户上传的任意文件落在独立工作区 inbox/，路径自动注入上下文，由 Claude 按需用 Read/Bash 处理；
-- 通过进程内 MCP 工具 xuyu 提供：
-    * list_tasks / task_detail：查看其他后台任务
-    * emit_artifact：向手机端交付任意文件产物（图片、图表、Excel、PDF、HTML 交互页、音视频等）
-    * emit_card：向手机端交付原生结构化卡片（metrics 指标卡、key_value 键值卡、checklist 清单卡）
+特点：
+- 不直接接触 SQLite 或 HTTP，只在内存里维护线程安全的 AgentSnapshot；
+- 关闭逐字 token 流（include_partial_messages=False），按轮次把思考过程（thinking）
+  和工具调用（step：开始即标 running=True，返回结果即标 running=False）按真实发生顺序
+  写入 snapshot.trace，手机端可像 Claude App 一样实时展开查看过程；
+- 通过进程内 MCP 工具 emit_artifact / emit_card 输出任意文件产物与原生结构化卡片。
 """
+from __future__ import annotations
+
 import asyncio
 import json
 import os
 import re
+import threading
 import time
+import traceback
 import urllib.request
+import uuid
+from dataclasses import dataclass, field
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -30,11 +35,13 @@ from claude_agent_sdk import (
     tool,
 )
 
-from . import Agent, Outcome
+from . import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef
 
 WORKDIR = os.getenv("CLAUDE_WORKDIR") or os.path.expanduser("~")
 MAX_CONCURRENT = int(os.getenv("XUYU_CLAUDE_MAX", "2"))
 EFFORT = os.getenv("XUYU_CLAUDE_EFFORT", "high")
+FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
+MAX_RUNTIME = int(os.getenv("XUYU_MAX_RUNTIME", "7200"))
 HISTORY_CHARS = 60000
 
 PRIMARY = {
@@ -167,28 +174,171 @@ def result_text(content):
     return "\n".join(out)
 
 
-class ClaudeSDKAgent(Agent):
+@dataclass
+class _TaskState:
+    task_id: str
+    inp: AgentInput
+    snapshot: AgentSnapshot
+    client: ClaudeSDKClient | None = None
+    runner: asyncio.Task | None = None
+    stop_requested: bool = False
+    step_index: dict[str, int] = field(default_factory=dict)
+    texts: list[str] = field(default_factory=list)
+    trace_seq: int = 0
+
+
+class ClaudeSDKAgent(AgentEngine):
     id = "claude-sdk"
-    can_reattach = False
 
-    def __init__(self, runtime):
-        self.rt = runtime
-        self.sem = None
-        self.clients = {}
+    def __init__(self, inspector=None):
+        self.inspector = inspector
+        self.sem: asyncio.Semaphore | None = None
+        self._lock = threading.RLock()
+        self._tasks: dict[str, _TaskState] = {}
 
-    def model_choices(self):
+    def model_choices(self) -> list[dict]:
         return model_choices()
 
-    def handles(self, model):
+    def handles(self, model: str) -> bool:
         return True
 
     @staticmethod
-    def upstream_model(model):
+    def upstream_model(model: str):
         if model.startswith(PREFIX) and len(model) > len(PREFIX):
             return model[len(PREFIX):]
         return claude_model()
 
-    def env(self, app_model=""):
+    # ---- 极简对外三方法：submit / query / stop ----
+
+    async def submit(self, inp: AgentInput) -> str:
+        if self.sem is None:
+            self.sem = asyncio.Semaphore(MAX_CONCURRENT)
+        task_id = "t_" + uuid.uuid4().hex[:16]
+        queued = self.sem.locked()
+        snap = AgentSnapshot(
+            task_id=task_id,
+            status="queued" if queued else "running",
+            rev=1,
+            progress=f"已有 {MAX_CONCURRENT} 个任务在跑，排队中…" if queued else "正在启动…",
+            started_at=time.time(),
+        )
+        rec = _TaskState(task_id=task_id, inp=inp, snapshot=snap)
+        with self._lock:
+            self._tasks[task_id] = rec
+        rec.runner = asyncio.create_task(self._run(rec))
+        return task_id
+
+    def query(self, task_id: str) -> AgentSnapshot | None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            return rec.snapshot.clone() if rec else None
+
+    async def stop(self, task_id: str) -> None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or rec.snapshot.is_terminal:
+                return
+            rec.stop_requested = True
+            rec.snapshot.progress = "正在停止…"
+            rec.snapshot.rev += 1
+            client = rec.client
+            runner = rec.runner
+
+        async def _force():
+            await asyncio.sleep(FORCE_STOP_AFTER)
+            with self._lock:
+                still_alive = (self._tasks.get(task_id) is rec) and (not rec.snapshot.is_terminal)
+            if still_alive and runner and not runner.done():
+                runner.cancel()
+
+        asyncio.create_task(_force())
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.interrupt(), 10)
+            except BaseException:
+                pass
+        elif runner and not runner.done():
+            # 还在排队没连上 SDK，直接取消
+            runner.cancel()
+
+    def release(self, task_id: str) -> None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec and rec.snapshot.is_terminal:
+                self._tasks.pop(task_id, None)
+
+    # ---- 内部快照更新工具（线程安全） ----
+
+    def _mutate(self, rec: _TaskState, fn):
+        with self._lock:
+            fn(rec)
+            rec.snapshot.rev += 1
+
+    def _add_thinking(self, rec: _TaskState, text: str):
+        t = (text or "").strip()
+        if not t:
+            return
+        def _op(r: _TaskState):
+            if r.snapshot.trace and r.snapshot.trace[-1].get("kind") == "thinking":
+                r.snapshot.trace[-1]["text"] += "\n\n" + t
+            else:
+                r.trace_seq += 1
+                r.snapshot.trace.append({"id": f"k{r.trace_seq}", "kind": "thinking", "text": t})
+            r.snapshot.progress = "正在思考…"
+        self._mutate(rec, _op)
+
+    def _add_step(self, rec: _TaskState, step_id: str, name: str, detail: str, inp_str: str, sub: bool):
+        def _op(r: _TaskState):
+            r.trace_seq += 1
+            sid = step_id or f"s{r.trace_seq}"
+            entry = {
+                "id": sid,
+                "kind": "step",
+                "name": name or "工具",
+                "detail": detail or "",
+                "input": inp_str or "",
+                "sub": bool(sub),
+                "result": None,
+                "failed": False,
+                "running": True,
+            }
+            r.step_index[sid] = len(r.snapshot.trace)
+            r.snapshot.trace.append(entry)
+            lbl = tool_label(name)
+            r.snapshot.progress = f"正在用 {lbl}" + (f" · {short(detail, 36)}" if detail else "…")
+        self._mutate(rec, _op)
+
+    def _finish_step(self, rec: _TaskState, step_id: str | None, text: str, failed: bool):
+        def _op(r: _TaskState):
+            idx = r.step_index.get(step_id) if step_id else None
+            if idx is None:
+                for i in range(len(r.snapshot.trace) - 1, -1, -1):
+                    it = r.snapshot.trace[i]
+                    if it.get("kind") == "step" and it.get("result") is None:
+                        idx = i
+                        break
+            if idx is not None and 0 <= idx < len(r.snapshot.trace):
+                r.snapshot.trace[idx]["result"] = text
+                r.snapshot.trace[idx]["failed"] = bool(failed)
+                r.snapshot.trace[idx]["running"] = False
+        self._mutate(rec, _op)
+
+    def _add_note(self, rec: _TaskState, text: str):
+        t = (text or "").strip()
+        if not t:
+            return
+        def _op(r: _TaskState):
+            r.trace_seq += 1
+            r.snapshot.trace.append({"id": f"n{r.trace_seq}", "kind": "note", "text": t})
+        self._mutate(rec, _op)
+
+    def _partial_text(self, rec: _TaskState) -> str:
+        with self._lock:
+            return "\n\n".join(t.strip() for t in rec.texts if t.strip()).strip()
+
+    # ---- Claude SDK 环境与 MCP 工具 ----
+
+    def _env(self, app_model: str):
         env = {}
         model = self.upstream_model(app_model or "")
         if model:
@@ -206,8 +356,9 @@ class ClaudeSDKAgent(Agent):
             }.get(EFFORT, "16000")
         return env, model
 
-    def tools(self, ctx):
-        rt = self.rt
+    def _tools(self, rec: _TaskState):
+        inspector = self.inspector
+        inp = rec.inp
 
         @tool(
             "list_tasks",
@@ -215,7 +366,9 @@ class ClaudeSDKAgent(Agent):
             {},
         )
         async def list_tasks(args):
-            return {"content": [{"type": "text", "text": rt.describe_tasks(current_run=ctx.run_id)}]}
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入任务查询。"}]}
+            return {"content": [{"type": "text", "text": inspector.describe_tasks(current_task=rec.task_id)}]}
 
         @tool(
             "task_detail",
@@ -223,7 +376,9 @@ class ClaudeSDKAgent(Agent):
             {"conversation": str},
         )
         async def task_detail(args):
-            return {"content": [{"type": "text", "text": rt.task_detail(str(args.get("conversation", "")))}]}
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入任务查询。"}]}
+            return {"content": [{"type": "text", "text": inspector.task_detail(str(args.get("conversation", "")))}]}
 
         @tool(
             "emit_artifact",
@@ -233,52 +388,77 @@ class ClaudeSDKAgent(Agent):
             {"file_path": str, "title": str, "kind": str},
         )
         async def emit_artifact(args):
-            path = str(args.get("file_path") or "").strip()
+            raw_path = str(args.get("file_path") or "").strip()
             title = str(args.get("title") or "").strip()
             kind = str(args.get("kind") or "").strip().lower()
-            try:
-                art = ctx.register_artifact(path, title=title, kind=kind or None)
-                return {
-                    "content": [{
-                        "type": "text",
-                        "text": f"已登记产物：{art['title']}（{art['name']}，{art['kind']}，{fmt_size(art['size'])}，id={art['id']}）。手机端将在本轮回复中直接渲染展示。",
-                    }]
-                }
-            except Exception as e:
-                return {"content": [{"type": "text", "text": f"登记产物失败：{e}"}], "is_error": True}
+            if not raw_path:
+                return {"content": [{"type": "text", "text": "登记产物失败：file_path 不能为空"}], "is_error": True}
+            candidates = [raw_path]
+            if not os.path.isabs(raw_path):
+                candidates = [
+                    os.path.join(inp.outbox_dir, raw_path),
+                    os.path.join(inp.workspace_dir, raw_path),
+                    os.path.abspath(raw_path),
+                ]
+            resolved = next((p for p in candidates if os.path.isfile(p)), None)
+            if not resolved:
+                return {"content": [{"type": "text", "text": f"登记产物失败：找不到文件 {raw_path}"}], "is_error": True}
+            size = os.path.getsize(resolved)
+            ref = ArtifactRef(path=resolved, title=title or os.path.basename(resolved), kind=kind or None)
+            self._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"已登记产物：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。手机端将在回复中直接展示。",
+                }]
+            }
 
         @tool(
             "emit_card",
             "向用户的 iPhone 手机端交付一张原生结构化卡片（用于展示关键指标、键值摘要或可勾选清单）。"
             "card_type 取值：metrics / key_value / checklist；title 为卡片标题；"
             "items_json 为 JSON 数组字符串，例如 metrics: [{\"label\":\"总支出\",\"value\":\"¥6420\",\"tone\":\"accent\"}]，"
-            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]，"
-            "key_value: [{\"label\":\"耗时\",\"value\":\"12s\"}]。",
+            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]。",
             {"card_type": str, "title": str, "items_json": str},
         )
         async def emit_card(args):
             ctype = str(args.get("card_type") or "key_value").strip().lower()
-            title = str(args.get("title") or "").strip()
+            if ctype not in ("metrics", "key_value", "checklist"):
+                ctype = "key_value"
+            title = str(args.get("title") or "摘要").strip() or "摘要"
             raw = str(args.get("items_json") or "[]").strip()
             try:
                 items = json.loads(raw)
                 if not isinstance(items, list):
                     raise ValueError("items_json 必须是 JSON 数组")
-                card = ctx.register_card(ctype, title, items)
-                return {"content": [{"type": "text", "text": f"已添加卡片「{card['title']}」（{len(card['items'])} 项）。"}]}
+                norm = []
+                for it in items[:30]:
+                    if not isinstance(it, dict):
+                        continue
+                    norm.append({
+                        "label": str(it.get("label") or ""),
+                        "value": str(it.get("value")) if it.get("value") is not None else None,
+                        "detail": str(it.get("detail")) if it.get("detail") is not None else None,
+                        "tone": str(it.get("tone")) if it.get("tone") is not None else None,
+                        "checked": bool(it.get("checked")) if "checked" in it else None,
+                    })
+                card = {"id": "c_" + uuid.uuid4().hex[:10], "type": ctype, "title": title, "items": norm}
+                self._mutate(rec, lambda r: r.snapshot.cards.append(card))
+                return {"content": [{"type": "text", "text": f"已添加卡片「{title}」（{len(norm)} 项）。"}]}
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"添加卡片失败：{e}"}], "is_error": True}
 
         return create_sdk_mcp_server("xuyu", tools=[list_tasks, task_detail, emit_artifact, emit_card])
 
-    def append_prompt(self, ctx):
-        others = self.rt.describe_tasks(current_run=ctx.run_id, brief=True)
+    def _append_prompt(self, rec: _TaskState) -> str:
+        inp = rec.inp
+        others = self.inspector.describe_tasks(current_task=rec.task_id, brief=True) if self.inspector else ""
         lines = [
             "你在「絮语」里和用户对话。絮语是用户自己的 iPhone App，回复会整包渲染在手机上：用清晰的 Markdown（支持标题、表格、代码块），直奔重点。",
-            f"这是对话「{ctx.title}」。",
-            f"本对话专属工作区目录：{ctx.workspace_dir}",
-            f"  - 用户上传的附件存放于：{ctx.inbox_dir}",
-            f"  - 你生成的交付文件请放到：{ctx.outbox_dir}（临时脚本可放 {ctx.scratch_dir}）",
+            f"这是对话「{inp.title}」。",
+            f"本对话专属工作区目录：{inp.workspace_dir}",
+            f"  - 用户上传的附件存放于：{inp.inbox_dir}",
+            f"  - 你生成的交付文件请放到：{inp.outbox_dir}（临时脚本可放 {inp.scratch_dir}）",
             "交付富媒体产物规范：",
             "  - 当你需要交付图片、统计图表、Excel/CSV/PDF/Word、音频/视频，或交互式单文件 HTML（如可视化看板、小工具）时，先写到 outbox 目录，再调用 mcp__xuyu__emit_artifact 登记，手机端就会直接内嵌图片、弹窗交互或用 QuickLook 打开。",
             "  - 遇到核心指标汇总或待办清单时，可调用 mcp__xuyu__emit_card 输出原生卡片。",
@@ -287,36 +467,32 @@ class ClaudeSDKAgent(Agent):
         ]
         if others:
             lines.append("当前其他后台任务：\n" + others)
-        if ctx.system:
-            lines.append(ctx.system)
+        if inp.system_prompt:
+            lines.append(inp.system_prompt)
         return "\n".join(lines)
 
-    def build_user_prompt(self, ctx):
+    def _build_prompt(self, inp: AgentInput, has_session: bool) -> str:
         parts = []
-        if ctx.attachments:
+        if inp.files:
             lines = ["[本轮用户附带的文件（均已保存在工作区 inbox）]"]
-            for f in ctx.attachments:
-                abs_path = ctx.abs_file_path(f["rel_path"])
+            for f in inp.files:
                 dim = ""
-                meta = f.get("meta") or {}
-                if meta.get("width") and meta.get("height"):
-                    dim = f", {meta['width']}x{meta['height']}"
-                lines.append(f"- {f['name']} ({f['mime']}, {fmt_size(f['size'])}{dim}) -> 路径: {abs_path}")
+                if f.meta.get("width") and f.meta.get("height"):
+                    dim = f", {f.meta['width']}x{f.meta['height']}"
+                lines.append(f"- {f.name} ({f.mime}, {fmt_size(f.size)}{dim}) -> 路径: {f.path}")
             lines.append("请根据文件类型自行决定用 Read 工具直接查看（图片/PDF/文本）或用 Bash(Python) 解析处理。")
             parts.append("\n".join(lines))
-        text = ctx.text.strip()
+        text = inp.text.strip()
         if text:
             parts.append(text)
-        elif ctx.attachments:
+        elif inp.files:
             parts.append("请查看并处理我发送的上述文件。")
-        return "\n\n".join(parts)
+        body = "\n\n".join(parts)
 
-    def first_prompt(self, ctx):
-        body = self.build_user_prompt(ctx)
-        if not ctx.history:
+        if has_session or not inp.history:
             return body
         hist, total = [], 0
-        for m in reversed(ctx.history):
+        for m in reversed(inp.history):
             total += len(m["content"])
             if total > HISTORY_CHARS:
                 break
@@ -328,86 +504,104 @@ class ClaudeSDKAgent(Agent):
             + body
         )
 
-    async def run(self, ctx):
-        if self.sem is None:
-            self.sem = asyncio.Semaphore(MAX_CONCURRENT)
-        sid = ctx.state.get("session_id")
-        prompt = self.build_user_prompt(ctx) if sid else self.first_prompt(ctx)
-        env, model = self.env(ctx.model)
-        err_tail = []
+    # ---- 执行主循环 ----
+
+    async def _run(self, rec: _TaskState):
+        assert self.sem is not None
+        inp = rec.inp
+        sid = inp.prior_state.get("session_id")
+        prompt = self._build_prompt(inp, has_session=bool(sid))
+        env, model = self._env(inp.model)
+        err_tail: list[str] = []
+
         options = ClaudeAgentOptions(
             cwd=WORKDIR,
             permission_mode="bypassPermissions",
             include_partial_messages=False,
             resume=sid,
-            system_prompt={"type": "preset", "preset": "claude_code", "append": self.append_prompt(ctx)},
-            mcp_servers={"xuyu": self.tools(ctx)},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
+            mcp_servers={"xuyu": self._tools(rec)},
             setting_sources=["user", "project", "local"],
             env=env,
             stderr=lambda line: (err_tail.append(line), len(err_tail) > 30 and err_tail.pop(0)),
         )
-        if self.sem.locked():
-            ctx.set_progress(f"已有 {MAX_CONCURRENT} 个任务在跑，排队中…")
-        async with self.sem:
-            if ctx.stop_requested:
-                return Outcome("stopped", "")
-            ctx.set_progress("正在思考…")
-            client = ClaudeSDKClient(options)
-            self.clients[ctx.run_id] = client
-            try:
-                await client.connect()
-                await client.query(prompt)
-                return await self._consume(ctx, client, model)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                tail = " ".join(err_tail[-3:]).strip()
-                msg = (str(e) or type(e).__name__) + (f"（{short(tail, 300)}）" if tail else "")
-                if ctx.stop_requested:
-                    return Outcome("stopped", ctx.partial_text())
-                return Outcome("error", ctx.partial_text(), msg)
-            finally:
-                self.clients.pop(ctx.run_id, None)
-                try:
-                    await asyncio.wait_for(client.disconnect(), 10)
-                except BaseException:
-                    pass
 
-    async def _consume(self, ctx, client, model):
+        try:
+            async with self.sem:
+                if rec.stop_requested:
+                    self._finalize(rec, "stopped", "", None, {})
+                    return
+                def _mark_start(r: _TaskState):
+                    r.snapshot.status = "running"
+                    r.snapshot.progress = "正在思考…"
+                    r.snapshot.started_at = time.time()
+                self._mutate(rec, _mark_start)
+
+                client = ClaudeSDKClient(options)
+                with self._lock:
+                    rec.client = client
+                try:
+                    await client.connect()
+                    await client.query(prompt)
+                    await asyncio.wait_for(self._consume(rec, client, model), MAX_RUNTIME)
+                finally:
+                    with self._lock:
+                        rec.client = None
+                    try:
+                        await asyncio.wait_for(client.disconnect(), 10)
+                    except BaseException:
+                        pass
+        except asyncio.CancelledError:
+            self._finalize(rec, "stopped", self._partial_text(rec), None, {})
+        except asyncio.TimeoutError:
+            self._finalize(rec, "error", self._partial_text(rec), f"超过最长运行时间 {MAX_RUNTIME // 60} 分钟", {})
+        except Exception as e:
+            print(traceback.format_exc(), flush=True)
+            tail = " ".join(err_tail[-3:]).strip()
+            msg = (str(e) or type(e).__name__) + (f"（{short(tail, 300)}）" if tail else "")
+            if rec.stop_requested:
+                self._finalize(rec, "stopped", self._partial_text(rec), None, {})
+            else:
+                self._finalize(rec, "error", self._partial_text(rec), msg, {})
+
+    async def _consume(self, rec: _TaskState, client: ClaudeSDKClient, model: str | None):
         result = None
         async for msg in client.receive_response():
             if isinstance(msg, SystemMessage):
                 if msg.subtype == "init":
                     sid = msg.data.get("session_id")
                     if sid:
-                        ctx.save_state({**ctx.state, "session_id": sid})
+                        def _save_sid(r: _TaskState):
+                            r.snapshot.state_update = {**r.inp.prior_state, "session_id": sid}
+                        self._mutate(rec, _save_sid)
             elif isinstance(msg, AssistantMessage):
                 sub = bool(msg.parent_tool_use_id)
                 for b in msg.content:
                     if isinstance(b, ToolUseBlock):
                         det = tool_detail(b.name, b.input)
-                        ctx.add_step(
+                        self._add_step(
+                            rec,
                             step_id=b.id,
                             name=b.name,
                             detail=det,
-                            inp=short(json.dumps(b.input, ensure_ascii=False), 2000),
+                            inp_str=short(json.dumps(b.input, ensure_ascii=False), 2000),
                             sub=sub,
                         )
-                        lbl = tool_label(b.name)
-                        ctx.set_progress(f"正在用 {lbl}" + (f" · {short(det, 36)}" if det else "…"))
                     elif sub:
                         continue
                     elif isinstance(b, ThinkingBlock) and b.thinking.strip():
-                        ctx.add_thinking(b.thinking)
-                        ctx.set_progress("正在思考…")
+                        self._add_thinking(rec, b.thinking)
                     elif isinstance(b, TextBlock) and b.text.strip():
-                        ctx.add_text(b.text)
-                        ctx.set_progress("正在整理回复…")
+                        def _add_txt(r: _TaskState):
+                            r.texts.append(b.text)
+                            r.snapshot.progress = "正在整理回复…"
+                        self._mutate(rec, _add_txt)
             elif isinstance(msg, UserMessage):
                 if isinstance(msg.content, list):
                     for b in msg.content:
                         if isinstance(b, ToolResultBlock):
-                            ctx.finish_step(
+                            self._finish_step(
+                                rec,
                                 step_id=b.tool_use_id,
                                 text=short(result_text(b.content), 800),
                                 failed=bool(b.is_error),
@@ -416,11 +610,10 @@ class ClaudeSDKAgent(Agent):
                 result = msg
 
         if result is None:
-            return Outcome(
-                "stopped" if ctx.stop_requested else "error",
-                ctx.partial_text(),
-                None if ctx.stop_requested else "智能体没有返回结果就结束了",
-            )
+            status = "stopped" if rec.stop_requested else "error"
+            err = None if rec.stop_requested else "智能体没有返回结果就结束了"
+            self._finalize(rec, status, self._partial_text(rec), err, {})
+            return
 
         stats = {
             "duration_ms": int(result.duration_ms or 0),
@@ -428,19 +621,26 @@ class ClaudeSDKAgent(Agent):
             "cost_usd": float(result.total_cost_usd or 0.0),
             "model": model or "",
         }
-        aborted = ctx.stop_requested or (result.terminal_reason or "").startswith("aborted")
+        aborted = rec.stop_requested or (result.terminal_reason or "").startswith("aborted")
         if aborted:
-            return Outcome("stopped", ctx.partial_text(), stats=stats)
+            self._finalize(rec, "stopped", self._partial_text(rec), None, stats)
+            return
         if result.is_error:
             err = result.result or "；".join(result.errors or []) or f"出错了（{result.subtype}）"
-            return Outcome("error", ctx.partial_text(), short(err, 500), stats=stats)
-        final_text = (result.result or ctx.partial_text()).strip()
-        return Outcome("done", final_text, stats=stats)
+            self._finalize(rec, "error", self._partial_text(rec), short(err, 500), stats)
+            return
+        final_text = (result.result or self._partial_text(rec)).strip()
+        self._finalize(rec, "done", final_text, None, stats)
 
-    async def stop(self, ctx):
-        client = self.clients.get(ctx.run_id)
-        if client is not None:
-            try:
-                await asyncio.wait_for(client.interrupt(), 10)
-            except BaseException:
-                pass
+    def _finalize(self, rec: _TaskState, status: str, content: str, error: str | None, stats: dict):
+        def _op(r: _TaskState):
+            for it in r.snapshot.trace:
+                if it.get("kind") == "step" and it.get("running"):
+                    it["running"] = False
+            r.snapshot.status = status
+            r.snapshot.content = content
+            r.snapshot.error = error
+            r.snapshot.stats = stats
+            r.snapshot.progress = ""
+            r.snapshot.finished_at = time.time()
+        self._mutate(rec, _op)

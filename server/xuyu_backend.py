@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""絮语后端 v2.1：异步整包返回 + 任意文件工作区 + 多模态产物输出。
+"""絮语后端 v2.2：极简内部智能体接口（submit / query / stop）+ 实时有序 trace + 多模态产物。
 
-监听 127.0.0.1:8095，App 用访问密码（XUYU_ACCESS_CODE）认证。
-所有回复由 Claude Agent SDK 驱动 Claude Code 在后台异步执行，手机切后台或锁屏任务不断。
+架构分层：
+- 内部智能体层（agents/）：只实现 submit / query / stop，纯数据快照，零回调、零 DB 依赖；
+- 后端外壳（本文件）：负责认证、SQLite 持久化、工作区文件总管、后台 0.5s 巡检落盘与对话队列。
 
-核心接口（v2.1）：
-  GET    /v2/models                              可选模型列表
-  POST   /v2/files                               上传任意文件（原始二进制流 + X-Filename / Content-Type / X-Conv-Id）
-  GET    /v2/files/{id}                          下载或预览文件（支持 ETag 304 与 HTTP Range）
+HTTP 接口（v2.2，完全兼容 v2.1）：
+  GET    /v2/models
+  POST   /v2/files                               上传任意文件（原始二进制流，上限 100 MB）
+  GET    /v2/files/{id}                          下载/预览文件（支持 ETag 304 与 HTTP Range）
   GET    /v2/conversations                       对话列表
-  GET    /v2/conversations/{id}                  对话详情（直接包含 attachments / artifacts / cards / steps / stats）
-  PATCH  /v2/conversations/{id}                  改标题 {"title"}
-  DELETE /v2/conversations/{id}                  删除对话及对应工作区文件
-  POST   /v2/conversations/{id}/messages         提交任务 {"text","model","system"?,"attachments"?}
-  GET    /v2/runs/{id}                           轻量进度轮询 / 完成后一次返回完整 message 整包（支持 If-None-Match 304）
+  GET    /v2/conversations/{id}                  对话详情（含 trace / attachments / artifacts / cards / stats）
+  PATCH  /v2/conversations/{id}                  改标题
+  DELETE /v2/conversations/{id}                  删除对话及工作区目录
+  POST   /v2/conversations/{id}/messages         提交任务（文本 + 任意附件）
+  GET    /v2/runs/{id}                           轻量轮询：运行中实时返回有序 trace（思考/工具调用）+ 进度 + 产物，
+                                                 命中 If-None-Match 返回 304；完成后一次返回完整 message
   POST   /v2/runs/{id}/stop                      停止任务
 """
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import hmac
@@ -37,7 +41,9 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# 密钥读进来以后从环境变量里拿掉，免得传给 Claude Code 子进程
+from agents import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
+
+# 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)
 ACCESS = os.environ.pop("XUYU_ACCESS_CODE").strip()
 os.environ.pop("ATOMIC_SERVE_KEY", None)
@@ -46,16 +52,15 @@ LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
 DB_PATH = os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db")
 WORKSPACES_ROOT = os.getenv("XUYU_WORKSPACES", os.path.join(os.path.dirname(DB_PATH), "workspaces"))
 MAX_JSON_BODY = 20 * 1024 * 1024
-MAX_UPLOAD_BYTES = int(os.getenv("XUYU_MAX_UPLOAD", str(100 * 1024 * 1024)))   # 100 MB
-FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
-MAX_RUNTIME = 7200
+MAX_UPLOAD_BYTES = int(os.getenv("XUYU_MAX_UPLOAD", str(100 * 1024 * 1024)))
+WATCH_INTERVAL = 0.5
 
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
-def strip_hidden(s):
+def strip_hidden(s: str) -> str:
     return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" or ch == "\u200d")
 
 
@@ -88,7 +93,6 @@ def infer_kind(mime: str, name: str) -> str:
 
 
 def probe_image_size(path: str) -> dict:
-    """无第三方依赖解析常见图片宽高（PNG / JPEG / GIF / WebP），供手机端预占位防跳动。"""
     try:
         with open(path, "rb") as f:
             head = f.read(32)
@@ -156,11 +160,7 @@ def ensure_workspace(conv_id: str) -> tuple[str, str, str, str]:
 
 
 def file_dto(row: dict) -> dict:
-    meta = {}
-    try:
-        meta = json.loads(row.get("meta_json") or "{}")
-    except ValueError:
-        meta = {}
+    meta = _loads_json(row.get("meta_json"), {})
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -238,6 +238,7 @@ def db_init():
         ("artifacts_json", "TEXT DEFAULT '[]'"),
         ("cards_json", "TEXT DEFAULT '[]'"),
         ("steps_json", "TEXT DEFAULT '[]'"),
+        ("trace_json", "TEXT DEFAULT '[]'"),
         ("thinking_text", "TEXT DEFAULT ''"),
         ("stats_json", "TEXT DEFAULT '{}'"),
         ("error_text", "TEXT"),
@@ -262,7 +263,6 @@ def x(sql, args=()):
 
 
 def cleanup_staging():
-    """清理超过 24 小时未绑定到任何消息的孤儿上传文件。"""
     cutoff = time.time() - 86400
     stale = q("SELECT id, rel_path FROM files WHERE msg_id IS NULL AND direction='input' AND created_at < ?", (cutoff,))
     for f in stale:
@@ -275,186 +275,21 @@ def cleanup_staging():
         x("DELETE FROM files WHERE id=?", (f["id"],))
 
 
-# ================= 一次回复的上下文（交给智能体） =================
+# ================= 活跃运行登记与后台巡检（连接纯快照引擎与 SQLite） =================
 
-class RunContext:
-    def __init__(self, run, conv, history, agent, resumed):
-        self.run_id = run["id"]
-        self.conv_id = run["conv_id"]
-        self.asst_msg_id = run["asst_msg_id"]
-        self.model = run["model"]
-        self.text = run["user_text"] or ""
-        self.system = run["system"] or ""
-        self.title = conv["title"] if conv else ""
-        self.history = history
-        self.agent_id = agent.id
-        st = q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (self.conv_id, agent.id))
-        self.state = json.loads(st["state"]) if st else {}
-        self.resumed = resumed
-        self.stop_requested = False
-        self.closed = False
-        self.loop = None
-        self.task = None
+AGENTS: list[AgentEngine] = []
+LOOP = asyncio.new_event_loop()
 
-        self.workspace_dir, self.inbox_dir, self.outbox_dir, self.scratch_dir = ensure_workspace(self.conv_id)
-        att_ids = _loads_json(run.get("attachments_json"), [])
-        self.attachments = []
-        for fid in att_ids:
-            row = q1("SELECT * FROM files WHERE id=?", (fid,))
-            if row:
-                row["meta"] = _loads_json(row.get("meta_json"), {})
-                self.attachments.append(row)
-
-        self.texts: list[str] = []
-        self.thinking_parts: list[str] = []
-        self.steps: list[dict] = []
-        self._step_index: dict[str, int] = {}
-        self.artifacts: list[dict] = []
-        self.cards: list[dict] = []
-
-    def abs_file_path(self, rel_path: str) -> str:
-        return os.path.join(WORKSPACES_ROOT, rel_path)
-
-    def set_progress(self, label: str):
-        if self.closed:
-            return
-        with db_lock:
-            db.execute(
-                "UPDATE runs SET progress_text=?, step_count=?, rev=COALESCE(rev,1)+1 WHERE id=?",
-                (label, len(self.steps), self.run_id),
-            )
-
-    def add_text(self, text: str):
-        if text:
-            self.texts.append(text)
-
-    def add_thinking(self, text: str):
-        t = (text or "").strip()
-        if t:
-            self.thinking_parts.append(t)
-
-    def add_step(self, step_id: str, name: str, detail: str, inp: str, sub: bool = False):
-        sid = step_id or f"s{len(self.steps) + 1}"
-        entry = {
-            "id": sid,
-            "name": name or "工具",
-            "detail": detail or "",
-            "input": inp or "",
-            "sub": bool(sub),
-            "result": None,
-            "failed": False,
-        }
-        self._step_index[sid] = len(self.steps)
-        self.steps.append(entry)
-
-    def finish_step(self, step_id: str | None, text: str, failed: bool = False):
-        idx = self._step_index.get(step_id) if step_id else None
-        if idx is None:
-            for i in range(len(self.steps) - 1, -1, -1):
-                if self.steps[i]["result"] is None:
-                    idx = i
-                    break
-        if idx is not None:
-            self.steps[idx]["result"] = text
-            self.steps[idx]["failed"] = bool(failed)
-
-    def register_artifact(self, raw_path: str, title: str = "", kind: str | None = None) -> dict:
-        if not raw_path:
-            raise ValueError("file_path 不能为空")
-        candidates = [raw_path]
-        if not os.path.isabs(raw_path):
-            candidates = [
-                os.path.join(self.outbox_dir, raw_path),
-                os.path.join(self.workspace_dir, raw_path),
-                os.path.abspath(raw_path),
-            ]
-        src = next((p for p in candidates if os.path.isfile(p)), None)
-        if not src:
-            raise FileNotFoundError(f"找不到文件：{raw_path}")
-        size = os.path.getsize(src)
-        if size > MAX_UPLOAD_BYTES:
-            raise ValueError(f"产物文件过大（{size} 字节，上限 {MAX_UPLOAD_BYTES}）")
-
-        orig_name = safe_filename(os.path.basename(src))
-        fid = "f_" + uuid.uuid4().hex[:16]
-        dst_name = f"{fid}_{orig_name}"
-        dst_abs = os.path.join(self.outbox_dir, dst_name)
-        shutil.copy2(src, dst_abs)
-
-        h = hashlib.sha256()
-        with open(dst_abs, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        sha = h.hexdigest()
-
-        mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
-        resolved_kind = kind if kind in ("image", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
-        meta = {}
-        if resolved_kind == "image":
-            meta.update(probe_image_size(dst_abs))
-        if title:
-            meta["title"] = title
-        rel_path = os.path.relpath(dst_abs, WORKSPACES_ROOT)
-        now = time.time()
-        with db_lock:
-            db.execute(
-                "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (fid, self.conv_id, self.asst_msg_id, "output", resolved_kind, orig_name, mime, size, sha, rel_path,
-                 json.dumps(meta, ensure_ascii=False), now),
-            )
-            row = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
-        dto = file_dto(row)
-        self.artifacts.append(dto)
-        return dto
-
-    def register_card(self, card_type: str, title: str, items: list) -> dict:
-        ctype = card_type if card_type in ("metrics", "key_value", "checklist") else "key_value"
-        norm_items = []
-        for it in items[:30]:
-            if not isinstance(it, dict):
-                continue
-            norm_items.append({
-                "label": str(it.get("label") or ""),
-                "value": str(it.get("value")) if it.get("value") is not None else None,
-                "detail": str(it.get("detail")) if it.get("detail") is not None else None,
-                "tone": str(it.get("tone")) if it.get("tone") is not None else None,
-                "checked": bool(it.get("checked")) if "checked" in it else None,
-            })
-        card = {
-            "id": "c_" + uuid.uuid4().hex[:10],
-            "type": ctype,
-            "title": title or "摘要",
-            "items": norm_items,
-        }
-        self.cards.append(card)
-        return card
-
-    def partial_text(self) -> str:
-        return "\n\n".join(t.strip() for t in self.texts if t.strip()).strip()
-
-    def thinking_text(self) -> str:
-        return "\n\n".join(self.thinking_parts).strip()
-
-    def save_state(self, state):
-        self.state = state
-        x("INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
-          (self.conv_id, self.agent_id, json.dumps(state, ensure_ascii=False)))
+# run_id -> {task_id, engine, conv_id, asst_msg_id, last_rev, last_state, ingested_refs, artifacts}
+live_runs: dict[str, dict] = {}
 
 
-# ================= 运行时 =================
+def agent_for(model: str) -> AgentEngine:
+    return next(a for a in AGENTS if a.handles(model))
 
-class Runtime:
-    @staticmethod
-    def log(msg):
-        log(msg)
 
-    @staticmethod
-    def strip_hidden(s):
-        return strip_hidden(s)
+class TaskInspector:
+    """只读任务查询视图，可选注入给智能体用于 list_tasks / task_detail。"""
 
     @staticmethod
     def _ago(t):
@@ -467,7 +302,9 @@ class Runtime:
             return f"{s // 60}分{s % 60}秒"
         return f"{s // 3600}小时{s % 3600 // 60}分"
 
-    def describe_tasks(self, current_run=None, brief=False):
+    def describe_tasks(self, current_task=None, brief=False):
+        with db_lock:
+            cur_run_id = next((rid for rid, meta in live_runs.items() if meta.get("task_id") == current_task), None)
         rows = q(
             """SELECT r.id, r.status, r.model, r.created_at, r.started_at, r.finished_at,
                       r.user_text, r.progress_text, c.title
@@ -477,7 +314,7 @@ class Runtime:
             (time.time() - 6 * 3600,),
         )
         if brief:
-            active_rows = [r for r in rows if r["status"] in ("running", "queued") and r["id"] != current_run]
+            active_rows = [r for r in rows if r["status"] in ("running", "queued") and r["id"] != cur_run_id]
             return "\n".join(
                 f"- 「{r['title']}」{'在跑' if r['status'] == 'running' else '排队中'}，"
                 f"已 {self._ago(r['started_at'] or r['created_at'])}：{(r['user_text'] or '')[:40]}"
@@ -485,7 +322,7 @@ class Runtime:
             )
         lines = []
         for r in rows:
-            mark = "（就是你现在这条）" if r["id"] == current_run else ""
+            mark = "（就是你现在这条）" if r["id"] == cur_run_id else ""
             if r["status"] == "running":
                 head = f"● 在跑 {self._ago(r['started_at'] or r['created_at'])}"
                 if r.get("progress_text"):
@@ -498,7 +335,7 @@ class Runtime:
             lines.append(f"{head} 对话「{r['title']}」{mark} 模型 {r['model']}\n  用户说：{(r['user_text'] or '')[:80]}")
         return "\n".join(lines) or "最近 6 小时没有任务。"
 
-    def task_detail(self, key):
+    def task_detail(self, key: str):
         key = key.strip()
         conv = q1("SELECT * FROM conversations WHERE id=?", (key,)) or \
             q1("SELECT * FROM conversations WHERE title LIKE ? ORDER BY updated_at DESC LIMIT 1", (f"%{key}%",))
@@ -513,7 +350,7 @@ class Runtime:
         ]
         if run.get("progress_text"):
             out.append(f"当前进度：{run['progress_text']}")
-        msg = q1("SELECT content, steps_json FROM messages WHERE id=?", (run["asst_msg_id"],))
+        msg = q1("SELECT content, trace_json, steps_json FROM messages WHERE id=?", (run["asst_msg_id"],))
         if msg:
             steps = _loads_json(msg.get("steps_json"), [])
             if steps:
@@ -527,19 +364,48 @@ class Runtime:
         return "\n".join(out)
 
 
-RUNTIME = Runtime()
-AGENTS = []
-LOOP = asyncio.new_event_loop()
-active: dict[str, RunContext] = {}
+def ingest_artifact_ref(conv_id: str, asst_msg_id: str, ref: ArtifactRef) -> dict | None:
+    """将智能体产出的本地文件路径登记到 files 表并拷贝至 outbox/，返回对外 DTO。"""
+    src = ref.path
+    if not src or not os.path.isfile(src):
+        return None
+    size = os.path.getsize(src)
+    if size > MAX_UPLOAD_BYTES:
+        return None
+    _, _, outbox_dir, _ = ensure_workspace(conv_id)
+    orig_name = safe_filename(os.path.basename(src))
+    fid = "f_" + uuid.uuid4().hex[:16]
+    dst_abs = os.path.join(outbox_dir, f"{fid}_{orig_name}")
+    shutil.copy2(src, dst_abs)
+
+    h = hashlib.sha256()
+    with open(dst_abs, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    sha = h.hexdigest()
+
+    mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+    kind = ref.kind if ref.kind in ("image", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
+    meta = probe_image_size(dst_abs) if kind == "image" else {}
+    if ref.title:
+        meta["title"] = ref.title
+    rel_path = os.path.relpath(dst_abs, WORKSPACES_ROOT)
+    now = time.time()
+    with db_lock:
+        db.execute(
+            "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, conv_id, asst_msg_id, "output", kind, orig_name, mime, size, sha, rel_path,
+             json.dumps(meta, ensure_ascii=False), now),
+        )
+        row = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+    return file_dto(row)
 
 
-def agent_for(model):
-    return next(a for a in AGENTS if a.handles(model))
-
-
-# ================= 跑回复（后台异步） =================
-
-def history_before(conv_id, ord_):
+def history_before(conv_id: str, ord_: int) -> list[dict]:
     rows = q(
         "SELECT role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
         "AND content != '' ORDER BY ord",
@@ -548,85 +414,192 @@ def history_before(conv_id, ord_):
     return [{"role": r["role"], "content": r["content"]} for r in rows]
 
 
-async def execute(run_id, resumed=False):
-    from agents import Outcome
+async def dispatch_run(run_id: str):
+    """通过纯 submit(AgentInput) 把一个运行中任务投递给智能体引擎。"""
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
     if not run:
         return
     conv = q1("SELECT * FROM conversations WHERE id=?", (run["conv_id"],))
     asst = q1("SELECT ord FROM messages WHERE id=?", (run["asst_msg_id"],))
-    agent = agent_for(run["model"])
-    ctx = RunContext(run, conv, history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1), agent, resumed)
-    ctx.loop = LOOP
-    ctx.task = asyncio.current_task()
-    active[run_id] = ctx
-    if not resumed:
-        x("UPDATE runs SET started_at=?, progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (time.time(), run_id))
-    try:
-        if resumed and not agent.can_reattach:
-            out = Outcome("error", "", "服务器重启，这条回复被中断了，请重发一次。")
-        else:
-            out = await asyncio.wait_for(agent.run(ctx), MAX_RUNTIME)
-    except asyncio.CancelledError:
-        out = Outcome("stopped", ctx.partial_text())
-    except asyncio.TimeoutError:
-        out = Outcome("error", ctx.partial_text(), f"超过最长运行时间 {MAX_RUNTIME // 60} 分钟")
-    except Exception as e:
-        log(traceback.format_exc())
-        out = Outcome("error", ctx.partial_text(), str(e) or type(e).__name__)
-    if ctx.stop_requested and out.status == "error":
-        out.status = "stopped"
-    finish(ctx, out)
+    engine = agent_for(run["model"])
 
+    ws, inbox, outbox, scratch = ensure_workspace(run["conv_id"])
+    att_ids = _loads_json(run.get("attachments_json"), [])
+    input_files: list[InputFile] = []
+    for fid in att_ids:
+        row = q1("SELECT * FROM files WHERE id=?", (fid,))
+        if row:
+            abs_p = os.path.join(WORKSPACES_ROOT, row["rel_path"])
+            if os.path.isfile(abs_p):
+                input_files.append(InputFile(
+                    name=row["name"],
+                    path=abs_p,
+                    mime=row["mime"],
+                    size=row["size"],
+                    meta=_loads_json(row.get("meta_json"), {}),
+                ))
 
-def finish(ctx: RunContext, out):
-    run_id = ctx.run_id
-    active.pop(run_id, None)
-    run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
-    if not run:
-        ctx.closed = True
-        return
-    content = strip_hidden(out.content or "").strip()
-    if not content and out.status == "stopped":
-        content = "（已停止）"
-    ctx.closed = True
+    st_row = q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (run["conv_id"], engine.id))
+    prior_state = _loads_json(st_row["state"], {}) if st_row else {}
+
+    inp = AgentInput(
+        session_key=run["conv_id"],
+        title=conv["title"] if conv else "新对话",
+        text=run["user_text"] or "",
+        model=run["model"],
+        files=input_files,
+        workspace_dir=ws,
+        inbox_dir=inbox,
+        outbox_dir=outbox,
+        scratch_dir=scratch,
+        system_prompt=run["system"] or "",
+        history=history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
+        prior_state=prior_state,
+    )
+
     now = time.time()
+    x("UPDATE runs SET started_at=?, progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (now, run_id))
+    task_id = await engine.submit(inp)
     with db_lock:
-        db.execute(
-            "UPDATE runs SET status=?, error=?, finished_at=?, progress_text='', step_count=?, rev=COALESCE(rev,1)+1 WHERE id=?",
-            (out.status, out.error, now, len(ctx.steps), run_id),
-        )
-        db.execute(
-            """UPDATE messages
-               SET content=?, status=?, artifacts_json=?, cards_json=?, steps_json=?,
-                   thinking_text=?, stats_json=?, error_text=?
-               WHERE id=?""",
-            (
-                content,
-                out.status,
-                json.dumps(ctx.artifacts, ensure_ascii=False),
-                json.dumps(ctx.cards, ensure_ascii=False),
-                json.dumps(ctx.steps, ensure_ascii=False),
-                ctx.thinking_text(),
-                json.dumps(out.stats or {}, ensure_ascii=False),
-                out.error,
-                run["asst_msg_id"],
-            ),
-        )
-        db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, run["conv_id"]))
-    start_next(run["conv_id"])
+        live_runs[run_id] = {
+            "task_id": task_id,
+            "engine": engine,
+            "conv_id": run["conv_id"],
+            "asst_msg_id": run["asst_msg_id"],
+            "last_rev": 0,
+            "last_state": prior_state,
+            "ingested_count": 0,
+            "artifacts": [],
+        }
 
 
-def start_next(conv_id):
+def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
+    """同步一个活跃任务的最新快照到 SQLite（线程安全，供巡检循环和 HTTP 轮询共用）。"""
+    next_conv_to_start: str | None = None
+    with db_lock:
+        meta = live_runs.get(run_id)
+        if not meta:
+            return None, []
+        engine: AgentEngine = meta["engine"]
+        task_id: str = meta["task_id"]
+        snap = engine.query(task_id)
+        if snap is None:
+            live_runs.pop(run_id, None)
+            return None, []
+
+        # 检查对话是否已被删除
+        run_row = q1("SELECT id, conv_id, asst_msg_id FROM runs WHERE id=?", (run_id,))
+        if not run_row:
+            live_runs.pop(run_id, None)
+            engine.release(task_id)
+            return None, []
+
+        # 持久化智能体内部状态更新（如 session_id）
+        if snap.state_update is not None and snap.state_update != meta["last_state"]:
+            meta["last_state"] = dict(snap.state_update)
+            db.execute(
+                "INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
+                (meta["conv_id"], engine.id, json.dumps(snap.state_update, ensure_ascii=False)),
+            )
+
+        # 增量登记新产出的产物文件
+        ingested = meta["ingested_count"]
+        if len(snap.artifacts) > ingested:
+            for ref in snap.artifacts[ingested:]:
+                dto = ingest_artifact_ref(meta["conv_id"], meta["asst_msg_id"], ref)
+                if dto:
+                    meta["artifacts"].append(dto)
+            meta["ingested_count"] = len(snap.artifacts)
+
+        artifacts_copy = list(meta["artifacts"])
+        step_count = sum(1 for it in snap.trace if it.get("kind") == "step")
+
+        if snap.rev != meta["last_rev"] and not snap.is_terminal:
+            meta["last_rev"] = snap.rev
+            db.execute(
+                "UPDATE runs SET progress_text=?, step_count=?, rev=? WHERE id=?",
+                (snap.progress, step_count, snap.rev, run_id),
+            )
+
+        if snap.is_terminal:
+            live_runs.pop(run_id, None)
+            content = strip_hidden(snap.content or "").strip()
+            if not content and snap.status == "stopped":
+                content = "（已停止）"
+            thinking = "\n\n".join(
+                it.get("text", "").strip()
+                for it in snap.trace
+                if it.get("kind") == "thinking" and it.get("text", "").strip()
+            )
+            steps = [
+                {
+                    "id": it.get("id", ""),
+                    "name": it.get("name", "工具"),
+                    "detail": it.get("detail", ""),
+                    "input": it.get("input", ""),
+                    "sub": bool(it.get("sub", False)),
+                    "result": it.get("result"),
+                    "failed": bool(it.get("failed", False)),
+                    "running": False,
+                }
+                for it in snap.trace
+                if it.get("kind") == "step"
+            ]
+            now = snap.finished_at or time.time()
+            db.execute(
+                "UPDATE runs SET status=?, error=?, finished_at=?, progress_text='', step_count=?, rev=? WHERE id=?",
+                (snap.status, snap.error, now, len(steps), snap.rev, run_id),
+            )
+            db.execute(
+                """UPDATE messages
+                   SET content=?, status=?, artifacts_json=?, cards_json=?, steps_json=?,
+                       trace_json=?, thinking_text=?, stats_json=?, error_text=?
+                   WHERE id=?""",
+                (
+                    content,
+                    snap.status,
+                    json.dumps(artifacts_copy, ensure_ascii=False),
+                    json.dumps(snap.cards, ensure_ascii=False),
+                    json.dumps(steps, ensure_ascii=False),
+                    json.dumps(snap.trace, ensure_ascii=False),
+                    thinking,
+                    json.dumps(snap.stats or {}, ensure_ascii=False),
+                    snap.error,
+                    meta["asst_msg_id"],
+                ),
+            )
+            db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, meta["conv_id"]))
+            engine.release(task_id)
+            next_conv_to_start = meta["conv_id"]
+
+    if next_conv_to_start:
+        LOOP.call_soon_threadsafe(start_next, next_conv_to_start)
+    return snap, artifacts_copy
+
+
+async def watch_active_runs():
+    """后台轻巡检：哪怕手机锁屏断网，也能在 0.5s 内把完成结果落盘并启动排队中的下一条。"""
+    while True:
+        await asyncio.sleep(WATCH_INTERVAL)
+        with db_lock:
+            rids = list(live_runs.keys())
+        for rid in rids:
+            try:
+                sync_run(rid)
+            except Exception:
+                log(traceback.format_exc())
+
+
+def start_next(conv_id: str):
     nxt = q1("SELECT id FROM runs WHERE conv_id=? AND status='queued' ORDER BY created_at LIMIT 1", (conv_id,))
     if nxt and not q1("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,)):
         with db_lock:
             db.execute("UPDATE runs SET status='running', progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (nxt["id"],))
             db.execute("UPDATE messages SET status='running' WHERE run_id=?", (nxt["id"],))
-        LOOP.create_task(execute(nxt["id"]))
+        LOOP.create_task(dispatch_run(nxt["id"]))
 
 
-async def request_stop(run_id):
+async def request_stop(run_id: str):
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
     if not run:
         return
@@ -636,31 +609,25 @@ async def request_stop(run_id):
                        (time.time(), run_id))
             db.execute("UPDATE messages SET status='stopped', content='（已取消）' WHERE id=?", (run["asst_msg_id"],))
         return
-    ctx = active.get(run_id)
-    if not ctx or ctx.stop_requested:
-        return
-    ctx.stop_requested = True
-    ctx.set_progress("正在停止…")
-
-    async def force():
-        await asyncio.sleep(FORCE_STOP_AFTER)
-        if active.get(run_id) is ctx and ctx.task:
-            ctx.task.cancel()
-
-    LOOP.create_task(force())
-    try:
-        await agent_for(ctx.model).stop(ctx)
-    except Exception:
-        log(traceback.format_exc())
+    with db_lock:
+        meta = live_runs.get(run_id)
+    if meta:
+        await meta["engine"].stop(meta["task_id"])
 
 
-def submit(coro):
+def submit_coro(coro):
     return asyncio.run_coroutine_threadsafe(coro, LOOP)
 
 
-def resume_unfinished():
-    for r in q("SELECT id FROM runs WHERE status='running'"):
-        submit(execute(r["id"], resumed=True))
+def recover_after_restart():
+    """服务重启时，标记之前中断的 running 任务为 error，并继续跑排队中的任务。"""
+    now = time.time()
+    interrupted = q("SELECT id, asst_msg_id, conv_id FROM runs WHERE status='running'")
+    for r in interrupted:
+        err = "服务器重启，这条回复被中断了，请重发一次。"
+        with db_lock:
+            db.execute("UPDATE runs SET status='error', error=?, finished_at=?, progress_text='' WHERE id=?", (err, now, r["id"]))
+            db.execute("UPDATE messages SET status='error', error_text=? WHERE id=?", (err, r["asst_msg_id"]))
     for c in q("SELECT DISTINCT conv_id FROM runs WHERE status='queued'"):
         LOOP.call_soon_threadsafe(start_next, c["conv_id"])
 
@@ -676,10 +643,59 @@ def conv_title(text: str, attachments: list[dict]) -> str:
     return "新对话"
 
 
+def _synthesize_trace(m: dict) -> list[dict]:
+    """兼容旧版没有 trace_json 的历史消息。"""
+    trace = _loads_json(m.get("trace_json"), [])
+    if trace:
+        return trace
+    out = []
+    thinking = (m.get("thinking_text") or "").strip()
+    if thinking:
+        out.append({"id": "k_legacy", "kind": "thinking", "text": thinking})
+    for idx, st in enumerate(_loads_json(m.get("steps_json"), [])):
+        if isinstance(st, dict):
+            out.append({
+                "id": st.get("id") or f"s_legacy_{idx}",
+                "kind": "step",
+                "name": st.get("name") or "工具",
+                "detail": st.get("detail") or "",
+                "input": st.get("input") or "",
+                "sub": bool(st.get("sub", False)),
+                "result": st.get("result"),
+                "failed": bool(st.get("failed", False)),
+                "running": False,
+            })
+    return out
+
+
 def message_out(m: dict) -> dict:
     run = q1("SELECT status, error, progress_text, step_count, started_at, created_at FROM runs WHERE id=?", (m["run_id"],)) if m.get("run_id") else None
     progress = None
-    if run and run["status"] in ("running", "queued"):
+    live_trace = None
+    live_artifacts = None
+    live_cards = None
+
+    if m.get("run_id") and run and run["status"] in ("running", "queued"):
+        snap, arts = sync_run(m["run_id"])
+        if snap and not snap.is_terminal:
+            t0 = snap.started_at or run.get("started_at") or run.get("created_at") or time.time()
+            step_cnt = sum(1 for it in snap.trace if it.get("kind") == "step")
+            progress = {
+                "label": snap.progress or ("排队中…" if snap.status == "queued" else "正在处理…"),
+                "step_count": step_cnt,
+                "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
+            }
+            live_trace = snap.trace
+            live_artifacts = arts
+            live_cards = snap.cards
+        else:
+            # 刚完成落盘，重读最新消息行
+            fresh_m = q1("SELECT * FROM messages WHERE id=?", (m["id"],))
+            if fresh_m:
+                m = fresh_m
+            run = q1("SELECT status, error, progress_text, step_count, started_at, created_at FROM runs WHERE id=?", (m["run_id"],))
+
+    if progress is None and run and run["status"] in ("running", "queued"):
         t0 = run.get("started_at") or run.get("created_at") or time.time()
         label = run.get("progress_text") or ("排队中…" if run["status"] == "queued" else "正在处理…")
         progress = {
@@ -688,11 +704,7 @@ def message_out(m: dict) -> dict:
             "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
         }
 
-    # 兼容旧版数据库里只有 events 没有 steps_json 的历史消息
-    steps = _loads_json(m.get("steps_json"), [])
-    thinking = m.get("thinking_text") or ""
     error_text = m.get("error_text") or (run["error"] if run and run["status"] == "error" else None)
-
     return {
         "id": m["id"],
         "role": m["role"],
@@ -702,10 +714,11 @@ def message_out(m: dict) -> dict:
         "run_id": m["run_id"],
         "created_at": m["created_at"],
         "attachments": _loads_json(m.get("attachments_json"), []),
-        "artifacts": _loads_json(m.get("artifacts_json"), []),
-        "cards": _loads_json(m.get("cards_json"), []),
-        "steps": steps,
-        "thinking": thinking,
+        "artifacts": live_artifacts if live_artifacts is not None else _loads_json(m.get("artifacts_json"), []),
+        "cards": live_cards if live_cards is not None else _loads_json(m.get("cards_json"), []),
+        "steps": _loads_json(m.get("steps_json"), []),
+        "trace": live_trace if live_trace is not None else _synthesize_trace(m),
+        "thinking": m.get("thinking_text") or "",
         "stats": _loads_json(m.get("stats_json"), None) or None,
         "error": error_text,
         "progress": progress,
@@ -739,7 +752,7 @@ def bind_attachments(conv_id: str, msg_id: str, file_ids: list) -> list[dict]:
     return bound
 
 
-def create_message(conv_id, body):
+def create_message(conv_id: str, body: dict):
     text = str(body.get("text") or "").strip()
     model = str(body.get("model") or "").strip()
     system = str(body.get("system") or "").strip()
@@ -792,7 +805,7 @@ def create_message(conv_id, body):
         asst_m = q1("SELECT * FROM messages WHERE id=?", (asst_id,))
 
     if status == "running":
-        submit(execute(run_id))
+        submit_coro(dispatch_run(run_id))
 
     return 200, {
         "conversation": conv,
@@ -815,7 +828,7 @@ def list_conversations():
     return rows
 
 
-def get_conversation(conv_id):
+def get_conversation(conv_id: str):
     conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
     if not conv:
         return None
@@ -823,20 +836,14 @@ def get_conversation(conv_id):
     return {"conversation": conv, "messages": [message_out(m) for m in msgs]}
 
 
-async def _stop_deleted(ctx):
-    ctx.stop_requested = True
-    try:
-        await agent_for(ctx.model).stop(ctx)
-    finally:
-        await asyncio.sleep(FORCE_STOP_AFTER)
-        if ctx.task and not ctx.task.done():
-            ctx.task.cancel()
-
-
-def delete_conversation(conv_id):
+def delete_conversation(conv_id: str):
     runs = q("SELECT id FROM runs WHERE conv_id=?", (conv_id,))
+    to_stop = []
     with db_lock:
         for r in runs:
+            meta = live_runs.pop(r["id"], None)
+            if meta:
+                to_stop.append((meta["engine"], meta["task_id"]))
             db.execute("DELETE FROM events WHERE run_id=?", (r["id"],))
         db.execute("DELETE FROM runs WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
@@ -846,10 +853,11 @@ def delete_conversation(conv_id):
     ws = os.path.join(WORKSPACES_ROOT, conv_id)
     if os.path.isdir(ws):
         shutil.rmtree(ws, ignore_errors=True)
-    for r in runs:
-        ctx = active.get(r["id"])
-        if ctx:
-            submit(_stop_deleted(ctx))
+    for engine, task_id in to_stop:
+        async def _stop_and_release(eng=engine, tid=task_id):
+            await eng.stop(tid)
+            eng.release(tid)
+        submit_coro(_stop_and_release())
 
 
 # ================= HTTP =================
@@ -871,7 +879,7 @@ ROUTES = [
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "xuyu-backend/2.1"
+    server_version = "xuyu-backend/2.2"
 
     def log_message(self, fmt, *args):
         pass
@@ -908,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         if path == "/health":
-            return self._send(200, {"ok": True, "version": "2.1"})
+            return self._send(200, {"ok": True, "version": "2.2"})
         if path.startswith("/v1/"):
             return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in ROUTES:
@@ -927,14 +935,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(500, f"后端出错：{type(e).__name__}")
         return self._err(404, "没有这个接口。")
 
-    # ---- v2.1 handlers ----
-
     def r_models(self, query):
         out = []
         for a in AGENTS:
-            choices = getattr(a, "model_choices", None)
-            if choices:
-                out += choices()
+            out += a.model_choices()
         if not out:
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
@@ -1020,8 +1024,7 @@ class Handler(BaseHTTPRequestHandler):
             a, _, b = spec.partition("-")
             try:
                 if a == "":
-                    suffix = int(b)
-                    start = max(0, total - suffix)
+                    start = max(0, total - int(b))
                 else:
                     start = int(a)
                     if b:
@@ -1043,8 +1046,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", etag)
         self.send_header("Cache-Control", "private, max-age=86400")
-        disp = f"inline; filename*=UTF-8''{quote(row['name'])}"
-        self.send_header("Content-Disposition", disp)
+        self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(row['name'])}")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
         self.end_headers()
@@ -1083,15 +1085,48 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, obj)
 
     def r_stop(self, run_id, query):
-        submit(request_stop(run_id))
+        submit_coro(request_stop(run_id))
         self._send(200, {"ok": True})
 
     def r_get_run(self, run_id, query):
+        # 若任务正在引擎中运行，按需拉一次最新快照（终态时顺带完成落盘）
+        snap, live_arts = sync_run(run_id)
         run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
         if not run:
             return self._err(404, "没有这条任务。")
+
+        if snap is not None and not snap.is_terminal:
+            rev = snap.rev
+            etag = f'"{snap.status}-{rev}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            t0 = snap.started_at or run.get("started_at") or run.get("created_at") or time.time()
+            step_cnt = sum(1 for it in snap.trace if it.get("kind") == "step")
+            self._send(
+                200,
+                {
+                    "run_id": run["id"],
+                    "status": snap.status,
+                    "rev": rev,
+                    "progress": {
+                        "label": snap.progress or ("排队中…" if snap.status == "queued" else "正在处理…"),
+                        "step_count": step_cnt,
+                        "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
+                    },
+                    "trace": snap.trace,
+                    "artifacts": live_arts,
+                    "cards": snap.cards,
+                },
+                extra_headers={"ETag": etag},
+            )
+            return
+
+        # 排队在对话队列里尚未投递引擎，或已进入终态
         rev = int(run.get("rev") or 1)
-        etag = f'"rev-{rev}"'
+        etag = f'"{run["status"]}-{rev}"'
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -1100,7 +1135,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if run["status"] in ("running", "queued"):
             t0 = run.get("started_at") or run.get("created_at") or time.time()
-            label = run.get("progress_text") or ("排队中…" if run["status"] == "queued" else "正在处理…")
+            label = run.get("progress_text") or ("排队中…" if run["status"] == "queued" else "正在启动…")
             self._send(
                 200,
                 {
@@ -1112,6 +1147,9 @@ class Handler(BaseHTTPRequestHandler):
                         "step_count": int(run.get("step_count") or 0),
                         "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
                     },
+                    "trace": [],
+                    "artifacts": [],
+                    "cards": [],
                 },
                 extra_headers={"ETag": etag},
             )
@@ -1144,12 +1182,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    from agents import build_agents
     db_init()
     cleanup_staging()
-    AGENTS.extend(build_agents(RUNTIME))
-    log("智能体 v2.1：" + "、".join(a.id for a in AGENTS))
+    AGENTS.extend(build_agents(inspector=TaskInspector()))
+    log("智能体引擎 v2.2（submit/query/stop）：" + "、".join(a.id for a in AGENTS))
     threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
-    resume_unfinished()
+    submit_coro(watch_active_runs())
+    recover_after_restart()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(LISTEN, Handler).serve_forever()

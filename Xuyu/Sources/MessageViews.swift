@@ -62,7 +62,6 @@ struct MessageRow: View, Equatable {
     }
 }
 
-/// 回复下方的克制操作行：复制按钮 + 耗时/轮数摘要
 struct MessageActions: View {
     let text: String
     var meta: String? = nil
@@ -112,48 +111,123 @@ struct MessageActions: View {
     }
 }
 
-/// 整包式 Claude 风格回复正文：
-/// 运行中显示平静轻量的进度胶囊；完成后一次交付思考、步骤、Markdown 正文、原生卡片与多模态产物。
+// MARK: - 有序交错时间线块（还原 Claude App：思考 → 工具组 → 思考 → 工具组 → 正文与产物）
+
+enum TraceBlock: Identifiable, Equatable {
+    case thinking(id: String, text: String)
+    case steps(id: String, items: [ToolStep])
+    case note(id: String, text: String)
+
+    var id: String {
+        switch self {
+        case .thinking(let id, _), .steps(let id, _), .note(let id, _):
+            return id
+        }
+    }
+
+    static func group(_ items: [TraceItem]) -> [TraceBlock] {
+        var blocks: [TraceBlock] = []
+        for item in items {
+            switch item.kind {
+            case "thinking":
+                let t = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                blocks.append(.thinking(id: item.id, text: t))
+            case "step":
+                let step = item.asToolStep
+                if case .steps(let gid, var list) = blocks.last {
+                    list.append(step)
+                    blocks[blocks.count - 1] = .steps(id: gid, items: list)
+                } else {
+                    blocks.append(.steps(id: "grp-" + item.id, items: [step]))
+                }
+            case "note":
+                let t = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                blocks.append(.note(id: item.id, text: t))
+            default:
+                break
+            }
+        }
+        return blocks
+    }
+}
+
+/// Claude 风格正文：运行中实时按顺序展示思考过程与工具调用，完成后在原位平滑补上正文与多模态产物。
 struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
 
+    private var blocks: [TraceBlock] {
+        TraceBlock.group(message.effectiveTrace)
+    }
+
+    private var liveLabel: String {
+        if stopping { return "正在停止…" }
+        if let label = message.progress?.label, !label.isEmpty { return label }
+        return message.status == "queued" ? "排队中…" : "正在思考…"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if message.isActive {
-                RunningStatusCard(
-                    label: stopping ? "正在停止…" : (message.progress?.label ?? (message.status == "queued" ? "排队中…" : "正在处理…")),
-                    stepCount: message.progress?.stepCount ?? 0,
-                    elapsedMs: message.progress?.elapsedMs ?? 0
-                )
-                .transition(.opacity)
-            } else {
-                if !message.thinking.isEmpty {
-                    ReasoningView(text: message.thinking)
+        let traceBlocks = blocks
+        VStack(alignment: .leading, spacing: 11) {
+            // 1. 思考与工具调用按真实发生顺序交错展示（运行中与完成后共用同一套节点，零跳动）
+            ForEach(traceBlocks) { block in
+                let isLatest = (block.id == traceBlocks.last?.id)
+                switch block {
+                case .thinking(_, let text):
+                    ReasoningView(text: text, active: message.isActive && isLatest)
+                case .steps(_, let list):
+                    StepsGroup(
+                        steps: list,
+                        isLive: message.isActive && (list.contains(where: \.running) || isLatest),
+                        startExpanded: Demo.isOn
+                    )
+                case .note(_, let text):
+                    Text(text)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
                 }
+            }
 
-                if !message.steps.isEmpty {
-                    StepsGroup(steps: message.steps, startExpanded: Demo.isOn)
-                }
-
+            // 2. 完成后一次性渲染最终 Markdown 正文
+            if !message.isActive {
                 let content = message.content.hiddenStripped
                 if !content.isEmpty {
                     MarkdownText(text: content)
                         .equatable()
+                        .transition(.opacity)
                 }
+            }
 
-                if !message.cards.isEmpty {
-                    VStack(spacing: 10) {
-                        ForEach(message.cards) { card in
-                            NativeCardView(card: card)
-                        }
+            // 3. 原生结构化卡片（运行中已 emit 也可提前展示）
+            if !message.cards.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(message.cards) { card in
+                        NativeCardView(card: card)
                     }
                 }
+                .transition(.opacity)
+            }
 
-                if !message.artifacts.isEmpty {
-                    ArtifactsListView(artifacts: message.artifacts)
-                }
+            // 4. 多模态产物（图片 / HTML / 文档等）
+            if !message.artifacts.isEmpty {
+                ArtifactsListView(artifacts: message.artifacts)
+                    .transition(.opacity)
+            }
 
+            // 5. 运行中的底部轻态指示行
+            if message.isActive {
+                LiveStatusBar(
+                    label: liveLabel,
+                    stepCount: message.progress?.stepCount ?? 0,
+                    compact: !traceBlocks.isEmpty
+                )
+                .transition(.opacity)
+            }
+
+            // 6. 异常或停止提示
+            if !message.isActive {
                 if let err = message.errorText, !err.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -181,53 +255,49 @@ struct AssistantBody: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
+        .animation(.easeOut(duration: 0.22), value: traceBlocks.count)
     }
 }
 
-/// 异步执行中的平静进度卡：无逐字抖动，清晰显示当前步骤与耗时
-struct RunningStatusCard: View {
+/// 底部轻量运行状态行：尚无步骤时呈柔和卡片，已有步骤时收束为极简星芒状态行
+struct LiveStatusBar: View {
     let label: String
     let stepCount: Int
-    let elapsedMs: Int
-
-    private var metaText: String? {
-        var parts: [String] = []
-        if stepCount > 0 { parts.append("第 \(stepCount) 步") }
-        let secs = elapsedMs / 1000
-        if secs >= 2 { parts.append("\(secs)s") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
+    let compact: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            Mascot(size: 18, active: true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .shimmer(true)
-                if let metaText {
-                    Text(metaText)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.tertiaryInk)
-                        .monospacedDigit()
-                }
+        HStack(spacing: 9) {
+            Mascot(size: compact ? 15 : 18, active: true)
+            Text(label)
+                .font(.system(size: compact ? 13 : 14, weight: .medium))
+                .foregroundStyle(compact ? Theme.secondaryInk : Theme.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .shimmer(true)
+            Spacer(minLength: 4)
+            if stepCount > 0 {
+                Text("已调用 \(stepCount) 步")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.tertiaryInk)
+                    .monospacedDigit()
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+        .padding(.horizontal, compact ? 2 : 14)
+        .padding(.vertical, compact ? 4 : 11)
+        .background {
+            if !compact {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Theme.surfaceSubtle.opacity(0.75))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                    }
+            }
         }
     }
 }
 
-// MARK: - 工具步骤折叠卡片
+// MARK: - 工具步骤折叠卡片（支持运行中实时转圈与点开查看详情）
 
 enum ToolStyle {
     static func icon(_ name: String) -> String {
@@ -275,34 +345,51 @@ enum ToolStyle {
 
 struct StepsGroup: View {
     let steps: [ToolStep]
+    var isLive: Bool = false
     @State private var expanded: Bool
 
-    init(steps: [ToolStep], startExpanded: Bool = false) {
+    init(steps: [ToolStep], isLive: Bool = false, startExpanded: Bool = false) {
         self.steps = steps
+        self.isLive = isLive
         _expanded = State(initialValue: startExpanded)
     }
 
+    private var activeStep: ToolStep? {
+        steps.last(where: \.running)
+    }
+
     private var title: String {
+        if let cur = activeStep {
+            let d = cur.detail.isEmpty ? "" : " · " + cur.detail
+            return ToolStyle.label(cur.name) + d
+        }
         let failed = steps.filter(\.failed).count
         return "使用了 \(steps.count) 个工具" + (failed > 0 ? "（\(failed) 个出错）" : "")
     }
 
     var body: some View {
+        let runningNow = activeStep != nil
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.tap()
                 withAnimation(.snappy(duration: 0.24)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "wrench.and.screwdriver")
+                    Image(systemName: activeStep.map { ToolStyle.icon($0.name) } ?? "wrench.and.screwdriver")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.secondaryInk)
+                        .foregroundStyle(runningNow ? Theme.accent : Theme.secondaryInk)
                         .frame(width: 16)
+                        .symbolEffect(.pulse, isActive: runningNow)
                     Text(title)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.secondaryInk)
+                        .foregroundStyle(runningNow ? Theme.ink : Theme.secondaryInk)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .shimmer(runningNow)
                     Spacer(minLength: 4)
+                    if runningNow {
+                        ProgressView().controlSize(.mini).tint(Theme.accent)
+                    }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryInk)
@@ -333,7 +420,7 @@ struct StepsGroup: View {
         .background(Theme.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                .strokeBorder(runningNow ? Theme.accent.opacity(0.35) : Theme.hairline, lineWidth: 0.7)
         }
     }
 }
@@ -351,7 +438,7 @@ struct StepRow: View {
                     Image(systemName: ToolStyle.icon(step.name))
                         .font(.system(size: 11, weight: .medium))
                         .frame(width: 16)
-                        .foregroundStyle(step.failed ? Color.red : Theme.secondaryInk)
+                        .foregroundStyle(step.failed ? Color.red : (step.running ? Theme.accent : Theme.secondaryInk))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(ToolStyle.label(step.name) + (step.sub ? "（子任务）" : ""))
                             .font(.system(size: 13, weight: .medium))
@@ -365,7 +452,9 @@ struct StepRow: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    if step.failed {
+                    if step.running {
+                        ProgressView().controlSize(.mini).tint(Theme.accent)
+                    } else if step.failed {
                         Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.red)
                     } else {
                         Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.tertiaryInk)
@@ -407,9 +496,10 @@ struct StepRow: View {
     }
 }
 
-/// 思考过程折叠行
+/// 思考过程折叠行（运行中与完成后均可随时展开阅读）
 struct ReasoningView: View {
     let text: String
+    var active: Bool = false
     @State private var expanded = false
 
     var body: some View {
@@ -419,9 +509,10 @@ struct ReasoningView: View {
                 withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
-                    Text("思考过程")
+                    Text(active ? "正在思考…" : "思考过程")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
+                        .shimmer(active)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryInk)
