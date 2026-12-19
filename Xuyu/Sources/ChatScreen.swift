@@ -1,15 +1,18 @@
 import SwiftUI
 
 struct ChatScreen: View {
-    @EnvironmentObject private var store: ChatStore
-    @EnvironmentObject private var settings: SettingsStore
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
 
+    @Binding var draft: String
+    var inputFocused: FocusState<Bool>.Binding
     let openDrawer: () -> Void
     let openSettings: () -> Void
     let onNewChat: () -> Void
 
     @State private var renaming = false
     @State private var atBottom = true
+    @State private var autoScroll = true
     @State private var newTitle = ""
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
@@ -19,88 +22,6 @@ struct ChatScreen: View {
         store.conversations.contains { $0.running && $0.id != store.currentID }
     }
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                if messages.isEmpty {
-                    EmptyState(configured: settings.isConfigured,
-                               openSettings: openSettings,
-                               pick: { prompt in
-                                   Haptics.tap()
-                                   store.send(prompt, config: settings.config)
-                               })
-                        .frame(maxWidth: .infinity)
-                        .containerRelativeFrame(.vertical)
-                } else {
-                    LazyVStack(spacing: 22) {
-                        ForEach(messages) { m in
-                            MessageRow(message: m, isLast: m.id == messages.last?.id)
-                                .id(m.id)
-                                .transition(.messageIn)
-                        }
-                        Color.clear.frame(height: 16).id("bottom")
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                    .animation(.easeOut(duration: 0.25), value: messages.count)
-                }
-            }
-            .modifier(BottomTracker(atBottom: $atBottom))
-            .overlay(alignment: .bottom) {
-                if !atBottom && !messages.isEmpty {
-                    Button {
-                        Haptics.soft()
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                            .frame(width: 36, height: 36)
-                            .background(Theme.surface, in: Circle())
-                            .overlay { Circle().strokeBorder(Theme.hairline, lineWidth: 0.8) }
-                            .shadow(color: Theme.shadow, radius: 8, y: 3)
-                    }
-                    .buttonStyle(PressableStyle(scale: 0.9))
-                    .padding(.bottom, 12)
-                    .transition(.scale(scale: 0.7).combined(with: .opacity))
-                    .accessibilityLabel("回到底部")
-                }
-            }
-            .animation(.easeOut(duration: 0.2), value: atBottom)
-            .scrollDismissesKeyboard(.interactively)
-            .defaultScrollAnchor(.bottom)
-            .refreshable {
-                if let id = store.currentID { await store.reload(id) }
-            }
-            .onChange(of: messages.last?.events.count) { _, _ in
-                if store.isStreaming && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: messages.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: store.currentID) { _, _ in
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
-        }
-        .sensoryFeedback(trigger: store.phase) { old, new in
-            if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.5) }
-            if new == .idle && old != .idle { return .success }
-            return nil
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            topBar
-        }
-        .alert("重命名对话", isPresented: $renaming) {
-            TextField("标题", text: $newTitle)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                if let id = store.currentID { store.rename(id, to: newTitle) }
-            }
-        }
-    }
-
-    // MARK: 极简单行顶栏（Claude 风格）
-
     private var headerTitle: String {
         if let conv = store.current, !conv.title.isEmpty, conv.title != Conversation.defaultTitle {
             return conv.title
@@ -108,96 +29,208 @@ struct ChatScreen: View {
         return "絮语"
     }
 
-    private var topBar: some View {
-        ZStack {
-            // 中央标题与活动状态
-            VStack(spacing: 1) {
-                Menu {
-                    if store.current != nil {
-                        Button {
-                            newTitle = store.current?.title ?? ""
-                            renaming = true
-                        } label: { Label("重命名对话", systemImage: "pencil") }
-                        Button {
-                            UIPasteboard.general.string = transcript()
-                            Haptics.soft()
-                        } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
-                        Divider()
-                        Button(role: .destructive) {
-                            if let id = store.currentID { store.delete(id) }
-                        } label: { Label("删除这个对话", systemImage: "trash") }
-                        Divider()
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AmbientBackground()
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        if messages.isEmpty {
+                            EmptyState(configured: settings.isConfigured,
+                                       openSettings: openSettings,
+                                       pick: { prompt in
+                                           Haptics.send()
+                                           store.send(prompt, config: settings.config)
+                                       })
+                                .frame(maxWidth: .infinity)
+                                .containerRelativeFrame(.vertical)
+                        } else {
+                            LazyVStack(spacing: 22) {
+                                ForEach(messages, id: \.stableID) { m in
+                                    MessageRow(
+                                        message: m,
+                                        isLast: m.stableID == messages.last?.stableID,
+                                        isStopping: store.stopping.contains(m.id)
+                                    )
+                                    .equatable()
+                                    .id(m.stableID)
+                                    .transition(.messageIn)
+                                }
+                                Color.clear.frame(height: 18).id("bottom")
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.top, 10)
+                        }
                     }
-                    if !settings.knownModels.isEmpty {
-                        ForEach(settings.modelGroups, id: \.0) { group, items in
-                            Section(group) {
-                                ForEach(Array(items.prefix(8))) { m in
-                                    Button {
-                                        Haptics.soft()
-                                        settings.model = m.id
-                                    } label: {
-                                        if m.id == settings.model {
-                                            Label(m.label, systemImage: "checkmark")
-                                        } else {
-                                            Text(m.label)
+                    .softScrollEdge([.top, .bottom])
+                    .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
+                    .overlay(alignment: .bottom) {
+                        if !atBottom && !messages.isEmpty {
+                            Button {
+                                Haptics.soft()
+                                autoScroll = true
+                                withAnimation(.snappy(duration: 0.28)) {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .frame(width: 38, height: 38)
+                            }
+                            .liquidGlassCircle(interactive: true)
+                            .buttonStyle(PressableStyle(scale: 0.9))
+                            .padding(.bottom, 12)
+                            .transition(.scale(scale: 0.72).combined(with: .opacity))
+                            .accessibilityLabel("回到底部")
+                        }
+                    }
+                    .animation(.snappy(duration: 0.22), value: atBottom)
+                    .scrollDismissesKeyboard(.interactively)
+                    .defaultScrollAnchor(.bottom)
+                    .refreshable {
+                        if let id = store.currentID { await store.reload(id) }
+                    }
+                    .onChange(of: store.sendPulse) { _, _ in
+                        autoScroll = true
+                        withAnimation(.snappy(duration: 0.32)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: messages.last?.lastSeq) { _, _ in
+                        if store.isStreaming && autoScroll {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: store.currentID) { _, _ in
+                        autoScroll = true
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                InputBar(text: $draft, focused: inputFocused, openSettings: openSettings)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+                    .paperFadeFallback(.bottom)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.tap()
+                        openDrawer()
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 17, weight: .regular))
+                            .foregroundStyle(Theme.ink)
+                            .overlay(alignment: .topTrailing) {
+                                if hasOtherRunning {
+                                    Circle()
+                                        .fill(Theme.accent)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: 4, y: -3)
+                                }
+                            }
+                    }
+                    .accessibilityLabel("历史对话")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Menu {
+                            if store.current != nil {
+                                Button {
+                                    newTitle = store.current?.title ?? ""
+                                    renaming = true
+                                } label: { Label("重命名对话", systemImage: "pencil") }
+                                Button {
+                                    UIPasteboard.general.string = transcript()
+                                    Haptics.success()
+                                } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
+                                Divider()
+                                Button(role: .destructive) {
+                                    if let id = store.currentID { store.delete(id) }
+                                } label: { Label("删除这个对话", systemImage: "trash") }
+                                Divider()
+                            }
+                            if !settings.knownModels.isEmpty {
+                                ForEach(settings.modelGroups, id: \.0) { group, items in
+                                    Section(group) {
+                                        ForEach(Array(items.prefix(8))) { m in
+                                            Button {
+                                                Haptics.selection()
+                                                settings.model = m.id
+                                            } label: {
+                                                if m.id == settings.model {
+                                                    Label(m.label, systemImage: "checkmark")
+                                                } else {
+                                                    Text(m.label)
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                Divider()
                             }
+                            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(headerTitle)
+                                    .font(store.current == nil
+                                          ? .system(size: 18, weight: .medium, design: .serif)
+                                          : .system(size: 16, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                            }
+                            .frame(maxWidth: 210)
                         }
-                        Divider()
+                        .buttonStyle(.plain)
+
+                        if let activity = store.activity {
+                            Text(activity)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                                .lineLimit(1)
+                                .shimmer(true)
+                                .transition(.opacity)
+                        }
                     }
-                    Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(headerTitle)
-                            .font(store.current == nil
-                                  ? .system(size: 18, weight: .medium, design: .serif)
-                                  : .system(size: 16, weight: .medium))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Theme.tertiaryInk)
-                    }
-                    .frame(maxWidth: 200)
+                    .animation(.easeOut(duration: 0.2), value: store.activity)
                 }
-                .buttonStyle(.plain)
-
-                if let activity = store.activity {
-                    Text(activity)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                        .lineLimit(1)
-                        .shimmer(true)
-                        .transition(.opacity)
-                }
-            }
-            .animation(.easeOut(duration: 0.2), value: store.activity)
-
-            // 左右功能按钮
-            HStack {
-                ChromeIconButton(systemName: "line.3.horizontal", badge: hasOtherRunning) {
-                    Haptics.tap()
-                    openDrawer()
-                }
-                .accessibilityLabel("历史对话")
-
-                Spacer()
 
                 if !messages.isEmpty {
-                    ChromeIconButton(systemName: "square.and.pencil", iconSize: 17) {
-                        Haptics.tap()
-                        onNewChat()
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Haptics.selection()
+                            onNewChat()
+                        } label: {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 16, weight: .regular))
+                                .foregroundStyle(Theme.ink)
+                        }
+                        .accessibilityLabel("新建对话")
                     }
-                    .accessibilityLabel("新建对话")
+                }
+            }
+            .sensoryFeedback(trigger: store.phase) { old, new in
+                if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.5) }
+                if new == .idle && old != .idle { return .success }
+                return nil
+            }
+            .alert("重命名对话", isPresented: $renaming) {
+                TextField("标题", text: $newTitle)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let id = store.currentID { store.rename(id, to: newTitle) }
                 }
             }
         }
-        .frame(height: 46)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 6)
-        .paperFade(.top)
     }
 
     private func transcript() -> String {
@@ -249,19 +282,19 @@ struct EmptyState: View {
                 .font(.system(size: 30, weight: .regular, design: .serif))
                 .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.center)
-                .appearIn(delay: 0.06)
+                .appearIn(delay: 0.05)
 
             if !configured {
                 Button(action: openSettings) {
                     Text("去设置填写访问密码")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 11)
-                        .background(Theme.accent, in: Capsule())
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
                 }
+                .liquidGlassCapsule(tint: Theme.accent, interactive: true)
                 .buttonStyle(PressableStyle())
-                .appearIn(delay: 0.14)
+                .appearIn(delay: 0.12)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                           spacing: 10) {
@@ -280,15 +313,15 @@ struct EmptyState: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 13)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                             .overlay {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
                                     .strokeBorder(Theme.hairline, lineWidth: 0.8)
                             }
-                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                         }
                         .buttonStyle(PressableStyle(scale: 0.97))
-                        .appearIn(delay: 0.12 + Double(index) * 0.04)
+                        .appearIn(delay: 0.10 + Double(index) * 0.035)
                     }
                 }
                 .padding(.top, 8)
@@ -299,17 +332,31 @@ struct EmptyState: View {
     }
 }
 
-/// 记录列表是否已经滚到底（iOS 18 起可用；更早的系统就一直当作在底部）。
-struct BottomTracker: ViewModifier {
+/// 精准感知底部状态与用户手动拖拽：流式输出时用户一旦上滑立刻释放自动追底，绝不抢滚。
+struct ScrollTrackingModifier: ViewModifier {
     @Binding var atBottom: Bool
+    @Binding var autoScroll: Bool
+    @State private var userInteracting = false
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.onScrollGeometryChange(for: Bool.self) { geo in
-                geo.visibleRect.maxY >= geo.contentSize.height - 120
-            } action: { _, isAtBottom in
-                atBottom = isAtBottom
-            }
+            content
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    geo.visibleRect.maxY >= geo.contentSize.height - 96
+                } action: { _, isAtBottom in
+                    atBottom = isAtBottom
+                    if isAtBottom {
+                        autoScroll = true
+                    } else if userInteracting {
+                        autoScroll = false
+                    }
+                }
+                .onScrollPhaseChange { _, newPhase in
+                    userInteracting = (newPhase == .interacting || newPhase == .tracking)
+                    if userInteracting && !atBottom {
+                        autoScroll = false
+                    }
+                }
         } else {
             content
         }

@@ -1,13 +1,14 @@
 import SwiftUI
 
 struct RootView: View {
-    @EnvironmentObject private var store: ChatStore
-    @EnvironmentObject private var settings: SettingsStore
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var drawerOpen = false
     @State private var showSettings = false
     @State private var dragTranslation: CGFloat = 0
+    @State private var crossedThreshold = false
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
 
@@ -19,25 +20,21 @@ struct RootView: View {
             let progress = drawerWidth > 0 ? clampedOffset / drawerWidth : 0
 
             ZStack(alignment: .leading) {
-                // 主对话界面
-                ZStack {
-                    AmbientBackground()
-                    ChatScreen(
-                        openDrawer: { setDrawer(true) },
-                        openSettings: { openSettingsSheet() },
-                        onNewChat: { startFreshChat() }
-                    )
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    bottomInput
-                }
+                // 主对话界面（内含原生 NavigationStack、液态玻璃顶栏与底部输入栏）
+                ChatScreen(
+                    draft: $draft,
+                    inputFocused: $inputFocused,
+                    openDrawer: { setDrawer(true) },
+                    openSettings: { openSettingsSheet() },
+                    onNewChat: { startFreshChat() }
+                )
                 .offset(x: clampedOffset * 0.28)
                 .allowsHitTesting(!drawerOpen)
 
                 // 抽屉展开时的暗色遮罩
                 if progress > 0.001 {
                     Color.black
-                        .opacity(0.34 * progress)
+                        .opacity(0.32 * progress)
                         .ignoresSafeArea()
                         .onTapGesture { setDrawer(false) }
                 }
@@ -66,7 +63,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
-                .environmentObject(settings)
+                .environment(settings)
                 .tint(Theme.accent)
         }
         .onAppear {
@@ -97,19 +94,12 @@ struct RootView: View {
         }
     }
 
-    private var bottomInput: some View {
-        InputBar(text: $draft, focused: $inputFocused, openSettings: { openSettingsSheet() })
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            .paperFade(.bottom)
-    }
-
     private func setDrawer(_ open: Bool) {
         if open {
             inputFocused = false
             Task { await store.refreshList() }
         }
+        crossedThreshold = false
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
             drawerOpen = open
             dragTranslation = 0
@@ -123,7 +113,9 @@ struct RootView: View {
 
     private func startFreshChat() {
         store.startNewConversation()
-        draft = ""
+        withAnimation(.snappy(duration: 0.22)) {
+            draft = ""
+        }
     }
 
     private func drawerGesture(drawerWidth: CGFloat) -> some Gesture {
@@ -133,12 +125,19 @@ struct RootView: View {
                 let dy = value.translation.height
                 guard abs(dx) > abs(dy) * 1.15 else { return }
                 if !drawerOpen {
-                    // 仅从左侧边缘发起右滑呼出抽屉，避免干扰正文横滑代码块
                     guard value.startLocation.x < 36, dx > 0 else { return }
                     if inputFocused { inputFocused = false }
                     dragTranslation = dx
+                    if dx > drawerWidth * 0.28 && !crossedThreshold {
+                        crossedThreshold = true
+                        Haptics.selection()
+                    }
                 } else if dx < 0 {
                     dragTranslation = dx
+                    if dx < -drawerWidth * 0.25 && !crossedThreshold {
+                        crossedThreshold = true
+                        Haptics.selection()
+                    }
                 }
             }
             .onEnded { value in
@@ -146,7 +145,6 @@ struct RootView: View {
                 let velocity = value.predictedEndTranslation.width
                 if !drawerOpen {
                     if value.startLocation.x < 36 && (dx > drawerWidth * 0.28 || velocity > 220) {
-                        Haptics.soft()
                         setDrawer(true)
                     } else {
                         setDrawer(false)
@@ -161,8 +159,6 @@ struct RootView: View {
             }
     }
 
-    /// 演示模式的自动脚本：欢迎页 → 打字 → 发送 → 看回复 → 左侧抽屉历史 → 设置 → 回到聊天。
-    /// 模拟器截图的时间点按这个节奏来（见 .github/workflows/preview.yml）。
     private func runDemo() async {
         func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
         drawerOpen = false

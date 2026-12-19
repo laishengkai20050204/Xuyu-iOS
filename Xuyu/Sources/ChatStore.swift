@@ -1,29 +1,31 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// 对话都存在絮语后端上，回复也在服务器上跑：关掉 App 回复照样继续，回来接着看。
-/// 本机只留一份缓存，打开时先显示缓存，再和服务器对一遍。
+/// 采用 @Observable 精准刷新 + SSE 33ms 合批节流 + 稳定 clientID，保证发消息零闪烁与长回复顺滑。
 @MainActor
-final class ChatStore: ObservableObject {
+@Observable
+final class ChatStore {
     enum Phase: Equatable {
         case idle, thinking, writing
     }
 
-    @Published private(set) var conversations: [Conversation] = []
-    @Published var currentID: String?
-    @Published private(set) var syncError: String?
+    private(set) var conversations: [Conversation] = []
+    var currentID: String?
+    private(set) var syncError: String?
+    private(set) var stopping: Set<String> = []
+    /// 每次发消息自增，供聊天视图精确感知“用户刚发出新消息”并平滑锚定底部。
+    private(set) var sendPulse: Int = 0
 
-    /// 正在订阅的回复（run id → 任务）
-    private var streams: [String: (token: UUID, task: Task<Void, Never>)] = [:]
-    /// 按了停止、服务器还没确认的回复
-    @Published private(set) var stopping: Set<String> = []
-    /// 刚在本机建好、服务器还没确认的对话
-    private var pending: Set<String> = []
-    private var config: APIConfig?
-    private var active = true
-    private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var streams: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var config: APIConfig?
+    @ObservationIgnored private var active = true
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var demoTask: Task<Void, Never>?
 
-    private let fileURL: URL = {
+    @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("conversations-v2.json")
     }()
@@ -45,7 +47,6 @@ final class ChatStore: ObservableObject {
         conversations.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// 当前对话里还在跑（或排队）的那条回复
     private var activeReply: ChatMessage? {
         current?.messages.last { $0.role == .assistant && $0.isActive }
     }
@@ -54,14 +55,17 @@ final class ChatStore: ObservableObject {
 
     var phase: Phase {
         guard let m = activeReply else { return .idle }
-        return m.events.contains { $0.type == "text_delta" || $0.type == "text" } ? .writing : .thinking
+        return m.timeline.items.contains {
+            if case .text = $0 { return true }
+            return false
+        } ? .writing : .thinking
     }
 
-    /// 顶部状态条上的一句话
+    /// 顶部状态条上的一句话（直接读增量缓存 timeline，零重算）
     var activity: String? {
         guard let m = activeReply else { return nil }
         if m.status == "queued" { return "排队中…" }
-        let t = Timeline(events: m.events)
+        let t = m.timeline
         if stopping.contains(m.id) || (t.note ?? "").contains("正在停止") { return "正在停止…" }
         if let step = t.currentStep { return "正在用 \(ToolStyle.label(step.name))…" }
         return phase == .writing ? "正在回复…" : "正在思考…"
@@ -69,7 +73,6 @@ final class ChatStore: ObservableObject {
 
     // MARK: 和服务器同步
 
-    /// 设置变了、App 回到前台时调用：刷新列表，重新接上还在跑的回复。
     func connect(_ config: APIConfig) {
         self.config = config
         guard !Demo.isOn, config.hasAccessCode else { return }
@@ -84,7 +87,6 @@ final class ChatStore: ObservableObject {
         if isActive {
             if let config { connect(config) }
         } else {
-            // 后台时系统会掐断连接；回到前台再从断开的地方接着读
             for s in streams.values { s.task.cancel() }
             streams.removeAll()
             save()
@@ -100,7 +102,6 @@ final class ChatStore: ObservableObject {
                 if let old = conversations.first(where: { $0.id == s.id }) {
                     s.messages = old.messages
                     s.loaded = old.loaded
-                    // 服务器说还在跑但本地没有接上：详情可能已经旧了
                     if s.running != old.running || s.updatedAt > old.updatedAt { s.loaded = false }
                 }
                 merged.append(s)
@@ -117,17 +118,22 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    /// 从服务器重新读一个对话，并接上里面还在跑的回复。
+    /// 从服务器重新读一个对话，保留已有消息的 clientID，避免视图重建闪烁。
     func reload(_ id: String) async {
         guard !Demo.isOn, let config, config.hasAccessCode, !pending.contains(id) else { return }
         do {
             let fresh = try await BackendAPI.conversation(id, config: config)
             guard let i = index(of: id) else { return }
             var c = fresh
-            // 本地事件比服务器快照新的话（正在订阅），保留本地的
-            for (j, m) in c.messages.enumerated() {
-                if let old = conversations[i].messages.first(where: { $0.id == m.id }), old.lastSeq > m.lastSeq {
-                    c.messages[j] = old
+            let existingByID = Dictionary(uniqueKeysWithValues: conversations[i].messages.map { ($0.id, $0) })
+            for j in c.messages.indices {
+                let m = c.messages[j]
+                if let old = existingByID[m.id] {
+                    if old.lastSeq > m.lastSeq {
+                        c.messages[j] = old
+                    } else {
+                        c.messages[j].clientID = old.clientID
+                    }
                 }
             }
             conversations[i] = c
@@ -149,6 +155,7 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// 订阅 SSE 并按 33ms 批处理合流，大幅降低主线程 SwiftUI 布局频次。
     private func attach(run: String, message: String, in convID: String) {
         guard streams[run] == nil, active, let config else { return }
         let token = UUID()
@@ -157,19 +164,48 @@ final class ChatStore: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 let after = self.message(message, in: convID)?.lastSeq ?? 0
+                var buffer: [RunEvent] = []
+                var lastFlush = Date.distantPast
+                var flushTask: Task<Void, Never>?
+
+                let flushNow: @MainActor () -> Void = { [weak self] in
+                    flushTask?.cancel()
+                    flushTask = nil
+                    guard !buffer.isEmpty else { return }
+                    let batch = buffer
+                    buffer.removeAll(keepingCapacity: true)
+                    lastFlush = Date()
+                    self?.apply(batch, to: message, in: convID)
+                }
+
                 do {
                     for try await e in BackendAPI.events(runID: run, after: after, config: config) {
-                        self.apply([e], to: message, in: convID)
                         delay = 1_000_000_000
+                        buffer.append(e)
+                        let isDelta = (e.type == "text_delta" || e.type == "thinking_delta")
+                        let elapsed = Date().timeIntervalSince(lastFlush)
+                        if !isDelta || elapsed >= 0.033 || buffer.count >= 12 {
+                            flushNow()
+                        } else if flushTask == nil {
+                            flushTask = Task { [weak self] in
+                                try? await Task.sleep(nanoseconds: 33_000_000)
+                                guard !Task.isCancelled, self != nil else { return }
+                                flushNow()
+                            }
+                        }
                     }
+                    flushNow()
                 } catch is CancellationError {
+                    flushTask?.cancel()
                     break
                 } catch let e as URLError where e.code == .cancelled {
+                    flushTask?.cancel()
                     break
                 } catch APIError.http(404, _) {
+                    flushNow()
                     break
                 } catch {
-                    // 断线：稍等再接，从读到的最后一条往后
+                    flushNow()
                 }
                 if Task.isCancelled { break }
                 guard let m = self.message(message, in: convID), m.isActive else { break }
@@ -185,7 +221,6 @@ final class ChatStore: ObservableObject {
         streams[run] = (token, task)
     }
 
-    /// 一条回复结束：再读一次对话，拿到最后的文字，并接上排队的下一条。
     private func finished(_ convID: String) async {
         Haptics.soft()
         if Demo.isOn { return }
@@ -203,7 +238,9 @@ final class ChatStore: ObservableObject {
         if !m.isActive {
             conversations[i].running = conversations[i].messages.contains { $0.isActive }
             conversations[i].updatedAt = Date()
-            if !m.content.isEmpty { conversations[i].preview = String(m.content.hiddenStripped.prefix(120)) }
+            if !m.content.isEmpty {
+                conversations[i].preview = String(m.content.hiddenStripped.prefix(120))
+            }
             save()
         }
     }
@@ -248,7 +285,6 @@ final class ChatStore: ObservableObject {
 
     // MARK: 发送、停止
 
-    /// 发出去就交给服务器；正在回复时再发，会排在后面接着处理。
     func send(_ text: String, config: APIConfig) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -267,8 +303,10 @@ final class ChatStore: ObservableObject {
             currentID = conv.id
         }
         guard let i = index(of: convID) else { return }
-        let userTemp = ChatMessage(id: "local-" + UUID().uuidString, role: .user, content: text)
-        let replyTemp = ChatMessage(id: "local-" + UUID().uuidString, role: .assistant, content: "",
+        let userClientID = "local-" + UUID().uuidString
+        let replyClientID = "local-" + UUID().uuidString
+        let userTemp = ChatMessage(id: userClientID, clientID: userClientID, role: .user, content: text)
+        let replyTemp = ChatMessage(id: replyClientID, clientID: replyClientID, role: .assistant, content: "",
                                     status: isStreaming ? "queued" : "running",
                                     model: config.model)
         conversations[i].messages.append(userTemp)
@@ -276,6 +314,7 @@ final class ChatStore: ObservableObject {
         conversations[i].updatedAt = Date()
         conversations[i].running = true
         conversations[i].preview = text
+        sendPulse &+= 1
 
         if Demo.isOn {
             runDemo(reply: replyTemp.id, in: convID)
@@ -290,13 +329,16 @@ final class ChatStore: ObservableObject {
                 let r = try await BackendAPI.send(text, conversationID: convID, config: config)
                 pending.remove(convID)
                 guard let i = index(of: convID) else {
-                    // 发送途中删掉了这个对话
                     try? await BackendAPI.delete(convID, config: config)
                     return
                 }
                 var msgs = conversations[i].messages
-                if let a = msgs.firstIndex(where: { $0.id == userTemp.id }) { msgs[a] = r.user }
-                if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = r.assistant }
+                var serverUser = r.user
+                serverUser.clientID = userClientID
+                var serverReply = r.assistant
+                serverReply.clientID = replyClientID
+                if let a = msgs.firstIndex(where: { $0.id == userTemp.id }) { msgs[a] = serverUser }
+                if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = serverReply }
                 conversations[i].messages = msgs
                 let localTitle = conversations[i].title
                 conversations[i].title = r.conversation.title.isEmpty ? localTitle : r.conversation.title
@@ -336,8 +378,6 @@ final class ChatStore: ObservableObject {
 
     // MARK: 演示模式
 
-    private var demoTask: Task<Void, Never>?
-
     private func runDemo(reply: String, in convID: String) {
         demoTask = Task { [weak self] in
             for await e in Demo.events() {
@@ -356,7 +396,6 @@ final class ChatStore: ObservableObject {
     private func loadCache() {
         guard let data = try? Data(contentsOf: fileURL),
               let list = try? JSONDecoder().decode([Conversation].self, from: data) else { return }
-        // 缓存里的状态可能已经过时，打开对话时会再向服务器确认
         conversations = list.map { c in
             var c = c
             c.loaded = false

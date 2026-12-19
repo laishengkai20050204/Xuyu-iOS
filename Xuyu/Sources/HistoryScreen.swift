@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Claude 风格的左侧滑出抽屉：顶部搜索 + 按时间分组的历史对话列表 + 底部固定设置入口。
+/// Claude 风格 + 原生 List 的左侧滑出抽屉：
+/// 原生高频复用滚动、左滑删除/重命名、液态玻璃悬浮搜索与设置胶囊。
 struct HistoryDrawer: View {
-    @EnvironmentObject private var store: ChatStore
-    @EnvironmentObject private var settings: SettingsStore
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
 
     let onSelect: (String) -> Void
     let onNewChat: () -> Void
@@ -36,7 +37,7 @@ struct HistoryDrawer: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 抽屉顶栏：品牌字标 + 新建对话
+            // 抽屉顶栏：品牌字标 + 液态玻璃新建按钮
             HStack(spacing: 10) {
                 Mascot(size: 22)
                 Text("絮语")
@@ -44,15 +45,15 @@ struct HistoryDrawer: View {
                     .foregroundStyle(Theme.ink)
                 Spacer()
                 Button {
-                    Haptics.tap()
+                    Haptics.selection()
                     onNewChat()
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 17, weight: .regular))
+                        .font(.system(size: 16, weight: .regular))
                         .foregroundStyle(Theme.ink)
                         .frame(width: 36, height: 36)
-                        .contentShape(Circle())
                 }
+                .liquidGlassCircle(interactive: true)
                 .buttonStyle(PressableStyle(scale: 0.9))
                 .accessibilityLabel("新建对话")
             }
@@ -60,7 +61,7 @@ struct HistoryDrawer: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
 
-            // 搜索框
+            // 液态玻璃搜索胶囊
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14))
@@ -80,64 +81,81 @@ struct HistoryDrawer: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .padding(.horizontal, 14)
-            .padding(.bottom, 10)
+            .padding(.vertical, 9)
+            .liquidGlassCapsule(interactive: false)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
 
-            // 历史对话列表
-            ScrollView {
-                if store.conversations.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 28))
-                            .foregroundStyle(Theme.tertiaryInk)
-                        Text("还没有对话")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Theme.secondaryInk)
-                        Text("发出第一条消息后，对话会出现在这里。")
-                            .font(.caption)
-                            .foregroundStyle(Theme.tertiaryInk)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 64)
-                    .padding(.horizontal, 24)
-                } else if sections.isEmpty {
-                    Text("没有找到相关对话")
-                        .font(.subheadline)
+            // 原生 List 历史对话列表
+            if store.conversations.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 28))
                         .foregroundStyle(Theme.tertiaryInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(sections, id: \.0) { title, items in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(title)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(Theme.tertiaryInk)
-                                    .padding(.horizontal, 12)
-                                    .padding(.bottom, 4)
-
-                                ForEach(items) { c in
-                                    drawerRow(c)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    Text("还没有对话")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text("发出第一条消息后，对话会出现在这里。")
+                        .font(.caption)
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .multilineTextAlignment(.center)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                Spacer()
+            } else if sections.isEmpty {
+                Spacer()
+                Text("没有找到相关对话")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.tertiaryInk)
+                Spacer()
+            } else {
+                List {
+                    ForEach(sections, id: \.0) { title, items in
+                        Section {
+                            ForEach(items) { c in
+                                drawerRow(c)
+                                    .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button(role: .destructive) {
+                                            Haptics.tap()
+                                            store.delete(c.id)
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                        Button {
+                                            Haptics.tap()
+                                            renameDraft = c.title
+                                            renamingConv = c
+                                        } label: {
+                                            Label("重命名", systemImage: "pencil")
+                                        }
+                                        .tint(Theme.accent)
+                                    }
+                            }
+                        } header: {
+                            Text(title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .textCase(nil)
+                                .padding(.leading, 4)
+                                .padding(.top, 4)
+                        }
+                        .listSectionSeparator(.hidden)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .softScrollEdge([.top, .bottom])
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable { await store.refreshList() }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .refreshable { await store.refreshList() }
 
-            // 底部固定设置入口
-            Rectangle()
-                .fill(Theme.hairline)
-                .frame(height: 0.7)
-
+            // 底部液态玻璃设置入口卡片
             Button {
                 Haptics.tap()
                 onOpenSettings()
@@ -165,11 +183,15 @@ struct HistoryDrawer: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryInk)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
+            .liquidGlassCard(cornerRadius: 18, interactive: true)
             .buttonStyle(PressableStyle(scale: 0.98))
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
         }
         .background(Theme.sidebar.ignoresSafeArea())
         .overlay(alignment: .trailing) {
@@ -205,7 +227,7 @@ struct HistoryDrawer: View {
     private func drawerRow(_ c: Conversation) -> some View {
         let selected = c.id == store.currentID
         return Button {
-            Haptics.tap()
+            Haptics.selection()
             onSelect(c.id)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
@@ -241,9 +263,9 @@ struct HistoryDrawer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 selected ? Theme.sidebarActive : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
         .contextMenu {

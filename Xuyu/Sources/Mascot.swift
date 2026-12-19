@@ -1,36 +1,43 @@
 import SwiftUI
 
 /// 暖橘星芒徽标：对标 Claude 的极简放射星形。
-/// 静止时温暖沉静；思考或回复时轻柔旋转与呼吸。
+/// 静止时温暖沉静；思考或回复时由系统渲染线程轻柔旋转与呼吸，零 CPU 定时重绘。
 struct Mascot: View {
     var size: CGFloat = 32
     var active: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var spinning = false
+    @State private var breathing = false
 
     var body: some View {
-        Group {
-            if active && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-                    let t = ctx.date.timeIntervalSinceReferenceDate
-                    let angle = (t * 48).truncatingRemainder(dividingBy: 360)
-                    let pulse = 1.0 + 0.08 * sin(t * 3.8)
-                    sparkMark
-                        .scaleEffect(pulse)
-                        .rotationEffect(.degrees(angle))
-                }
-            } else {
-                sparkMark
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-
-    private var sparkMark: some View {
         SparkShape(rays: 10)
             .fill(Theme.accent)
             .frame(width: size, height: size)
+            .scaleEffect(breathing ? 1.08 : 0.96)
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .onAppear { syncAnimation() }
+            .onChange(of: active) { _, _ in syncAnimation() }
+            .onChange(of: reduceMotion) { _, _ in syncAnimation() }
+            .accessibilityHidden(true)
+    }
+
+    private func syncAnimation() {
+        guard active && !reduceMotion else {
+            withAnimation(.easeOut(duration: 0.25)) {
+                spinning = false
+                breathing = false
+            }
+            return
+        }
+        spinning = false
+        breathing = false
+        withAnimation(.linear(duration: 7.2).repeatForever(autoreverses: false)) {
+            spinning = true
+        }
+        withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
+            breathing = true
+        }
     }
 }
 
@@ -47,12 +54,10 @@ struct SparkShape: Shape {
         let rayWidth = r * 0.185
 
         var path = Path()
-        // 中心柔圆，使各瓣自然衔接
         path.addEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
 
         for i in 0..<count {
             let angle = (Double(i) / Double(count)) * 2.0 * .pi - .pi / 2.0
-            // 交替微调瓣长，营造手工感与有机节奏
             let lengthFactor: CGFloat = (i % 2 == 0) ? 0.98 : 0.84
             let rayLength = r * lengthFactor
             let capsuleRect = CGRect(x: -rayWidth * 0.5, y: -rayLength, width: rayWidth, height: rayLength)

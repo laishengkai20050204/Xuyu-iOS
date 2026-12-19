@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// 连接絮语后端所需的设置。
@@ -39,7 +40,8 @@ struct APIConfig {
 
 /// 设置保存在本机：访问密码进钥匙串，其余进 UserDefaults。代码里不放任何密钥。
 @MainActor
-final class SettingsStore: ObservableObject {
+@Observable
+final class SettingsStore {
     /// 你自己服务器上的絮语后端。
     static let defaultServer = "https://rakazo.laiapi.cn:8443/xuyu/api/v1"
 
@@ -52,14 +54,14 @@ final class SettingsStore: ObservableObject {
         static let models = "settings.modelInfos"
     }
 
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private let defaults = UserDefaults.standard
 
-    @Published var baseURL: String { didSet { defaults.set(baseURL, forKey: Key.server) } }
-    @Published var apiKey: String { didSet { SecretStore.set(apiKey, for: Key.accessCode) } }
-    @Published var model: String { didSet { defaults.set(model, forKey: Key.model) } }
-    @Published var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
-    @Published var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
-    @Published var models: [ModelInfo] {
+    var baseURL: String { didSet { defaults.set(baseURL, forKey: Key.server) } }
+    var apiKey: String { didSet { SecretStore.set(apiKey, for: Key.accessCode) } }
+    var model: String { didSet { defaults.set(model, forKey: Key.model) } }
+    var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
+    var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
+    var models: [ModelInfo] {
         didSet {
             if !Demo.isOn, let data = try? JSONEncoder().encode(models) { defaults.set(data, forKey: Key.models) }
         }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - 纯净纸感画布背景（无花哨彩色光斑）
+// MARK: - 纯净纸感画布背景
 
 struct AmbientBackground: View {
     var body: some View {
@@ -11,30 +11,28 @@ struct AmbientBackground: View {
     }
 }
 
-// MARK: - 文字上的一道柔光扫过（“正在思考…”）
+// MARK: - 轻量柔和呼吸光（替代高频 TimelineView，流畅省电）
 
 struct ShimmerModifier: ViewModifier {
     var active: Bool
+    @State private var dim = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        if active {
-            content.mask {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-                    let t = ctx.date.timeIntervalSinceReferenceDate
-                    let p = t.truncatingRemainder(dividingBy: 1.8) / 1.8
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black.opacity(0.4), location: 0),
-                            .init(color: .black, location: 0.5),
-                            .init(color: .black.opacity(0.4), location: 1)
-                        ],
-                        startPoint: UnitPoint(x: p * 2.6 - 1.3, y: 0.5),
-                        endPoint: UnitPoint(x: p * 2.6 - 0.3, y: 0.5)
-                    )
-                }
-            }
-        } else {
-            content
+        content
+            .opacity(active && dim && !reduceMotion ? 0.45 : 1.0)
+            .onAppear { sync() }
+            .onChange(of: active) { _, _ in sync() }
+    }
+
+    private func sync() {
+        guard active && !reduceMotion else {
+            withAnimation(.easeOut(duration: 0.2)) { dim = false }
+            return
+        }
+        dim = false
+        withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+            dim = true
         }
     }
 }
@@ -56,7 +54,7 @@ struct AppearIn: ViewModifier {
             .opacity(shown ? 1 : 0)
             .offset(y: shown || reduceMotion ? 0 : offset)
             .onAppear {
-                withAnimation(.easeOut(duration: 0.42).delay(delay)) { shown = true }
+                withAnimation(.easeOut(duration: 0.38).delay(delay)) { shown = true }
             }
     }
 }
@@ -75,17 +73,17 @@ struct PressableStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? scale : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.86 : 1)
+            .animation(.snappy(duration: 0.16), value: configuration.isPressed)
     }
 }
 
-// MARK: - 新消息进场方式
+// MARK: - 新消息进场方式（平滑柔和，无重播闪烁）
 
 extension AnyTransition {
     static var messageIn: AnyTransition {
         .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .opacity),
+            insertion: .offset(y: 12).combined(with: .opacity),
             removal: .opacity
         )
     }

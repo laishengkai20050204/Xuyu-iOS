@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SettingsScreen: View {
-    @EnvironmentObject private var settings: SettingsStore
+    @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
     @State private var loadingModels = false
@@ -11,6 +11,7 @@ struct SettingsScreen: View {
     @State private var codeDraft = ""
 
     var body: some View {
+        @Bindable var settings = settings
         NavigationStack {
             Form {
                 Section {
@@ -143,13 +144,11 @@ struct SettingsScreen: View {
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
                         Haptics.soft()
                         dismiss()
                     }
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.accent)
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -197,7 +196,6 @@ struct SettingsScreen: View {
 }
 
 extension String {
-    /// 去掉看不见的格式字符（后端用它们在回复里标记会话，复制时不需要）。
     var hiddenStripped: String {
         String(String.UnicodeScalarView(unicodeScalars.filter { $0.properties.generalCategory != .format }))
     }

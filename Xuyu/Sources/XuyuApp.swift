@@ -2,14 +2,14 @@ import SwiftUI
 
 @main
 struct XuyuApp: App {
-    @StateObject private var settings = SettingsStore()
-    @StateObject private var store = ChatStore()
+    @State private var settings = SettingsStore()
+    @State private var store = ChatStore()
 
     var body: some Scene {
         WindowGroup {
             RootView()
-                .environmentObject(settings)
-                .environmentObject(store)
+                .environment(settings)
+                .environment(store)
                 .tint(Theme.accent)
         }
     }

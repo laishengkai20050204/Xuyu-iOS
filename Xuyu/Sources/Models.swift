@@ -30,7 +30,6 @@ struct RunEvent: Codable, Equatable, Identifiable {
             input = try? c.decodeIfPresent(String.self, forKey: .input)
             sub = try? c.decodeIfPresent(Bool.self, forKey: .sub)
             status = try? c.decodeIfPresent(String.self, forKey: .status)
-            // 工具结果里 error 是 true/false，结束事件里是一段文字
             if let b = try? c.decodeIfPresent(Bool.self, forKey: .error) {
                 isError = b
             } else if let s = try? c.decodeIfPresent(String.self, forKey: .error) {
@@ -66,26 +65,86 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 
     var id: String
+    /// 稳定视图标识：本地创建到服务器回包全程保持不变，彻底消除发送后视图重建与二次弹入闪烁。
+    var clientID: String
     var role: Role
     var content: String
-    var status: String = "done"          // queued / running / done / stopped / error
-    var model: String? = nil
-    var runID: String? = nil
-    var date: Date = Date()
-    var events: [RunEvent] = []
+    var status: String
+    var model: String?
+    var runID: String?
+    var date: Date
+    var events: [RunEvent]
+    /// 增量维护的时间线缓存：每次来新 token 仅 O(1) 追加，避免长回复 O(N²) 重算掉帧。
+    var timeline: Timeline
 
+    enum CodingKeys: String, CodingKey {
+        case id, clientID, role, content, status, model, runID, date, events
+    }
+
+    init(id: String,
+         clientID: String? = nil,
+         role: Role,
+         content: String,
+         status: String = "done",
+         model: String? = nil,
+         runID: String? = nil,
+         date: Date = Date(),
+         events: [RunEvent] = []) {
+        self.id = id
+        self.clientID = clientID ?? id
+        self.role = role
+        self.content = content
+        self.status = status
+        self.model = model
+        self.runID = runID
+        self.date = date
+        self.events = events
+        self.timeline = Timeline(events: events)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try c.decode(String.self, forKey: .id)
+        id = decodedID
+        clientID = (try? c.decodeIfPresent(String.self, forKey: .clientID)) ?? decodedID
+        role = try c.decode(Role.self, forKey: .role)
+        content = try c.decode(String.self, forKey: .content)
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "done"
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        runID = try? c.decodeIfPresent(String.self, forKey: .runID)
+        date = (try? c.decodeIfPresent(Date.self, forKey: .date)) ?? Date()
+        events = (try? c.decodeIfPresent([RunEvent].self, forKey: .events)) ?? []
+        timeline = Timeline(events: events)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(clientID, forKey: .clientID)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(runID, forKey: .runID)
+        try c.encode(date, forKey: .date)
+        try c.encode(events, forKey: .events)
+    }
+
+    var stableID: String { clientID }
     var isActive: Bool { status == "running" || status == "queued" }
     var lastSeq: Int { events.last?.seq ?? 0 }
 
-    /// 把新事件按顺序并进来（重复的跳过）。
+    /// 把新事件按顺序并进来，同时 O(1) 增量更新 timeline。
     mutating func merge(_ new: [RunEvent]) {
+        var appended: [RunEvent] = []
+        appended.reserveCapacity(new.count)
         for e in new {
             guard e.seq > lastSeq else {
-                // 服务器补发的结束信号可能和最后一条事件同号：只取它的状态
                 if e.type == "end", isActive { status = e.data.status ?? "done" }
                 continue
             }
             events.append(e)
+            appended.append(e)
             switch e.type {
             case "content":
                 content = e.data.text ?? content
@@ -94,6 +153,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
             default:
                 break
             }
+        }
+        if !appended.isEmpty {
+            timeline.apply(appended)
         }
     }
 
@@ -113,10 +175,10 @@ struct Conversation: Identifiable, Codable, Equatable {
     var running: Bool = false
     var preview: String = ""
     var messages: [ChatMessage] = []
-    var loaded: Bool = false             // 详情是否已经从服务器取过
+    var loaded: Bool = false
 }
 
-// MARK: - 把事件整理成界面上一条条的内容（文字、思考、工具步骤）
+// MARK: - 把事件增量整理成界面上一条条的内容（文字、思考、工具步骤）
 
 struct ToolStep: Identifiable, Equatable {
     var id: String
@@ -143,12 +205,21 @@ enum TimelineItem: Identifiable, Equatable {
 }
 
 struct Timeline: Equatable {
-    var items: [TimelineItem] = []
-    var note: String?          // 最近一条提示（排队、停止中……）
-    var meta: String?          // 最近一条会话信息（完成、耗时、费用）
+    private struct StepPos: Equatable {
+        var group: Int
+        var step: Int
+    }
 
-    init(events: [RunEvent]) {
-        var stepIndex: [String: (Int, Int)] = [:]
+    var items: [TimelineItem] = []
+    var note: String?
+    var meta: String?
+    private var stepIndex: [String: StepPos] = [:]
+
+    init(events: [RunEvent] = []) {
+        apply(events)
+    }
+
+    mutating func apply(_ events: [RunEvent]) {
         for e in events {
             let d = e.data
             switch e.type {
@@ -181,29 +252,28 @@ struct Timeline: Equatable {
                 if let last = items.last, case .steps(let gid, var list) = last {
                     list.append(step)
                     items[items.count - 1] = .steps(gid, list)
-                    stepIndex[sid] = (items.count - 1, list.count - 1)
+                    stepIndex[sid] = StepPos(group: items.count - 1, step: list.count - 1)
                 } else {
                     items.append(.steps("g\(e.seq)", [step]))
-                    stepIndex[sid] = (items.count - 1, 0)
+                    stepIndex[sid] = StepPos(group: items.count - 1, step: 0)
                 }
             case "result":
-                var target: (Int, Int)?
+                var target: StepPos?
                 if let rid = d.id { target = stepIndex[rid] }
-                if target == nil {      // 中转给的结果没有编号：配给最近一个还没结果的步骤
+                if target == nil {
                     outer: for gi in items.indices.reversed() {
                         if case .steps(_, let list) = items[gi] {
                             for si in list.indices.reversed() where list[si].result == nil {
-                                target = (gi, si)
+                                target = StepPos(group: gi, step: si)
                                 break outer
                             }
                         }
                     }
                 }
-                if let t = target, case .steps(let gid, var list) = items[t.0] {
-                    let si = t.1
-                    list[si].result = d.text ?? ""
-                    list[si].failed = d.isError ?? false
-                    items[t.0] = .steps(gid, list)
+                if let t = target, case .steps(let gid, var list) = items[t.group] {
+                    list[t.step].result = d.text ?? ""
+                    list[t.step].failed = d.isError ?? false
+                    items[t.group] = .steps(gid, list)
                 }
             case "note":
                 note = d.text
@@ -215,7 +285,6 @@ struct Timeline: Equatable {
         }
     }
 
-    /// 所有文字段拼起来，用来判断最终回答是不是已经显示过了。
     var allText: String {
         items.compactMap { item -> String? in
             if case .text(_, let s) = item { return s }

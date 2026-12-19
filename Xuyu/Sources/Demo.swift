@@ -1,7 +1,6 @@
 import Foundation
 
 /// 演示模式：只在模拟器里截图、录屏时用（启动参数 -XuyuDemo）。
-/// 不联网，不读写真实设置，回复是写好的示例内容，用来检查界面和动效。
 enum Demo {
     static let isOn = ProcessInfo.processInfo.arguments.contains("-XuyuDemo")
 
@@ -16,7 +15,7 @@ enum Demo {
 
     static let question = "帮我讲讲快速排序，再给一段 Swift 代码"
 
-    static let reasoning = "用户想了解快速排序。先用三句话讲清思路：选基准、分两边、递归。再给一段简短的 Swift 实现，最后说一下复杂度。"
+    static let reasoning = "用户想了解快速排序。先用三句话讲清思路：选基准、分两边、递归。再给一段简短的 Swift 实现，最后用表格对比复杂度。"
 
     static let answer = """
     **快速排序**的思路很简单：
@@ -34,10 +33,13 @@ enum Demo {
     }
     ```
 
-    平均时间复杂度是 `O(n log n)`，最坏情况是 `O(n²)`。
+    | 情况 | 时间复杂度 | 说明 |
+    | --- | :---: | --- |
+    | 平均 | `O(n log n)` | 基准划分较均衡 |
+    | 最坏 | `O(n²)` | 序列已有序且选首元素 |
+    | 空间 | `O(log n)` | 原地分区递归栈深度 |
     """
 
-    /// 历史页里放几条示例对话。
     static func sampleConversations() -> [Conversation] {
         let now = Date()
         func conv(_ title: String, _ q: String, _ a: String, hoursAgo: Double) -> Conversation {
@@ -57,7 +59,6 @@ enum Demo {
         ]
     }
 
-    /// 假的一次回复：会话信息、思考、几个工具步骤、逐字正文、结束。
     static func events() -> AsyncStream<RunEvent> {
         AsyncStream { continuation in
             let task = Task {
