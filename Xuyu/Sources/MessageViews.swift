@@ -15,38 +15,43 @@ struct MessageRow: View, Equatable {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 48)
-                Text(message.content)
-                    .font(.system(size: 16))
-                    .foregroundStyle(Theme.ink)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 10)
-                    .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .contextMenu { copyButton(message.content) }
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.attachments.isEmpty {
+                        UserAttachmentsView(attachments: message.attachments)
+                    }
+                    if !message.content.isEmpty {
+                        Text(message.content)
+                            .font(.system(size: 16))
+                            .foregroundStyle(Theme.ink)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .contextMenu { copyButton(message.content) }
+                    }
+                }
             }
             .padding(.top, 4)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 AssistantBody(message: message, stopping: isStopping)
-                    .contextMenu { copyButton(copyText) }
+                    .contextMenu {
+                        if !copyText.isEmpty { copyButton(copyText) }
+                    }
 
-                if !message.isActive && !copyText.isEmpty {
-                    let meta = message.timeline.meta?
-                        .replacingOccurrences(of: "`", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    MessageActions(text: copyText, meta: isLast ? meta : nil)
+                if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty) {
+                    MessageActions(text: copyText, meta: isLast ? message.stats?.summary : nil)
                         .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(.easeOut(duration: 0.22), value: message.isActive)
+            .animation(.easeOut(duration: 0.24), value: message.status)
         }
     }
 
     private var copyText: String {
-        let c = message.content.hiddenStripped
-        return c.isEmpty ? message.timeline.allText.hiddenStripped : c
+        message.content.hiddenStripped
     }
 
     private func copyButton(_ text: String) -> some View {
@@ -57,7 +62,7 @@ struct MessageRow: View, Equatable {
     }
 }
 
-/// 回复下方的克制操作行：复制按钮 + 可选元信息
+/// 回复下方的克制操作行：复制按钮 + 耗时/轮数摘要
 struct MessageActions: View {
     let text: String
     var meta: String? = nil
@@ -65,31 +70,33 @@ struct MessageActions: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button {
-                UIPasteboard.general.string = text
-                Haptics.success()
-                copied = true
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_400_000_000)
-                    copied = false
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 13, weight: .medium))
-                        .contentTransition(.symbolEffect(.replace))
-                    if copied {
-                        Text("已复制")
-                            .font(.caption2.weight(.medium))
+            if !text.isEmpty {
+                Button {
+                    UIPasteboard.general.string = text
+                    Haptics.success()
+                    copied = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        copied = false
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 13, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace))
+                        if copied {
+                            Text("已复制")
+                                .font(.caption2.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(copied ? Theme.accent : Theme.tertiaryInk)
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 6)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(copied ? Theme.accent : Theme.tertiaryInk)
-                .padding(.vertical, 4)
-                .padding(.trailing, 6)
-                .contentShape(Rectangle())
+                .accessibilityLabel("复制")
+                .buttonStyle(PressableStyle(scale: 0.9))
             }
-            .accessibilityLabel("复制")
-            .buttonStyle(PressableStyle(scale: 0.9))
 
             if let meta, !meta.isEmpty {
                 Text(meta)
@@ -105,98 +112,71 @@ struct MessageActions: View {
     }
 }
 
-/// 去卡片化的 Claude 风格回复正文：直接读取增量 timeline 缓存，流畅呈现思考、工具与正文。
+/// 整包式 Claude 风格回复正文：
+/// 运行中显示平静轻量的进度胶囊；完成后一次交付思考、步骤、Markdown 正文、原生卡片与多模态产物。
 struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
 
-    private var noteText: String? {
-        if stopping { return "正在停止…" }
-        if message.status == "queued" { return "排队中，等待上一条回复完成" }
-        return nil
-    }
-
     var body: some View {
-        let t = message.timeline
-        let active = message.isActive
-        let running = message.status == "running"
-        let content = message.content.hiddenStripped
-        let shown = t.allText.hiddenStripped.squashed
-        let showContent = !content.isEmpty && !(shown.contains(content.squashed))
-
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(t.items) { item in
-                let last = item.id == t.items.last?.id
-                switch item {
-                case .text(_, let s):
-                    MarkdownText(text: s.hiddenStripped)
-                        .equatable()
-                case .thinking(_, let s):
-                    ReasoningView(text: s.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  thinking: running && last)
-                case .steps(let id, let list):
-                    StepsGroup(steps: list, running: running && last, startExpanded: Demo.isOn)
-                        .id(id)
-                }
-            }
-
-            if showContent {
-                MarkdownText(text: content)
-                    .equatable()
-                    .transition(.opacity)
-            }
-
-            if active && t.items.isEmpty && content.isEmpty {
-                HStack(spacing: 8) {
-                    Mascot(size: 18, active: true)
-                    Text(message.status == "queued" ? "排队中…" : "思考中…")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .shimmer(true)
-                }
-                .padding(.vertical, 4)
+            if message.isActive {
+                RunningStatusCard(
+                    label: stopping ? "正在停止…" : (message.progress?.label ?? (message.status == "queued" ? "排队中…" : "正在处理…")),
+                    stepCount: message.progress?.stepCount ?? 0,
+                    elapsedMs: message.progress?.elapsedMs ?? 0
+                )
                 .transition(.opacity)
-            } else if running {
-                HStack(spacing: 6) {
-                    Mascot(size: 15, active: true)
-                    if let note = noteText {
-                        Text(note)
-                            .font(.footnote)
-                            .foregroundStyle(Theme.secondaryInk)
-                            .shimmer(true)
+            } else {
+                if !message.thinking.isEmpty {
+                    ReasoningView(text: message.thinking)
+                }
+
+                if !message.steps.isEmpty {
+                    StepsGroup(steps: message.steps, startExpanded: Demo.isOn)
+                }
+
+                let content = message.content.hiddenStripped
+                if !content.isEmpty {
+                    MarkdownText(text: content)
+                        .equatable()
+                }
+
+                if !message.cards.isEmpty {
+                    VStack(spacing: 10) {
+                        ForEach(message.cards) { card in
+                            NativeCardView(card: card)
+                        }
                     }
                 }
-                .padding(.top, 2)
-                .transition(.opacity)
-            } else if active, let note = noteText {
-                Label(note, systemImage: "hourglass")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.secondaryInk)
-                    .shimmer(true)
-            }
 
-            if let err = message.errorText {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.top, 2)
-                    Text(err)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
+                if !message.artifacts.isEmpty {
+                    ArtifactsListView(artifacts: message.artifacts)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if message.status == "stopped" {
-                HStack(spacing: 6) {
-                    Image(systemName: "stop.circle")
-                        .font(.caption)
-                    Text("已停止生成")
-                        .font(.footnote)
+
+                if let err = message.errorText, !err.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .padding(.top, 2)
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else if message.status == "stopped" {
+                    HStack(spacing: 6) {
+                        Image(systemName: "stop.circle")
+                            .font(.caption)
+                        Text("已停止生成")
+                            .font(.footnote)
+                    }
+                    .foregroundStyle(Theme.tertiaryInk)
                 }
-                .foregroundStyle(Theme.tertiaryInk)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -204,11 +184,56 @@ struct AssistantBody: View {
     }
 }
 
-// MARK: - 工具步骤（极简细边框折叠卡片）
+/// 异步执行中的平静进度卡：无逐字抖动，清晰显示当前步骤与耗时
+struct RunningStatusCard: View {
+    let label: String
+    let stepCount: Int
+    let elapsedMs: Int
+
+    private var metaText: String? {
+        var parts: [String] = []
+        if stepCount > 0 { parts.append("第 \(stepCount) 步") }
+        let secs = elapsedMs / 1000
+        if secs >= 2 { parts.append("\(secs)s") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Mascot(size: 18, active: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .shimmer(true)
+                if let metaText {
+                    Text(metaText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .monospacedDigit()
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+        }
+    }
+}
+
+// MARK: - 工具步骤折叠卡片
 
 enum ToolStyle {
     static func icon(_ name: String) -> String {
         let n = name.lowercased()
+        if n == "mcp__xuyu__emit_artifact" { return "paperclip" }
+        if n == "mcp__xuyu__emit_card" { return "rectangle.grid.1x2" }
         if n.hasPrefix("mcp__xuyu") { return "list.bullet.rectangle" }
         switch n {
         case "bash", "bashoutput", "killshell", "shell": return "terminal"
@@ -237,6 +262,8 @@ enum ToolStyle {
         case "toolsearch": return "找工具"
         case "mcp__xuyu__list_tasks": return "查看任务"
         case "mcp__xuyu__task_detail": return "任务详情"
+        case "mcp__xuyu__emit_artifact": return "生成产物"
+        case "mcp__xuyu__emit_card": return "生成卡片"
         default:
             if name.hasPrefix("mcp__") {
                 return name.components(separatedBy: "__").last ?? name
@@ -248,22 +275,14 @@ enum ToolStyle {
 
 struct StepsGroup: View {
     let steps: [ToolStep]
-    let running: Bool
     @State private var expanded: Bool
 
-    init(steps: [ToolStep], running: Bool, startExpanded: Bool = false) {
+    init(steps: [ToolStep], startExpanded: Bool = false) {
         self.steps = steps
-        self.running = running
         _expanded = State(initialValue: startExpanded)
     }
 
-    private var current: ToolStep? { running ? steps.last(where: { !$0.done }) ?? steps.last : nil }
-
     private var title: String {
-        if let c = current {
-            let d = c.detail.isEmpty ? "" : " · " + c.detail
-            return ToolStyle.label(c.name) + d
-        }
         let failed = steps.filter(\.failed).count
         return "使用了 \(steps.count) 个工具" + (failed > 0 ? "（\(failed) 个出错）" : "")
     }
@@ -275,17 +294,14 @@ struct StepsGroup: View {
                 withAnimation(.snappy(duration: 0.24)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: current.map { ToolStyle.icon($0.name) } ?? "wrench.and.screwdriver")
+                    Image(systemName: "wrench.and.screwdriver")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(running ? Theme.accent : Theme.secondaryInk)
+                        .foregroundStyle(Theme.secondaryInk)
                         .frame(width: 16)
-                        .symbolEffect(.pulse, isActive: running)
                     Text(title)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                        .shimmer(running)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
@@ -306,7 +322,7 @@ struct StepsGroup: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(steps) { step in
-                        StepRow(step: step, running: running && !step.done)
+                        StepRow(step: step)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -324,7 +340,6 @@ struct StepsGroup: View {
 
 struct StepRow: View {
     let step: ToolStep
-    let running: Bool
     @State private var open = false
 
     var body: some View {
@@ -350,11 +365,9 @@ struct StepRow: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    if running {
-                        ProgressView().controlSize(.mini).tint(Theme.accent)
-                    } else if step.failed {
+                    if step.failed {
                         Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.red)
-                    } else if step.done {
+                    } else {
                         Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.tertiaryInk)
                     }
                 }
@@ -394,10 +407,9 @@ struct StepRow: View {
     }
 }
 
-/// 思考过程：Claude 风格的极简折叠行，展开后细竖线缩进呈现。
+/// 思考过程折叠行
 struct ReasoningView: View {
     let text: String
-    let thinking: Bool
     @State private var expanded = false
 
     var body: some View {
@@ -407,10 +419,9 @@ struct ReasoningView: View {
                 withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
-                    Text(thinking ? "正在思考…" : "思考过程")
+                    Text("思考过程")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
-                        .shimmer(thinking)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryInk)
@@ -440,7 +451,7 @@ struct ReasoningView: View {
     }
 }
 
-// MARK: - 高可读性 Markdown 渲染（支持标题、表格、引用、分割线、代码块、行内代码着色 + 块级 Equatable 缓存）
+// MARK: - 高可读性 Markdown 渲染（标题、GFM 表格、引用、分割线、代码块、行内代码着色）
 
 struct MarkdownText: View, Equatable {
     let text: String
@@ -529,7 +540,6 @@ struct MarkdownText: View, Equatable {
                 continue
             }
 
-            // GFM 表格检测：当前行含 |，下一行是合法的 |---|---| 分隔行
             if trimmed.contains("|"), idx + 1 < lines.count {
                 let nextTrim = lines[idx + 1].trimmingCharacters(in: .whitespaces)
                 if let aligns = Self.parseTableSeparator(nextTrim) {
@@ -551,7 +561,6 @@ struct MarkdownText: View, Equatable {
                 }
             }
 
-            // 分割线
             if trimmed.range(of: #"^([-*_]\s*){3,}$"#, options: .regularExpression) != nil {
                 flushParagraph()
                 flushQuote()
@@ -560,7 +569,6 @@ struct MarkdownText: View, Equatable {
                 continue
             }
 
-            // 标题 (# ~ ######)
             if let r = trimmed.range(of: #"^(#{1,6})\s+"#, options: .regularExpression) {
                 flushParagraph()
                 flushQuote()
@@ -571,7 +579,6 @@ struct MarkdownText: View, Equatable {
                 continue
             }
 
-            // 引用块 (> ...)
             if let r = trimmed.range(of: #"^>\s?"#, options: .regularExpression) {
                 flushParagraph()
                 quoteBuf.append(String(trimmed[r.upperBound...]))
@@ -581,7 +588,6 @@ struct MarkdownText: View, Equatable {
                 flushQuote()
             }
 
-            // 空行分段
             if trimmed.isEmpty {
                 flushParagraph()
                 idx += 1
@@ -663,7 +669,6 @@ struct MarkdownText: View, Equatable {
     }
 }
 
-/// 单个 Markdown 块视图：实现 Equatable，流式生成时已闭合的历史块跳过重算。
 struct MarkdownBlockView: View, Equatable {
     let block: MarkdownText.Block
 
@@ -720,7 +725,6 @@ struct MarkdownBlockView: View, Equatable {
     }
 }
 
-/// 暖纸出版物风格的 GFM 表格：自适应列宽 + 横向滚动 + 表头与斑马纹 + 单元格内 Markdown。
 struct MarkdownTable: View {
     let headers: [String]
     let aligns: [MarkdownText.TableAlign]

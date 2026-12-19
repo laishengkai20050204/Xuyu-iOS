@@ -35,32 +35,6 @@ struct ErrorEnvelope: Decodable {
     let error: Inner?
 }
 
-private struct RequestMessage: Encodable {
-    let role: String
-    let content: String
-}
-
-private struct ChatRequest: Encodable {
-    let model: String
-    let messages: [RequestMessage]
-    let stream: Bool
-    let temperature: Double?
-    let max_tokens: Int?
-}
-
-private struct FullResponse: Decodable {
-    struct Choice: Decodable {
-        struct Msg: Decodable { let content: String? }
-        let message: Msg?
-    }
-    let choices: [Choice]?
-}
-
-private struct ModelList: Decodable {
-    struct Item: Decodable { let id: String }
-    let data: [Item]
-}
-
 enum ChatAPI {
     static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -68,53 +42,9 @@ enum ChatAPI {
         cfg.timeoutIntervalForResource = 900
         return URLSession(configuration: cfg)
     }()
-
-    private static func request(url: URL, config: APIConfig) -> URLRequest {
-        var req = URLRequest(url: url)
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !key.isEmpty {
-            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        }
-        return req
-    }
-
-    /// 读取 /v1/models。
-    static func fetchModels(config: APIConfig) async throws -> [String] {
-        guard let url = config.modelsURL else { throw APIError.notConfigured }
-        var req = request(url: url, config: config)
-        req.timeoutInterval = 20
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
-        }
-        return try JSONDecoder().decode(ModelList.self, from: data).data.map(\.id).sorted()
-    }
-
-    /// 发一句很短的话，测试能否连通。返回模型的回答。
-    static func ping(config: APIConfig) async throws -> String {
-        guard config.isComplete, let url = config.chatURL else { throw APIError.notConfigured }
-        var req = request(url: url, config: config)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 60
-        req.httpBody = try JSONEncoder().encode(ChatRequest(
-            model: config.model.trimmingCharacters(in: .whitespaces),
-            messages: [RequestMessage(role: "user", content: "只回复一个字：好")],
-            stream: false, temperature: nil, max_tokens: 20))
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        let body = String(decoding: data, as: UTF8.self)
-        guard (200..<300).contains(http.statusCode) else { throw APIError.http(http.statusCode, body) }
-        if let full = try? JSONDecoder().decode(FullResponse.self, from: data),
-           let text = full.choices?.first?.message?.content {
-            return text
-        }
-        throw APIError.server(APIError.extractMessage(body) ?? "返回格式无法识别")
-    }
 }
 
-// MARK: - 絮语后端 /v2：对话存在服务器上，回复在服务器上跑，App 只是看和发
+// MARK: - 絮语后端 v2.1：异步整包返回 + 任意文件上传下载
 
 private struct ConversationDTO: Decodable {
     let id: String
@@ -133,17 +63,33 @@ private struct MessageDTO: Decodable {
     let model: String?
     let run_id: String?
     let created_at: Double?
-    let events: [RunEvent]?
+    let attachments: [FileAttachment]?
+    let artifacts: [FileAttachment]?
+    let cards: [ArtifactCard]?
+    let steps: [ToolStep]?
+    let thinking: String?
+    let stats: MessageStats?
+    let error: String?
+    let progress: RunProgress?
 
     var message: ChatMessage {
-        ChatMessage(id: id,
-                    role: ChatMessage.Role(rawValue: role) ?? .assistant,
-                    content: content ?? "",
-                    status: status ?? "done",
-                    model: model,
-                    runID: run_id,
-                    date: created_at.map { Date(timeIntervalSince1970: $0) } ?? Date(),
-                    events: events ?? [])
+        ChatMessage(
+            id: id,
+            role: ChatMessage.Role(rawValue: role) ?? .assistant,
+            content: content ?? "",
+            status: status ?? "done",
+            model: model,
+            runID: run_id,
+            date: created_at.map { Date(timeIntervalSince1970: $0) } ?? Date(),
+            attachments: attachments ?? [],
+            artifacts: artifacts ?? [],
+            cards: cards ?? [],
+            steps: steps ?? [],
+            thinking: thinking ?? "",
+            stats: stats,
+            errorText: error,
+            progress: progress
+        )
     }
 }
 
@@ -157,11 +103,23 @@ private struct SendDTO: Decodable {
     let user_message: MessageDTO
     let assistant_message: MessageDTO
 }
+private struct UploadDTO: Decodable {
+    let file: FileAttachment
+}
+private struct RunPollDTO: Decodable {
+    let run_id: String
+    let status: String
+    let rev: Int?
+    let progress: RunProgress?
+    let error: String?
+    let message: MessageDTO?
+}
 
 private struct SendBody: Encodable {
     let text: String
     let model: String
     let system: String
+    let attachments: [String]
 }
 
 private struct RenameBody: Encodable { let title: String }
@@ -181,20 +139,18 @@ extension Conversation {
     }
 }
 
-enum BackendAPI {
-    /// 等回复用的连接：服务器每 14 秒发一次心跳，所以单次读取 60 秒没动静就算断了。
-    static let eventSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 4 * 3600
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
-    }()
+enum RunPollResult {
+    case notModified
+    case active(status: String, progress: RunProgress?, etag: String?)
+    case finished(status: String, message: ChatMessage?, error: String?, etag: String?)
+}
 
+enum BackendAPI {
     private static func url(_ path: String, config: APIConfig) throws -> URL {
         guard var root = config.v1Root else { throw APIError.notConfigured }
         if root.hasSuffix("/v1") { root.removeLast(3) }
-        guard let u = URL(string: root + "/v2" + path) else { throw APIError.notConfigured }
+        let suffix = path.hasPrefix("/v2/") ? path : ("/v2" + path)
+        guard let u = URL(string: root + suffix) else { throw APIError.notConfigured }
         return u
     }
 
@@ -231,7 +187,6 @@ enum BackendAPI {
         try await call("GET", "/conversations", config: config, as: ListDTO.self).data.map { Conversation($0) }
     }
 
-    /// 读一个对话的全部消息（含每条回复的过程事件）。
     static func conversation(_ id: String, config: APIConfig) async throws -> Conversation {
         let d = try await call("GET", "/conversations/\(id)", config: config, as: DetailDTO.self)
         var c = Conversation(d.conversation)
@@ -241,16 +196,39 @@ enum BackendAPI {
         return c
     }
 
-    /// 发一条消息。服务器马上返回，回复在服务器上接着跑。
-    static func send(_ text: String, conversationID: String, config: APIConfig)
+    /// 发消息（可仅带附件），服务器立即落库并在后台执行，返回 run_id。
+    static func send(_ text: String, attachments: [String], conversationID: String, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let body = try JSONEncoder().encode(SendBody(
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
-            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)))
+            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            attachments: attachments))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
+    }
+
+    /// 轻量轮询任务状态：带 If-None-Match 命中 304 零刷新；完成后一次拿回整包 message。
+    static func pollRun(runID: String, etag: String?, config: APIConfig) async throws -> RunPollResult {
+        var req = try request("GET", "/runs/\(runID)", config: config)
+        req.timeoutInterval = 20
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, response) = try await ChatAPI.session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        if http.statusCode == 304 { return .notModified }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        let nextEtag = http.value(forHTTPHeaderField: "ETag")
+        guard let dto = try? JSONDecoder().decode(RunPollDTO.self, from: data) else {
+            throw APIError.badResponse
+        }
+        if dto.status == "running" || dto.status == "queued" {
+            return .active(status: dto.status, progress: dto.progress, etag: nextEtag)
+        }
+        return .finished(status: dto.status, message: dto.message?.message, error: dto.error, etag: nextEtag)
     }
 
     static func stop(runID: String, config: APIConfig) async throws {
@@ -266,47 +244,61 @@ enum BackendAPI {
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 
-    /// 订阅一条回复的过程事件，从 after 之后开始（断线重连时不会重复）。
-    static func events(runID: String, after: Int, config: APIConfig) -> AsyncThrowingStream<RunEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var req = try request("GET", "/runs/\(runID)/events?after=\(after)", config: config)
-                    req.timeoutInterval = 60
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    let (bytes, response) = try await eventSession.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-                    if !(200..<300).contains(http.statusCode) {
-                        var data = Data()
-                        for try await b in bytes {
-                            data.append(b)
-                            if data.count > 4000 { break }
-                        }
-                        throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
-                    }
-                    let decoder = JSONDecoder()
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        guard line.hasPrefix("data:") else { continue }
-                        let body = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        guard let data = body.data(using: .utf8),
-                              let e = try? decoder.decode(RunEvent.self, from: data) else { continue }
-                        continuation.yield(e)
-                        if e.type == "end" { break }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
+    /// 上传任意文件（原始二进制流），返回服务端登记的 FileAttachment。
+    static func uploadFile(data: Data, filename: String, mime: String, conversationID: String?, config: APIConfig) async throws -> FileAttachment {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        var req = URLRequest(url: try url("/files", config: config))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue(mime, forHTTPHeaderField: "Content-Type")
+        let encodedName = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
+        req.setValue(encodedName, forHTTPHeaderField: "X-Filename")
+        if let cid = conversationID, !cid.isEmpty {
+            req.setValue(cid, forHTTPHeaderField: "X-Conv-Id")
         }
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+                     forHTTPHeaderField: "Authorization")
+        let (respData, response) = try await ChatAPI.session.upload(for: req, from: data)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: respData, as: UTF8.self))
+        }
+        guard let dto = try? JSONDecoder().decode(UploadDTO.self, from: respData) else {
+            throw APIError.badResponse
+        }
+        return dto.file
+    }
+
+    /// 下载并本地缓存文件（带 Bearer 认证），返回可直接传给 QuickLook / WKWebView / UIImage 的本地 URL。
+    static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)", isDirectory: true)
+        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
+        let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            return dest
+        }
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        var req = URLRequest(url: try url(file.url, config: config))
+        req.httpMethod = "GET"
+        req.timeoutInterval = 180
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+                     forHTTPHeaderField: "Authorization")
+        let (tempURL, response) = try await ChatAPI.session.download(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, "下载文件失败")
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        return dest
     }
 }
 
 // MARK: - 模型列表
 
-/// 后端给的一个可选模型：Claude Agent 能用的 Modelflare 模型。
 struct ModelInfo: Codable, Hashable, Identifiable {
     var id: String
     var label: String

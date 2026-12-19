@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
-"""絮语后端：App 只连这里，模型和密钥都留在服务器上。
+"""絮语后端 v2.1：异步整包返回 + 任意文件工作区 + 多模态产物输出。
 
-- 监听 127.0.0.1:8095，nginx 把 https://rakazo.laiapi.cn:8443/xuyu/api/ 转到这里
-- App 用访问密码（XUYU_ACCESS_CODE）认证
-- 所有回复都由 Claude Agent SDK 驱动 Claude Code 来跑（agents/claude_sdk.py），
-  上游是 ANTHROPIC_BASE_URL（Modelflare），App 选的模型就是上游的模型名。
-  不再经过 agent-bridge；旧版 App 用的 /v1 接口已停用。
+监听 127.0.0.1:8095，App 用访问密码（XUYU_ACCESS_CODE）认证。
+所有回复由 Claude Agent SDK 驱动 Claude Code 在后台异步执行，手机切后台或锁屏任务不断。
 
-v2（新版 App 用）：对话和回复都存在服务器上，回复在后台跑，和手机的连接无关。
-  GET    /v2/models
+核心接口（v2.1）：
+  GET    /v2/models                              可选模型列表
+  POST   /v2/files                               上传任意文件（原始二进制流 + X-Filename / Content-Type / X-Conv-Id）
+  GET    /v2/files/{id}                          下载或预览文件（支持 ETag 304 与 HTTP Range）
   GET    /v2/conversations                       对话列表
-  GET    /v2/conversations/{id}                  对话详情（消息 + 每条回复的过程事件）
+  GET    /v2/conversations/{id}                  对话详情（直接包含 attachments / artifacts / cards / steps / stats）
   PATCH  /v2/conversations/{id}                  改标题 {"title"}
-  DELETE /v2/conversations/{id}
-  POST   /v2/conversations/{id}/messages         发消息 {"text","model","system"?}；对话不存在就新建，
-                                                 上一条还在跑就排在后面
-  GET    /v2/runs/{id}/events?after=N            SSE：从第 N 个事件之后回放，再实时跟随，结束时发 end
-  POST   /v2/runs/{id}/stop                      停止（排队中的直接取消）
-事件格式见 agents/__init__.py。
+  DELETE /v2/conversations/{id}                  删除对话及对应工作区文件
+  POST   /v2/conversations/{id}/messages         提交任务 {"text","model","system"?,"attachments"?}
+  GET    /v2/runs/{id}                           轻量进度轮询 / 完成后一次返回完整 message 整包（支持 If-None-Match 304）
+  POST   /v2/runs/{id}/stop                      停止任务
 """
 import asyncio
+import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -32,7 +33,7 @@ import traceback
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -43,8 +44,10 @@ os.environ.pop("ATOMIC_SERVE_KEY", None)
 
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
 DB_PATH = os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db")
-MAX_BODY = 20 * 1024 * 1024
-FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))   # 请求停止后这么久还没结束，就直接取消
+WORKSPACES_ROOT = os.getenv("XUYU_WORKSPACES", os.path.join(os.path.dirname(DB_PATH), "workspaces"))
+MAX_JSON_BODY = 20 * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.getenv("XUYU_MAX_UPLOAD", str(100 * 1024 * 1024)))   # 100 MB
+FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
 MAX_RUNTIME = 7200
 
 
@@ -53,21 +56,142 @@ def log(msg):
 
 
 def strip_hidden(s):
-    """去掉回复里的零宽字符。"""
     return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" or ch == "\u200d")
+
+
+def safe_filename(name: str) -> str:
+    name = os.path.basename((name or "").replace("\\", "/")).strip()
+    name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", name)
+    name = name.strip(". ")
+    if not name:
+        return "file"
+    if len(name) > 120:
+        stem, ext = os.path.splitext(name)
+        name = stem[:100] + ext[:20]
+    return name
+
+
+def infer_kind(mime: str, name: str) -> str:
+    m = (mime or "").lower().split(";")[0].strip()
+    ext = os.path.splitext(name or "")[1].lower()
+    if m.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"):
+        return "image"
+    if m == "text/html" or ext in (".html", ".htm"):
+        return "html"
+    if m == "application/pdf" or ext == ".pdf":
+        return "pdf"
+    if m.startswith("audio/") or ext in (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"):
+        return "audio"
+    if m.startswith("video/") or ext in (".mp4", ".mov", ".m4v", ".webm", ".mkv"):
+        return "video"
+    return "file"
+
+
+def probe_image_size(path: str) -> dict:
+    """无第三方依赖解析常见图片宽高（PNG / JPEG / GIF / WebP），供手机端预占位防跳动。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+                w, h = struct.unpack(">II", head[16:24])
+                return {"width": w, "height": h}
+            if len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+                w, h = struct.unpack("<HH", head[6:10])
+                return {"width": w, "height": h}
+            if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunk = head[12:16]
+                if chunk == b"VP8X" and len(head) >= 30:
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return {"width": w, "height": h}
+                if chunk == b"VP8 " and len(head) >= 30:
+                    w = struct.unpack("<H", head[26:28])[0] & 0x3FFF
+                    h = struct.unpack("<H", head[28:30])[0] & 0x3FFF
+                    return {"width": w, "height": h}
+                if chunk == b"VP8L" and len(head) >= 25:
+                    b0, b1, b2, b3 = head[21:25]
+                    w = 1 + (((b1 & 0x3F) << 8) | b0)
+                    h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                    return {"width": w, "height": h}
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    marker_start = f.read(1)
+                    if not marker_start:
+                        break
+                    if marker_start != b"\xff":
+                        continue
+                    marker = f.read(1)
+                    while marker == b"\xff":
+                        marker = f.read(1)
+                    if not marker:
+                        break
+                    m = marker[0]
+                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+                        continue
+                    size_bytes = f.read(2)
+                    if len(size_bytes) < 2:
+                        break
+                    seg_len = struct.unpack(">H", size_bytes)[0]
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return {"width": w, "height": h}
+                        break
+                    f.seek(max(0, seg_len - 2), 1)
+    except Exception:
+        pass
+    return {}
+
+
+def ensure_workspace(conv_id: str) -> tuple[str, str, str, str]:
+    ws = os.path.join(WORKSPACES_ROOT, conv_id)
+    inbox = os.path.join(ws, "inbox")
+    outbox = os.path.join(ws, "outbox")
+    scratch = os.path.join(ws, "scratch")
+    for d in (ws, inbox, outbox, scratch):
+        os.makedirs(d, exist_ok=True)
+    return ws, inbox, outbox, scratch
+
+
+def file_dto(row: dict) -> dict:
+    meta = {}
+    try:
+        meta = json.loads(row.get("meta_json") or "{}")
+    except ValueError:
+        meta = {}
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "title": meta.get("title") or row["name"],
+        "name": row["name"],
+        "mime": row["mime"],
+        "size": row["size"],
+        "url": f"/v2/files/{row['id']}",
+        "meta": meta,
+    }
+
+
+def _loads_json(raw, default):
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
 
 
 # ================= 数据库 =================
 
 db_lock = threading.RLock()
 db = None
-changed = threading.Condition()     # 有新事件时通知等待中的 SSE
-gen = [0]
 
 
 def db_init():
     global db
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.join(WORKSPACES_ROOT, "_staging"), exist_ok=True)
     db = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
@@ -87,11 +211,39 @@ def db_init():
         run_id TEXT, seq INTEGER, type TEXT, data TEXT, PRIMARY KEY(run_id, seq));
     CREATE TABLE IF NOT EXISTS agent_state(
         conv_id TEXT, agent TEXT, state TEXT, PRIMARY KEY(conv_id, agent));
+    CREATE TABLE IF NOT EXISTS files(
+        id TEXT PRIMARY KEY, conv_id TEXT, msg_id TEXT, direction TEXT NOT NULL,
+        kind TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
+        sha256 TEXT, rel_path TEXT NOT NULL, meta_json TEXT DEFAULT '{}', created_at REAL NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_files_conv ON files(conv_id);
+    CREATE INDEX IF NOT EXISTS idx_files_msg ON files(msg_id);
     """)
-    cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
-    for col in ("user_text", "system", "started_at"):
-        if col not in cols:
-            db.execute(f"ALTER TABLE runs ADD COLUMN {col} {'REAL' if col == 'started_at' else 'TEXT'}")
+
+    run_cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
+    for col, typ in (
+        ("user_text", "TEXT"),
+        ("system", "TEXT"),
+        ("started_at", "REAL"),
+        ("attachments_json", "TEXT DEFAULT '[]'"),
+        ("progress_text", "TEXT DEFAULT ''"),
+        ("step_count", "INTEGER DEFAULT 0"),
+        ("rev", "INTEGER DEFAULT 1"),
+    ):
+        if col not in run_cols:
+            db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
+
+    msg_cols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+    for col, typ in (
+        ("attachments_json", "TEXT DEFAULT '[]'"),
+        ("artifacts_json", "TEXT DEFAULT '[]'"),
+        ("cards_json", "TEXT DEFAULT '[]'"),
+        ("steps_json", "TEXT DEFAULT '[]'"),
+        ("thinking_text", "TEXT DEFAULT ''"),
+        ("stats_json", "TEXT DEFAULT '{}'"),
+        ("error_text", "TEXT"),
+    ):
+        if col not in msg_cols:
+            db.execute(f"ALTER TABLE messages ADD COLUMN {col} {typ}")
 
 
 def q(sql, args=()):
@@ -109,34 +261,27 @@ def x(sql, args=()):
         db.execute(sql, args)
 
 
-def notify():
-    with changed:
-        gen[0] += 1
-        changed.notify_all()
-
-
-def add_event(run_id, typ, data):
-    with db_lock:
-        seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0] + 1
-        db.execute("INSERT INTO events(run_id, seq, type, data) VALUES(?,?,?,?)",
-                   (run_id, seq, typ, json.dumps(data, ensure_ascii=False)))
-    notify()
-    return seq
-
-
-def load_events(run_id):
-    return [{"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])}
-            for e in q("SELECT seq, type, data FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
+def cleanup_staging():
+    """清理超过 24 小时未绑定到任何消息的孤儿上传文件。"""
+    cutoff = time.time() - 86400
+    stale = q("SELECT id, rel_path FROM files WHERE msg_id IS NULL AND direction='input' AND created_at < ?", (cutoff,))
+    for f in stale:
+        abs_p = os.path.join(WORKSPACES_ROOT, f["rel_path"])
+        try:
+            if os.path.exists(abs_p):
+                os.remove(abs_p)
+        except OSError:
+            pass
+        x("DELETE FROM files WHERE id=?", (f["id"],))
 
 
 # ================= 一次回复的上下文（交给智能体） =================
 
 class RunContext:
-    DELTA_FLUSH = 0.15   # 逐字输出攒一小段再存一次，免得每个字一行
-
     def __init__(self, run, conv, history, agent, resumed):
         self.run_id = run["id"]
         self.conv_id = run["conv_id"]
+        self.asst_msg_id = run["asst_msg_id"]
         self.model = run["model"]
         self.text = run["user_text"] or ""
         self.system = run["system"] or ""
@@ -150,76 +295,157 @@ class RunContext:
         self.closed = False
         self.loop = None
         self.task = None
-        self._buf = None          # [kind, block, text, t0]
-        self._block = 0
-        self._texts = {}          # block -> 文字（用来拼出停止时已有的回答）
-        self._last_text_block = None
 
-    # ---- 智能体调用 ----
-    def emit(self, typ, data):
+        self.workspace_dir, self.inbox_dir, self.outbox_dir, self.scratch_dir = ensure_workspace(self.conv_id)
+        att_ids = _loads_json(run.get("attachments_json"), [])
+        self.attachments = []
+        for fid in att_ids:
+            row = q1("SELECT * FROM files WHERE id=?", (fid,))
+            if row:
+                row["meta"] = _loads_json(row.get("meta_json"), {})
+                self.attachments.append(row)
+
+        self.texts: list[str] = []
+        self.thinking_parts: list[str] = []
+        self.steps: list[dict] = []
+        self._step_index: dict[str, int] = {}
+        self.artifacts: list[dict] = []
+        self.cards: list[dict] = []
+
+    def abs_file_path(self, rel_path: str) -> str:
+        return os.path.join(WORKSPACES_ROOT, rel_path)
+
+    def set_progress(self, label: str):
         if self.closed:
             return
-        self.flush()
-        if typ == "text":
-            b = self.next_block()
-            self._texts[b] = data.get("text", "")
-            self._last_text_block = b
-        add_event(self.run_id, typ, data)
+        with db_lock:
+            db.execute(
+                "UPDATE runs SET progress_text=?, step_count=?, rev=COALESCE(rev,1)+1 WHERE id=?",
+                (label, len(self.steps), self.run_id),
+            )
 
-    def emit_threadsafe(self, typ, data):
-        if self.loop is not None:
-            self.loop.call_soon_threadsafe(self.emit, typ, data)
+    def add_text(self, text: str):
+        if text:
+            self.texts.append(text)
 
-    def delta(self, kind, block, text):
-        if self.closed or not text:
-            return
-        if kind == "text":
-            self._texts[block] = self._texts.get(block, "") + text
-            self._last_text_block = block
-        b = self._buf
-        if b and (b[0], b[1]) == (kind, block):
-            b[2] += text
-        else:
-            self.flush()
-            self._buf = b = [kind, block, text, time.monotonic()]
-        if time.monotonic() - b[3] >= self.DELTA_FLUSH or len(b[2]) > 400:
-            self.flush()
+    def add_thinking(self, text: str):
+        t = (text or "").strip()
+        if t:
+            self.thinking_parts.append(t)
 
-    def flush(self):
-        b, self._buf = self._buf, None
-        if b and b[2]:
-            add_event(self.run_id, f"{b[0]}_delta", {"block": b[1], "text": b[2]})
+    def add_step(self, step_id: str, name: str, detail: str, inp: str, sub: bool = False):
+        sid = step_id or f"s{len(self.steps) + 1}"
+        entry = {
+            "id": sid,
+            "name": name or "工具",
+            "detail": detail or "",
+            "input": inp or "",
+            "sub": bool(sub),
+            "result": None,
+            "failed": False,
+        }
+        self._step_index[sid] = len(self.steps)
+        self.steps.append(entry)
 
-    def flush_if_stale(self):
-        if self._buf and time.monotonic() - self._buf[3] >= self.DELTA_FLUSH:
-            self.flush()
+    def finish_step(self, step_id: str | None, text: str, failed: bool = False):
+        idx = self._step_index.get(step_id) if step_id else None
+        if idx is None:
+            for i in range(len(self.steps) - 1, -1, -1):
+                if self.steps[i]["result"] is None:
+                    idx = i
+                    break
+        if idx is not None:
+            self.steps[idx]["result"] = text
+            self.steps[idx]["failed"] = bool(failed)
 
-    def next_block(self):
-        self._block += 1
-        return self._block
+    def register_artifact(self, raw_path: str, title: str = "", kind: str | None = None) -> dict:
+        if not raw_path:
+            raise ValueError("file_path 不能为空")
+        candidates = [raw_path]
+        if not os.path.isabs(raw_path):
+            candidates = [
+                os.path.join(self.outbox_dir, raw_path),
+                os.path.join(self.workspace_dir, raw_path),
+                os.path.abspath(raw_path),
+            ]
+        src = next((p for p in candidates if os.path.isfile(p)), None)
+        if not src:
+            raise FileNotFoundError(f"找不到文件：{raw_path}")
+        size = os.path.getsize(src)
+        if size > MAX_UPLOAD_BYTES:
+            raise ValueError(f"产物文件过大（{size} 字节，上限 {MAX_UPLOAD_BYTES}）")
 
-    def partial_text(self):
-        if self._last_text_block is None:
-            return ""
-        return self._texts.get(self._last_text_block, "").strip()
+        orig_name = safe_filename(os.path.basename(src))
+        fid = "f_" + uuid.uuid4().hex[:16]
+        dst_name = f"{fid}_{orig_name}"
+        dst_abs = os.path.join(self.outbox_dir, dst_name)
+        shutil.copy2(src, dst_abs)
+
+        h = hashlib.sha256()
+        with open(dst_abs, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        sha = h.hexdigest()
+
+        mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+        resolved_kind = kind if kind in ("image", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
+        meta = {}
+        if resolved_kind == "image":
+            meta.update(probe_image_size(dst_abs))
+        if title:
+            meta["title"] = title
+        rel_path = os.path.relpath(dst_abs, WORKSPACES_ROOT)
+        now = time.time()
+        with db_lock:
+            db.execute(
+                "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, self.conv_id, self.asst_msg_id, "output", resolved_kind, orig_name, mime, size, sha, rel_path,
+                 json.dumps(meta, ensure_ascii=False), now),
+            )
+            row = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+        dto = file_dto(row)
+        self.artifacts.append(dto)
+        return dto
+
+    def register_card(self, card_type: str, title: str, items: list) -> dict:
+        ctype = card_type if card_type in ("metrics", "key_value", "checklist") else "key_value"
+        norm_items = []
+        for it in items[:30]:
+            if not isinstance(it, dict):
+                continue
+            norm_items.append({
+                "label": str(it.get("label") or ""),
+                "value": str(it.get("value")) if it.get("value") is not None else None,
+                "detail": str(it.get("detail")) if it.get("detail") is not None else None,
+                "tone": str(it.get("tone")) if it.get("tone") is not None else None,
+                "checked": bool(it.get("checked")) if "checked" in it else None,
+            })
+        card = {
+            "id": "c_" + uuid.uuid4().hex[:10],
+            "type": ctype,
+            "title": title or "摘要",
+            "items": norm_items,
+        }
+        self.cards.append(card)
+        return card
+
+    def partial_text(self) -> str:
+        return "\n\n".join(t.strip() for t in self.texts if t.strip()).strip()
+
+    def thinking_text(self) -> str:
+        return "\n\n".join(self.thinking_parts).strip()
 
     def save_state(self, state):
         self.state = state
         x("INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
           (self.conv_id, self.agent_id, json.dumps(state, ensure_ascii=False)))
 
-    def save_request(self, req):
-        x("UPDATE runs SET request=? WHERE id=?", (json.dumps(req, ensure_ascii=False), self.run_id))
 
-    def saved_request(self):
-        r = q1("SELECT request FROM runs WHERE id=?", (self.run_id,))
-        try:
-            return json.loads(r["request"]) if r and r["request"] else None
-        except ValueError:
-            return None
-
-
-# ================= 给智能体用的运行时（也给 Claude 的 xuyu 工具用） =================
+# ================= 运行时 =================
 
 class Runtime:
     @staticmethod
@@ -241,42 +467,35 @@ class Runtime:
             return f"{s // 60}分{s % 60}秒"
         return f"{s // 3600}小时{s % 3600 // 60}分"
 
-    @staticmethod
-    def _steps(run_id, n):
-        evs = q("SELECT type, data FROM events WHERE run_id=? AND type IN ('step','result') "
-                "ORDER BY seq DESC LIMIT ?", (run_id, n * 2))
-        out = []
-        for e in reversed(evs):
-            d = json.loads(e["data"])
-            if e["type"] == "step":
-                out.append(f"  · {d.get('name')} {d.get('detail') or ''}".rstrip())
-            elif out:
-                out[-1] += f" → {(d.get('text') or '')[:80]}"
-        return out[-n:]
-
     def describe_tasks(self, current_run=None, brief=False):
-        rows = q("""SELECT r.id, r.status, r.model, r.created_at, r.started_at, r.finished_at, r.user_text,
-                    c.title FROM runs r LEFT JOIN conversations c ON c.id=r.conv_id
-                    WHERE r.status IN ('running','queued') OR r.finished_at > ?
-                    ORDER BY r.created_at DESC LIMIT 20""", (time.time() - 6 * 3600,))
+        rows = q(
+            """SELECT r.id, r.status, r.model, r.created_at, r.started_at, r.finished_at,
+                      r.user_text, r.progress_text, c.title
+               FROM runs r LEFT JOIN conversations c ON c.id=r.conv_id
+               WHERE r.status IN ('running','queued') OR r.finished_at > ?
+               ORDER BY r.created_at DESC LIMIT 20""",
+            (time.time() - 6 * 3600,),
+        )
         if brief:
             active_rows = [r for r in rows if r["status"] in ("running", "queued") and r["id"] != current_run]
-            return "\n".join(f"- 「{r['title']}」{'在跑' if r['status'] == 'running' else '排队中'}，"
-                             f"已 {self._ago(r['started_at'] or r['created_at'])}：{(r['user_text'] or '')[:40]}"
-                             for r in active_rows)
+            return "\n".join(
+                f"- 「{r['title']}」{'在跑' if r['status'] == 'running' else '排队中'}，"
+                f"已 {self._ago(r['started_at'] or r['created_at'])}：{(r['user_text'] or '')[:40]}"
+                for r in active_rows
+            )
         lines = []
         for r in rows:
             mark = "（就是你现在这条）" if r["id"] == current_run else ""
             if r["status"] == "running":
                 head = f"● 在跑 {self._ago(r['started_at'] or r['created_at'])}"
+                if r.get("progress_text"):
+                    head += f"（{r['progress_text']}）"
             elif r["status"] == "queued":
                 head = "○ 排队中"
             else:
                 head = {"done": "✓ 完成", "stopped": "■ 已停止", "error": "✗ 出错"}.get(r["status"], r["status"])
                 head += f"（{self._ago(r['finished_at'])}前）"
             lines.append(f"{head} 对话「{r['title']}」{mark} 模型 {r['model']}\n  用户说：{(r['user_text'] or '')[:80]}")
-            if r["status"] == "running" and r["id"] != current_run:
-                lines += self._steps(r["id"], 4)
         return "\n".join(lines) or "最近 6 小时没有任务。"
 
     def task_detail(self, key):
@@ -288,12 +507,21 @@ class Runtime:
         run = q1("SELECT * FROM runs WHERE conv_id=? ORDER BY created_at DESC LIMIT 1", (conv["id"],))
         if not run:
             return f"对话「{conv['title']}」还没有任务。"
-        out = [f"对话「{conv['title']}」最近一次任务：{run['status']}，模型 {run['model']}",
-               f"用户说：{(run['user_text'] or '')[:300]}", "步骤："]
-        out += self._steps(run["id"], 30) or ["  （还没有工具调用）"]
-        msg = q1("SELECT content FROM messages WHERE id=?", (run["asst_msg_id"],))
-        if msg and msg["content"]:
-            out.append("回答：" + msg["content"][:1500])
+        out = [
+            f"对话「{conv['title']}」最近一次任务：{run['status']}，模型 {run['model']}",
+            f"用户说：{(run['user_text'] or '')[:300]}",
+        ]
+        if run.get("progress_text"):
+            out.append(f"当前进度：{run['progress_text']}")
+        msg = q1("SELECT content, steps_json FROM messages WHERE id=?", (run["asst_msg_id"],))
+        if msg:
+            steps = _loads_json(msg.get("steps_json"), [])
+            if steps:
+                out.append("步骤：")
+                for st in steps[-20:]:
+                    out.append(f"  · {st.get('name')} {st.get('detail') or ''}".rstrip())
+            if msg.get("content"):
+                out.append("回答：" + msg["content"][:1500])
         if run["error"]:
             out.append("错误：" + run["error"])
         return "\n".join(out)
@@ -302,18 +530,21 @@ class Runtime:
 RUNTIME = Runtime()
 AGENTS = []
 LOOP = asyncio.new_event_loop()
-active = {}          # run_id -> RunContext
+active: dict[str, RunContext] = {}
 
 
 def agent_for(model):
     return next(a for a in AGENTS if a.handles(model))
 
 
-# ================= 跑回复（都在 LOOP 线程里） =================
+# ================= 跑回复（后台异步） =================
 
 def history_before(conv_id, ord_):
-    rows = q("SELECT role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
-             "AND content != '' ORDER BY ord", (conv_id, ord_))
+    rows = q(
+        "SELECT role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
+        "AND content != '' ORDER BY ord",
+        (conv_id, ord_),
+    )
     return [{"role": r["role"], "content": r["content"]} for r in rows]
 
 
@@ -330,20 +561,11 @@ async def execute(run_id, resumed=False):
     ctx.task = asyncio.current_task()
     active[run_id] = ctx
     if not resumed:
-        x("UPDATE runs SET started_at=? WHERE id=?", (time.time(), run_id))
-
-    async def ticker():
-        while True:
-            await asyncio.sleep(RunContext.DELTA_FLUSH)
-            ctx.flush_if_stale()
-    tick = asyncio.create_task(ticker())
+        x("UPDATE runs SET started_at=?, progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (time.time(), run_id))
     try:
         if resumed and not agent.can_reattach:
-            ctx.emit("note", {"text": "⚠️ 服务器上的后端重启了，这条回复被中断"})
-            out = Outcome("error", "", "后端重启，回复中断了，可以再发一次")
+            out = Outcome("error", "", "服务器重启，这条回复被中断了，请重发一次。")
         else:
-            if resumed:
-                ctx.emit("meta", {"text": "🔗 后端重启，重新接上任务"})
             out = await asyncio.wait_for(agent.run(ctx), MAX_RUNTIME)
     except asyncio.CancelledError:
         out = Outcome("stopped", ctx.partial_text())
@@ -352,43 +574,54 @@ async def execute(run_id, resumed=False):
     except Exception as e:
         log(traceback.format_exc())
         out = Outcome("error", ctx.partial_text(), str(e) or type(e).__name__)
-    finally:
-        tick.cancel()
-        ctx.flush()
     if ctx.stop_requested and out.status == "error":
         out.status = "stopped"
     finish(ctx, out)
 
 
-def finish(ctx, out):
+def finish(ctx: RunContext, out):
     run_id = ctx.run_id
     active.pop(run_id, None)
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
-    if not run:      # 对话在运行中被删了
+    if not run:
         ctx.closed = True
-        x("DELETE FROM events WHERE run_id=?", (run_id,))
         return
     content = strip_hidden(out.content or "").strip()
     if not content and out.status == "stopped":
         content = "（已停止）"
-    if content:
-        ctx.emit("content", {"text": content})
     ctx.closed = True
     now = time.time()
     with db_lock:
-        db.execute("UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", (out.status, out.error, now, run_id))
-        db.execute("UPDATE messages SET content=?, status=? WHERE id=?", (content, out.status, run["asst_msg_id"]))
+        db.execute(
+            "UPDATE runs SET status=?, error=?, finished_at=?, progress_text='', step_count=?, rev=COALESCE(rev,1)+1 WHERE id=?",
+            (out.status, out.error, now, len(ctx.steps), run_id),
+        )
+        db.execute(
+            """UPDATE messages
+               SET content=?, status=?, artifacts_json=?, cards_json=?, steps_json=?,
+                   thinking_text=?, stats_json=?, error_text=?
+               WHERE id=?""",
+            (
+                content,
+                out.status,
+                json.dumps(ctx.artifacts, ensure_ascii=False),
+                json.dumps(ctx.cards, ensure_ascii=False),
+                json.dumps(ctx.steps, ensure_ascii=False),
+                ctx.thinking_text(),
+                json.dumps(out.stats or {}, ensure_ascii=False),
+                out.error,
+                run["asst_msg_id"],
+            ),
+        )
         db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, run["conv_id"]))
-    add_event(run_id, "end", {"status": out.status, "error": out.error})
     start_next(run["conv_id"])
 
 
 def start_next(conv_id):
-    """这个对话里还有排队的消息就接着跑。"""
     nxt = q1("SELECT id FROM runs WHERE conv_id=? AND status='queued' ORDER BY created_at LIMIT 1", (conv_id,))
     if nxt and not q1("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,)):
         with db_lock:
-            db.execute("UPDATE runs SET status='running' WHERE id=?", (nxt["id"],))
+            db.execute("UPDATE runs SET status='running', progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (nxt["id"],))
             db.execute("UPDATE messages SET status='running' WHERE run_id=?", (nxt["id"],))
         LOOP.create_task(execute(nxt["id"]))
 
@@ -399,21 +632,21 @@ async def request_stop(run_id):
         return
     if run["status"] == "queued":
         with db_lock:
-            db.execute("UPDATE runs SET status='stopped', finished_at=? WHERE id=?", (time.time(), run_id))
+            db.execute("UPDATE runs SET status='stopped', finished_at=?, progress_text='', rev=COALESCE(rev,1)+1 WHERE id=?",
+                       (time.time(), run_id))
             db.execute("UPDATE messages SET status='stopped', content='（已取消）' WHERE id=?", (run["asst_msg_id"],))
-        add_event(run_id, "content", {"text": "（已取消）"})
-        add_event(run_id, "end", {"status": "stopped", "error": None})
         return
     ctx = active.get(run_id)
     if not ctx or ctx.stop_requested:
         return
     ctx.stop_requested = True
-    ctx.emit("note", {"text": "🛑 正在停止…"})
+    ctx.set_progress("正在停止…")
 
     async def force():
         await asyncio.sleep(FORCE_STOP_AFTER)
         if active.get(run_id) is ctx and ctx.task:
             ctx.task.cancel()
+
     LOOP.create_task(force())
     try:
         await agent_for(ctx.model).stop(ctx)
@@ -432,62 +665,150 @@ def resume_unfinished():
         LOOP.call_soon_threadsafe(start_next, c["conv_id"])
 
 
-# ================= 对话 =================
+# ================= 对话与消息序列化 =================
 
-def conv_title(text):
-    return " ".join(text.split())[:24] or "新对话"
+def conv_title(text: str, attachments: list[dict]) -> str:
+    t = " ".join(text.split())[:24]
+    if t:
+        return t
+    if attachments:
+        return f"文件：{attachments[0]['name']}"[:24]
+    return "新对话"
 
 
-def message_out(m):
-    out = {k: m[k] for k in ("id", "role", "content", "status", "model", "run_id", "created_at")}
-    if m["role"] == "assistant" and m["run_id"]:
-        out["events"] = load_events(m["run_id"])
-    return out
+def message_out(m: dict) -> dict:
+    run = q1("SELECT status, error, progress_text, step_count, started_at, created_at FROM runs WHERE id=?", (m["run_id"],)) if m.get("run_id") else None
+    progress = None
+    if run and run["status"] in ("running", "queued"):
+        t0 = run.get("started_at") or run.get("created_at") or time.time()
+        label = run.get("progress_text") or ("排队中…" if run["status"] == "queued" else "正在处理…")
+        progress = {
+            "label": label,
+            "step_count": int(run.get("step_count") or 0),
+            "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
+        }
+
+    # 兼容旧版数据库里只有 events 没有 steps_json 的历史消息
+    steps = _loads_json(m.get("steps_json"), [])
+    thinking = m.get("thinking_text") or ""
+    error_text = m.get("error_text") or (run["error"] if run and run["status"] == "error" else None)
+
+    return {
+        "id": m["id"],
+        "role": m["role"],
+        "content": m["content"] or "",
+        "status": m["status"] or "done",
+        "model": m["model"],
+        "run_id": m["run_id"],
+        "created_at": m["created_at"],
+        "attachments": _loads_json(m.get("attachments_json"), []),
+        "artifacts": _loads_json(m.get("artifacts_json"), []),
+        "cards": _loads_json(m.get("cards_json"), []),
+        "steps": steps,
+        "thinking": thinking,
+        "stats": _loads_json(m.get("stats_json"), None) or None,
+        "error": error_text,
+        "progress": progress,
+    }
+
+
+def bind_attachments(conv_id: str, msg_id: str, file_ids: list) -> list[dict]:
+    if not file_ids:
+        return []
+    _, inbox, _, _ = ensure_workspace(conv_id)
+    bound = []
+    seen = set()
+    for fid in file_ids:
+        if not isinstance(fid, str) or fid in seen:
+            continue
+        seen.add(fid)
+        row = q1("SELECT * FROM files WHERE id=? AND direction='input'", (fid,))
+        if not row:
+            continue
+        rel = row["rel_path"]
+        abs_cur = os.path.join(WORKSPACES_ROOT, rel)
+        target_name = f"{fid}_{safe_filename(row['name'])}"
+        abs_target = os.path.join(inbox, target_name)
+        if os.path.exists(abs_cur) and os.path.abspath(abs_cur) != os.path.abspath(abs_target):
+            shutil.move(abs_cur, abs_target)
+            rel = os.path.relpath(abs_target, WORKSPACES_ROOT)
+        with db_lock:
+            db.execute("UPDATE files SET conv_id=?, msg_id=?, rel_path=? WHERE id=?", (conv_id, msg_id, rel, fid))
+            fresh = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+        bound.append(file_dto(fresh))
+    return bound
 
 
 def create_message(conv_id, body):
     text = str(body.get("text") or "").strip()
     model = str(body.get("model") or "").strip()
     system = str(body.get("system") or "").strip()
-    if not text:
-        return 400, {"error": {"message": "消息是空的。"}}
+    att_ids = body.get("attachments") or []
+    if not isinstance(att_ids, list):
+        att_ids = []
+    if not text and not att_ids:
+        return 400, {"error": {"message": "消息和附件不能同时为空。"}}
     if not model:
         return 400, {"error": {"message": "还没选模型。"}}
+
     now = time.time()
+    user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    attachments = bind_attachments(conv_id, user_id, att_ids)
+    if not text and not attachments:
+        return 400, {"error": {"message": "找不到有效的附件文件。"}}
+
     with db_lock:
         conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         if not conv:
-            db.execute("INSERT INTO conversations(id, title, model, created_at, updated_at) VALUES(?,?,?,?,?)",
-                       (conv_id, conv_title(text), model, now, now))
+            db.execute(
+                "INSERT INTO conversations(id, title, model, created_at, updated_at) VALUES(?,?,?,?,?)",
+                (conv_id, conv_title(text, attachments), model, now, now),
+            )
         else:
             db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
         busy = q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
         status = "queued" if busy else "running"
+        progress_init = "排队中，等待上一条完成…" if busy else "正在启动…"
         n = q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,))["n"]
-        user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
-        db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)",
-                   (user_id, conv_id, n + 1, "user", text, "done", model, None, now))
-        db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)",
-                   (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now))
-        db.execute("INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, "
-                   "finished_at, user_text, system) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                   (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system))
+        att_json = json.dumps(attachments, ensure_ascii=False)
+        att_id_json = json.dumps([a["id"] for a in attachments], ensure_ascii=False)
+        db.execute(
+            "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at, attachments_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (user_id, conv_id, n + 1, "user", text, "done", model, None, now, att_json),
+        )
+        db.execute(
+            "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now),
+        )
+        db.execute(
+            "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
+            "user_text, system, attachments_json, progress_text, step_count, rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1)",
+            (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init),
+        )
         conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         user_m = q1("SELECT * FROM messages WHERE id=?", (user_id,))
         asst_m = q1("SELECT * FROM messages WHERE id=?", (asst_id,))
-    if status == "queued":
-        add_event(run_id, "note", {"text": "⏳ 等上一条回复完成后接着处理"})
-    else:
+
+    if status == "running":
         submit(execute(run_id))
-    return 200, {"conversation": conv, "user_message": message_out(user_m),
-                 "assistant_message": message_out(asst_m), "run_id": run_id}
+
+    return 200, {
+        "conversation": conv,
+        "user_message": message_out(user_m),
+        "assistant_message": message_out(asst_m),
+        "run_id": run_id,
+    }
 
 
 def list_conversations():
-    rows = q("""SELECT c.*,
-                (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
-                (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
-                FROM conversations c ORDER BY updated_at DESC LIMIT 500""")
+    rows = q(
+        """SELECT c.*,
+           (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
+           (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
+           FROM conversations c ORDER BY updated_at DESC LIMIT 500"""
+    )
     for r in rows:
         r["running"] = bool(r["running"])
         r["preview"] = (r["preview"] or "")[:120]
@@ -513,15 +834,19 @@ async def _stop_deleted(ctx):
 
 
 def delete_conversation(conv_id):
-    runs = q("SELECT id, status FROM runs WHERE conv_id=?", (conv_id,))
+    runs = q("SELECT id FROM runs WHERE conv_id=?", (conv_id,))
     with db_lock:
         for r in runs:
             db.execute("DELETE FROM events WHERE run_id=?", (r["id"],))
         db.execute("DELETE FROM runs WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
+        db.execute("DELETE FROM files WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
-    for r in runs:     # 还在跑的停掉（行已删，结束时不会再写回）
+    ws = os.path.join(WORKSPACES_ROOT, conv_id)
+    if os.path.isdir(ws):
+        shutil.rmtree(ws, ignore_errors=True)
+    for r in runs:
         ctx = active.get(r["id"])
         if ctx:
             submit(_stop_deleted(ctx))
@@ -529,32 +854,36 @@ def delete_conversation(conv_id):
 
 # ================= HTTP =================
 
-ID_RE = r"([A-Za-z0-9-]{8,64})"
+ID_RE = r"([A-Za-z0-9_-]{6,64})"
 ROUTES = [
     ("GET", re.compile(r"^/v2/models$"), "models"),
+    ("POST", re.compile(r"^/v2/files$"), "upload_file"),
+    ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
     ("GET", re.compile(rf"^/v2/conversations/{ID_RE}$"), "get"),
     ("PATCH", re.compile(rf"^/v2/conversations/{ID_RE}$"), "rename"),
     ("DELETE", re.compile(rf"^/v2/conversations/{ID_RE}$"), "delete"),
     ("POST", re.compile(rf"^/v2/conversations/{ID_RE}/messages$"), "send"),
-    ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "events"),
+    ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
 ]
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "xuyu-backend"
+    server_version = "xuyu-backend/2.1"
 
-    def log_message(self, fmt, *args):  # 不记录请求内容
+    def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, obj):
+    def _send(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -571,19 +900,15 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0:
             return {}
-        if n > MAX_BODY:
+        if n > MAX_JSON_BODY:
             raise ValueError("请求内容太大。")
         return json.loads(self.rfile.read(n) or b"{}")
-
-    def _chunk(self, data: bytes):
-        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-        self.wfile.flush()
 
     def _handle(self, method):
         url = urlsplit(self.path)
         path = url.path
         if path == "/health":
-            return self._send(200, {"ok": True})
+            return self._send(200, {"ok": True, "version": "2.1"})
         if path.startswith("/v1/"):
             return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in ROUTES:
@@ -602,10 +927,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(500, f"后端出错：{type(e).__name__}")
         return self._err(404, "没有这个接口。")
 
-    # ---- v2 ----
+    # ---- v2.1 handlers ----
 
     def r_models(self, query):
-        """模型列表：Claude Agent SDK 能用的上游模型，默认的排第一。"""
         out = []
         for a in AGENTS:
             choices = getattr(a, "model_choices", None)
@@ -614,6 +938,127 @@ class Handler(BaseHTTPRequestHandler):
         if not out:
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
+
+    def r_upload_file(self, query):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._err(400, "上传文件为空。")
+        if n > MAX_UPLOAD_BYTES:
+            return self._err(413, f"文件不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB。")
+
+        raw_name = unquote(self.headers.get("X-Filename") or "file")
+        name = safe_filename(raw_name)
+        mime = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if not mime or mime == "application/octet-stream":
+            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+        conv_id = (self.headers.get("X-Conv-Id") or "").strip()
+        if conv_id and not re.match(rf"^{ID_RE}$", conv_id):
+            conv_id = ""
+
+        fid = "f_" + uuid.uuid4().hex[:16]
+        if conv_id:
+            _, target_dir, _, _ = ensure_workspace(conv_id)
+        else:
+            target_dir = os.path.join(WORKSPACES_ROOT, "_staging")
+            os.makedirs(target_dir, exist_ok=True)
+
+        abs_path = os.path.join(target_dir, f"{fid}_{name}")
+        h = hashlib.sha256()
+        remaining = n
+        written = 0
+        try:
+            with open(abs_path, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    remaining -= len(chunk)
+                    written += len(chunk)
+        except Exception:
+            if os.path.exists(abs_path):
+                os.remove(abs_path)
+            raise
+
+        kind = infer_kind(mime, name)
+        meta = probe_image_size(abs_path) if kind == "image" else {}
+        rel_path = os.path.relpath(abs_path, WORKSPACES_ROOT)
+        now = time.time()
+        with db_lock:
+            db.execute(
+                "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, conv_id or None, None, "input", kind, name, mime, written, h.hexdigest(), rel_path,
+                 json.dumps(meta, ensure_ascii=False), now),
+            )
+            row = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+        self._send(201, {"file": file_dto(row)})
+
+    def r_get_file(self, file_id, query):
+        row = q1("SELECT * FROM files WHERE id=?", (file_id,))
+        if not row:
+            return self._err(404, "文件不存在。")
+        abs_path = os.path.join(WORKSPACES_ROOT, row["rel_path"])
+        if not os.path.isfile(abs_path):
+            return self._err(404, "磁盘上的文件已被清理。")
+
+        etag = f'"{row["sha256"] or row["id"]}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+
+        total = os.path.getsize(abs_path)
+        start, end = 0, total - 1
+        status = 200
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes=") and total > 0:
+            spec = rng[6:].split(",")[0].strip()
+            a, _, b = spec.partition("-")
+            try:
+                if a == "":
+                    suffix = int(b)
+                    start = max(0, total - suffix)
+                else:
+                    start = int(a)
+                    if b:
+                        end = min(total - 1, int(b))
+                if 0 <= start <= end < total:
+                    status = 206
+                else:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.end_headers()
+                    return
+            except ValueError:
+                start, end = 0, total - 1
+
+        length = max(0, end - start + 1) if total > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", row["mime"] or "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, max-age=86400")
+        disp = f"inline; filename*=UTF-8''{quote(row['name'])}"
+        self.send_header("Content-Disposition", disp)
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.end_headers()
+
+        if length > 0:
+            with open(abs_path, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
 
     def r_list(self, query):
         self._send(200, {"data": list_conversations()})
@@ -641,54 +1086,49 @@ class Handler(BaseHTTPRequestHandler):
         submit(request_stop(run_id))
         self._send(200, {"ok": True})
 
-    def r_events(self, run_id, query):
-        if not q1("SELECT id FROM runs WHERE id=?", (run_id,)):
-            return self._err(404, "没有这条回复。")
-        try:
-            after = int((query.get("after") or ["0"])[0])
-        except ValueError:
-            after = 0
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        self._chunk(b": ok\n\n")
-        last_ping = time.monotonic()
-        while True:
-            with changed:
-                seen = gen[0]
-            evs = q("SELECT seq, type, data FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 500",
-                    (run_id, after))
-            if evs:
-                out = []
-                for e in evs:
-                    payload = json.dumps({"seq": e["seq"], "type": e["type"], "data": json.loads(e["data"])},
-                                         ensure_ascii=False)
-                    out.append(f"id: {e['seq']}\ndata: {payload}\n\n")
-                    after = e["seq"]
-                    if e["type"] == "end":
-                        self._chunk("".join(out).encode())
-                        self._chunk(b"")
-                        return
-                self._chunk("".join(out).encode())
-                continue
-            status = (q1("SELECT status FROM runs WHERE id=?", (run_id,)) or {}).get("status")
-            if status not in ("running", "queued"):
-                if q1("SELECT seq FROM events WHERE run_id=? AND seq>? LIMIT 1", (run_id, after)):
-                    continue
-                end = {"seq": after, "type": "end", "data": {"status": status}}
-                self._chunk(f"data: {json.dumps(end)}\n\n".encode())
-                self._chunk(b"")
-                return
-            with changed:
-                if gen[0] == seen:
-                    changed.wait(15)
-            if time.monotonic() - last_ping > 14:
-                self._chunk(b": ping\n\n")
-                last_ping = time.monotonic()
+    def r_get_run(self, run_id, query):
+        run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run:
+            return self._err(404, "没有这条任务。")
+        rev = int(run.get("rev") or 1)
+        etag = f'"rev-{rev}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
 
+        if run["status"] in ("running", "queued"):
+            t0 = run.get("started_at") or run.get("created_at") or time.time()
+            label = run.get("progress_text") or ("排队中…" if run["status"] == "queued" else "正在处理…")
+            self._send(
+                200,
+                {
+                    "run_id": run["id"],
+                    "status": run["status"],
+                    "rev": rev,
+                    "progress": {
+                        "label": label,
+                        "step_count": int(run.get("step_count") or 0),
+                        "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
+                    },
+                },
+                extra_headers={"ETag": etag},
+            )
+            return
+
+        msg = q1("SELECT * FROM messages WHERE id=?", (run["asst_msg_id"],))
+        self._send(
+            200,
+            {
+                "run_id": run["id"],
+                "status": run["status"],
+                "rev": rev,
+                "error": run["error"],
+                "message": message_out(msg) if msg else None,
+            },
+            extra_headers={"ETag": etag},
+        )
 
     def do_GET(self):
         self._handle("GET")
@@ -706,8 +1146,9 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     from agents import build_agents
     db_init()
+    cleanup_staging()
     AGENTS.extend(build_agents(RUNTIME))
-    log("智能体：" + "、".join(a.id for a in AGENTS))
+    log("智能体 v2.1：" + "、".join(a.id for a in AGENTS))
     threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
     resume_unfinished()
     ThreadingHTTPServer.daemon_threads = True

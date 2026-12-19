@@ -17,7 +17,6 @@ struct ChatScreen: View {
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
-    /// 除当前对话外，是否有其他对话正在后台运行
     private var hasOtherRunning: Bool {
         store.conversations.contains { $0.running && $0.id != store.currentID }
     }
@@ -98,9 +97,11 @@ struct ChatScreen: View {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
                     }
-                    .onChange(of: messages.last?.lastSeq) { _, _ in
-                        if store.isStreaming && autoScroll {
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                    .onChange(of: store.finishPulse) { _, _ in
+                        if autoScroll {
+                            withAnimation(.snappy(duration: 0.3)) {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
                     }
                     .onChange(of: store.currentID) { _, _ in
@@ -219,8 +220,7 @@ struct ChatScreen: View {
                 }
             }
             .sensoryFeedback(trigger: store.phase) { old, new in
-                if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.5) }
-                if new == .idle && old != .idle { return .success }
+                if new == .idle && old == .working { return .success }
                 return nil
             }
             .alert("重命名对话", isPresented: $renaming) {
@@ -238,7 +238,6 @@ struct ChatScreen: View {
     }
 }
 
-/// 欢迎页：暖橘星芒 + 衬线体问候语 + 克制的快捷提示卡片
 struct EmptyState: View {
     let configured: Bool
     let openSettings: () -> Void
@@ -252,14 +251,14 @@ struct EmptyState: View {
     }
 
     private let starters: [Starter] = [
-        Starter(icon: "lightbulb", title: "讲清楚一个概念",
-                prompt: "用通俗的话给我讲清楚一个概念，先问我想了解哪个。"),
-        Starter(icon: "checklist", title: "帮我排个计划",
-                prompt: "帮我把今天要做的事排一个合理的计划，先问我有哪些事。"),
+        Starter(icon: "doc.text.magnifyingglass", title: "分析一份文件",
+                prompt: "我想发给你一份文件帮你分析，告诉我你想怎么处理就行。"),
+        Starter(icon: "chart.bar", title: "画图或导出表格",
+                prompt: "帮我整理一组数据，生成图表和表格文件，先问我数据源是什么。"),
         Starter(icon: "pencil.and.scribble", title: "润色一段文字",
                 prompt: "帮我润色一段文字，让它更通顺自然。我接下来把文字发给你。"),
-        Starter(icon: "cup.and.saucer", title: "随便聊聊",
-                prompt: "我们随便聊聊吧，你先起个话题。")
+        Starter(icon: "lightbulb", title: "讲清楚一个概念",
+                prompt: "用通俗的话给我讲清楚一个概念，先问我想了解哪个。")
     ]
 
     private var greeting: String {
@@ -332,7 +331,6 @@ struct EmptyState: View {
     }
 }
 
-/// 精准感知底部状态与用户手动拖拽：流式输出时用户一旦上滑立刻释放自动追底，绝不抢滚。
 struct ScrollTrackingModifier: ViewModifier {
     @Binding var atBottom: Bool
     @Binding var autoScroll: Bool

@@ -2,23 +2,23 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// 对话都存在絮语后端上，回复也在服务器上跑：关掉 App 回复照样继续，回来接着看。
-/// 采用 @Observable 精准刷新 + SSE 33ms 合批节流 + 稳定 clientID，保证发消息零闪烁与长回复顺滑。
+/// v2.1 异步整包状态管理：
+/// 砍掉逐字流式与高频重绘，采用轻量 ETag 304 轮询进度，完成后一次性交付多模态成品包。
 @MainActor
 @Observable
 final class ChatStore {
     enum Phase: Equatable {
-        case idle, thinking, writing
+        case idle, working
     }
 
     private(set) var conversations: [Conversation] = []
     var currentID: String?
     private(set) var syncError: String?
     private(set) var stopping: Set<String> = []
-    /// 每次发消息自增，供聊天视图精确感知“用户刚发出新消息”并平滑锚定底部。
     private(set) var sendPulse: Int = 0
+    private(set) var finishPulse: Int = 0
 
-    @ObservationIgnored private var streams: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var pending: Set<String> = []
     @ObservationIgnored private var config: APIConfig?
     @ObservationIgnored private var active = true
@@ -27,7 +27,7 @@ final class ChatStore {
 
     @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("conversations-v2.json")
+        return dir.appendingPathComponent("conversations-v21.json")
     }()
 
     init() {
@@ -51,24 +51,18 @@ final class ChatStore {
         current?.messages.last { $0.role == .assistant && $0.isActive }
     }
 
-    var isStreaming: Bool { activeReply != nil }
+    var isBusy: Bool { activeReply != nil }
 
     var phase: Phase {
-        guard let m = activeReply else { return .idle }
-        return m.timeline.items.contains {
-            if case .text = $0 { return true }
-            return false
-        } ? .writing : .thinking
+        activeReply != nil ? .working : .idle
     }
 
-    /// 顶部状态条上的一句话（直接读增量缓存 timeline，零重算）
+    /// 顶栏轻量进度一句话
     var activity: String? {
         guard let m = activeReply else { return nil }
-        if m.status == "queued" { return "排队中…" }
-        let t = m.timeline
-        if stopping.contains(m.id) || (t.note ?? "").contains("正在停止") { return "正在停止…" }
-        if let step = t.currentStep { return "正在用 \(ToolStyle.label(step.name))…" }
-        return phase == .writing ? "正在回复…" : "正在思考…"
+        if stopping.contains(m.id) { return "正在停止…" }
+        if let label = m.progress?.label, !label.isEmpty { return label }
+        return m.status == "queued" ? "排队中…" : "正在处理…"
     }
 
     // MARK: 和服务器同步
@@ -87,8 +81,8 @@ final class ChatStore {
         if isActive {
             if let config { connect(config) }
         } else {
-            for s in streams.values { s.task.cancel() }
-            streams.removeAll()
+            for p in pollers.values { p.task.cancel() }
+            pollers.removeAll()
             save()
         }
     }
@@ -118,7 +112,6 @@ final class ChatStore {
         }
     }
 
-    /// 从服务器重新读一个对话，保留已有消息的 clientID，避免视图重建闪烁。
     func reload(_ id: String) async {
         guard !Demo.isOn, let config, config.hasAccessCode, !pending.contains(id) else { return }
         do {
@@ -127,13 +120,8 @@ final class ChatStore {
             var c = fresh
             let existingByID = Dictionary(uniqueKeysWithValues: conversations[i].messages.map { ($0.id, $0) })
             for j in c.messages.indices {
-                let m = c.messages[j]
-                if let old = existingByID[m.id] {
-                    if old.lastSeq > m.lastSeq {
-                        c.messages[j] = old
-                    } else {
-                        c.messages[j].clientID = old.clientID
-                    }
+                if let old = existingByID[c.messages[j].id] {
+                    c.messages[j].clientID = old.clientID
                 }
             }
             conversations[i] = c
@@ -155,101 +143,87 @@ final class ChatStore {
         }
     }
 
-    /// 订阅 SSE 并按 33ms 批处理合流，大幅降低主线程 SwiftUI 布局频次。
+    /// 轻量 ETag 轮询：每 1.5s 查一次，304 零重绘；完成后一次性交付整包成品。
     private func attach(run: String, message: String, in convID: String) {
-        guard streams[run] == nil, active, let config else { return }
+        guard pollers[run] == nil, active, let config else { return }
         let token = UUID()
         let task = Task { [weak self] in
-            var delay: UInt64 = 1_000_000_000
+            var etag: String?
+            var backoffMs: UInt64 = 1500
             while !Task.isCancelled {
                 guard let self else { return }
-                let after = self.message(message, in: convID)?.lastSeq ?? 0
-                var buffer: [RunEvent] = []
-                var lastFlush = Date.distantPast
-                var flushTask: Task<Void, Never>?
-
-                let flushNow: @MainActor () -> Void = { [weak self] in
-                    flushTask?.cancel()
-                    flushTask = nil
-                    guard !buffer.isEmpty else { return }
-                    let batch = buffer
-                    buffer.removeAll(keepingCapacity: true)
-                    lastFlush = Date()
-                    self?.apply(batch, to: message, in: convID)
-                }
-
                 do {
-                    for try await e in BackendAPI.events(runID: run, after: after, config: config) {
-                        delay = 1_000_000_000
-                        buffer.append(e)
-                        let isDelta = (e.type == "text_delta" || e.type == "thinking_delta")
-                        let elapsed = Date().timeIntervalSince(lastFlush)
-                        if !isDelta || elapsed >= 0.033 || buffer.count >= 12 {
-                            flushNow()
-                        } else if flushTask == nil {
-                            flushTask = Task { [weak self] in
-                                try? await Task.sleep(nanoseconds: 33_000_000)
-                                guard !Task.isCancelled, self != nil else { return }
-                                flushNow()
-                            }
-                        }
+                    let res = try await BackendAPI.pollRun(runID: run, etag: etag, config: config)
+                    backoffMs = 1500
+                    switch res {
+                    case .notModified:
+                        break
+                    case .active(let status, let progress, let nextEtag):
+                        etag = nextEtag ?? etag
+                        self.updateProgress(messageID: message, in: convID, status: status, progress: progress)
+                    case .finished(let status, let serverMsg, let err, _):
+                        self.applyFinished(messageID: message, in: convID, status: status, serverMsg: serverMsg, error: err)
+                        if self.pollers[run]?.token == token { self.pollers[run] = nil }
+                        self.stopping.remove(message)
+                        await self.afterFinish(convID)
+                        return
                     }
-                    flushNow()
                 } catch is CancellationError {
-                    flushTask?.cancel()
                     break
                 } catch let e as URLError where e.code == .cancelled {
-                    flushTask?.cancel()
                     break
                 } catch APIError.http(404, _) {
-                    flushNow()
                     break
                 } catch {
-                    flushNow()
+                    backoffMs = min(backoffMs * 2, 6000)
                 }
-                if Task.isCancelled { break }
-                guard let m = self.message(message, in: convID), m.isActive else { break }
-                try? await Task.sleep(nanoseconds: delay)
-                delay = min(delay * 2, 8_000_000_000)
+                try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
             }
-            if self?.streams[run]?.token == token { self?.streams[run] = nil }
-            if !Task.isCancelled {
-                self?.stopping.remove(message)
-                await self?.finished(convID)
-            }
+            if self?.pollers[run]?.token == token { self?.pollers[run] = nil }
         }
-        streams[run] = (token, task)
+        pollers[run] = (token, task)
     }
 
-    private func finished(_ convID: String) async {
-        Haptics.soft()
-        if Demo.isOn { return }
-        await reload(convID)
-        if let i = index(of: convID) {
-            conversations[i].running = conversations[i].messages.contains { $0.isActive }
-        }
-    }
-
-    private func apply(_ events: [RunEvent], to messageID: String, in convID: String) {
+    private func updateProgress(messageID: String, in convID: String, status: String, progress: RunProgress?) {
         guard let i = index(of: convID),
               let j = conversations[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
-        conversations[i].messages[j].merge(events)
-        let m = conversations[i].messages[j]
-        if !m.isActive {
-            conversations[i].running = conversations[i].messages.contains { $0.isActive }
-            conversations[i].updatedAt = Date()
-            if !m.content.isEmpty {
-                conversations[i].preview = String(m.content.hiddenStripped.prefix(120))
-            }
-            save()
+        conversations[i].messages[j].status = status
+        conversations[i].messages[j].progress = progress
+    }
+
+    private func applyFinished(messageID: String, in convID: String, status: String, serverMsg: ChatMessage?, error: String?) {
+        guard let i = index(of: convID),
+              let j = conversations[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let stableClientID = conversations[i].messages[j].clientID
+        if var m = serverMsg {
+            m.clientID = stableClientID
+            conversations[i].messages[j] = m
+        } else {
+            conversations[i].messages[j].status = status
+            conversations[i].messages[j].errorText = error
+            conversations[i].messages[j].progress = nil
+        }
+        let finishedMsg = conversations[i].messages[j]
+        conversations[i].running = conversations[i].messages.contains { $0.isActive }
+        conversations[i].updatedAt = Date()
+        if !finishedMsg.content.isEmpty {
+            conversations[i].preview = String(finishedMsg.content.hiddenStripped.prefix(120))
+        } else if let firstArt = finishedMsg.artifacts.first {
+            conversations[i].preview = "[产物] \(firstArt.displayTitle)"
+        }
+        finishPulse &+= 1
+        save()
+    }
+
+    private func afterFinish(_ convID: String) async {
+        Haptics.success()
+        guard !Demo.isOn else { return }
+        if let c = conversations.first(where: { $0.id == convID }), c.messages.contains(where: { $0.isActive }) {
+            await reload(convID)
         }
     }
 
-    private func message(_ id: String, in convID: String) -> ChatMessage? {
-        conversations.first { $0.id == convID }?.messages.first { $0.id == id }
-    }
-
-    // MARK: 对话
+    // MARK: 对话操作
 
     func startNewConversation() {
         currentID = nil
@@ -264,7 +238,7 @@ final class ChatStore {
 
     func delete(_ id: String) {
         for m in conversations.first(where: { $0.id == id })?.messages ?? [] {
-            if let r = m.runID { streams[r]?.task.cancel(); streams[r] = nil }
+            if let r = m.runID { pollers[r]?.task.cancel(); pollers[r] = nil }
         }
         conversations.removeAll { $0.id == id }
         if currentID == id { currentID = nil }
@@ -283,11 +257,11 @@ final class ChatStore {
         Task { try? await BackendAPI.rename(id, to: newTitle, config: config) }
     }
 
-    // MARK: 发送、停止
+    // MARK: 发送与停止
 
-    func send(_ text: String, config: APIConfig) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+    func send(_ text: String, attachments: [FileAttachment] = [], config: APIConfig) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         self.config = config
 
         let convID: String
@@ -295,7 +269,11 @@ final class ChatStore {
             convID = id
         } else {
             var conv = Conversation(id: UUID().uuidString.lowercased())
-            conv.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(24))
+            if !trimmed.isEmpty {
+                conv.title = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(24))
+            } else if let first = attachments.first {
+                conv.title = String("文件：\(first.name)".prefix(24))
+            }
             conv.loaded = true
             conversations.append(conv)
             pending.insert(conv.id)
@@ -303,21 +281,35 @@ final class ChatStore {
             currentID = conv.id
         }
         guard let i = index(of: convID) else { return }
+
         let userClientID = "local-" + UUID().uuidString
         let replyClientID = "local-" + UUID().uuidString
-        let userTemp = ChatMessage(id: userClientID, clientID: userClientID, role: .user, content: text)
-        let replyTemp = ChatMessage(id: replyClientID, clientID: replyClientID, role: .assistant, content: "",
-                                    status: isStreaming ? "queued" : "running",
-                                    model: config.model)
+        let queued = isBusy
+        let userTemp = ChatMessage(
+            id: userClientID,
+            clientID: userClientID,
+            role: .user,
+            content: trimmed,
+            attachments: attachments
+        )
+        let replyTemp = ChatMessage(
+            id: replyClientID,
+            clientID: replyClientID,
+            role: .assistant,
+            content: "",
+            status: queued ? "queued" : "running",
+            model: config.model,
+            progress: RunProgress(label: queued ? "排队中…" : "正在发送…", stepCount: 0, elapsedMs: 0)
+        )
         conversations[i].messages.append(userTemp)
         conversations[i].messages.append(replyTemp)
         conversations[i].updatedAt = Date()
         conversations[i].running = true
-        conversations[i].preview = text
+        conversations[i].preview = trimmed.isEmpty ? "[文件] \(attachments.first?.name ?? "")" : trimmed
         sendPulse &+= 1
 
         if Demo.isOn {
-            runDemo(reply: replyTemp.id, in: convID)
+            runDemo(replyID: replyTemp.id, in: convID)
             return
         }
         guard config.isComplete else {
@@ -326,7 +318,12 @@ final class ChatStore {
         }
         Task {
             do {
-                let r = try await BackendAPI.send(text, conversationID: convID, config: config)
+                let r = try await BackendAPI.send(
+                    trimmed,
+                    attachments: attachments.map(\.id),
+                    conversationID: convID,
+                    config: config
+                )
                 pending.remove(convID)
                 guard let i = index(of: convID) else {
                     try? await BackendAPI.delete(convID, config: config)
@@ -343,7 +340,9 @@ final class ChatStore {
                 let localTitle = conversations[i].title
                 conversations[i].title = r.conversation.title.isEmpty ? localTitle : r.conversation.title
                 conversations[i].model = r.conversation.model
-                if let run = r.assistant.runID { attach(run: run, message: r.assistant.id, in: convID) }
+                if let run = r.assistant.runID {
+                    attach(run: run, message: r.assistant.id, in: convID)
+                }
                 save()
             } catch {
                 fail(replyTemp.id, in: convID, error.localizedDescription)
@@ -357,9 +356,7 @@ final class ChatStore {
         for m in c.messages where m.role == .assistant && m.isActive {
             if Demo.isOn {
                 demoTask?.cancel()
-                var e = RunEvent.Payload()
-                e.status = "stopped"
-                apply([RunEvent(seq: m.lastSeq + 1, type: "end", data: e)], to: m.id, in: c.id)
+                applyFinished(messageID: m.id, in: c.id, status: "stopped", serverMsg: nil, error: nil)
                 continue
             }
             guard let run = m.runID, let config else { continue }
@@ -369,21 +366,33 @@ final class ChatStore {
     }
 
     private func fail(_ messageID: String, in convID: String, _ text: String) {
-        var e = RunEvent.Payload()
-        e.status = "error"
-        e.errorText = text
-        let seq = (message(messageID, in: convID)?.lastSeq ?? 0) + 1
-        apply([RunEvent(seq: seq, type: "end", data: e)], to: messageID, in: convID)
+        applyFinished(messageID: messageID, in: convID, status: "error", serverMsg: nil, error: text)
     }
 
-    // MARK: 演示模式
+    // MARK: 演示模式（模拟异步进度 -> 整包成品交付）
 
-    private func runDemo(reply: String, in convID: String) {
+    private func runDemo(replyID: String, in convID: String) {
         demoTask = Task { [weak self] in
-            for await e in Demo.events() {
-                self?.apply([e], to: reply, in: convID)
+            let stages: [(String, Int, Int)] = [
+                ("正在思考…", 0, 800),
+                ("正在用 读文件 · ~/notes/408.md", 1, 2200),
+                ("正在用 搜索网页 · 快速排序 最坏情况", 2, 4100),
+                ("正在整理回复…", 3, 5600),
+            ]
+            for (label, count, ms) in stages {
+                guard !Task.isCancelled else { return }
+                self?.updateProgress(
+                    messageID: replyID,
+                    in: convID,
+                    status: "running",
+                    progress: RunProgress(label: label, stepCount: count, elapsedMs: ms)
+                )
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
             }
-            await self?.finished(convID)
+            guard !Task.isCancelled else { return }
+            let finalMsg = Demo.finalReply(id: replyID)
+            self?.applyFinished(messageID: replyID, in: convID, status: "done", serverMsg: finalMsg, error: nil)
+            await self?.afterFinish(convID)
         }
     }
 
