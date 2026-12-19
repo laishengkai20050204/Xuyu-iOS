@@ -48,7 +48,7 @@ source = {
     "description": desc,
     "iconURL": icon,
     "website": base,
-    "tintColor": "#5B5CE6",
+    "tintColor": "#D97757",
     "apps": [
         {
             # 用英文名：SideStore 会拿它注册 App ID，苹果不接受中文
@@ -58,7 +58,7 @@ source = {
             "subtitle": "絮语 · AI 聊天",
             "localizedDescription": desc,
             "iconURL": icon,
-            "tintColor": "#5B5CE6",
+            "tintColor": "#D97757",
             "category": "utilities",
             "screenshots": [],
             "versions": [version],

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsScreen: View {
     @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.dismiss) private var dismiss
 
     @State private var loadingModels = false
     @State private var testing = false
@@ -26,13 +27,17 @@ struct SettingsScreen: View {
                         .submitLabel(.done)
                         .onSubmit { Task { await saveCode() } }
                         Button { showCode.toggle() } label: {
-                            Image(systemName: showCode ? "eye.slash" : "eye").foregroundStyle(.secondary)
+                            Image(systemName: showCode ? "eye.slash" : "eye")
+                                .foregroundStyle(Theme.secondaryInk)
                         }
                         .buttonStyle(.plain)
                     }
+                    .listRowBackground(Theme.surface)
+
                     if codeDraft != settings.apiKey {
                         Button("保存并连接") { Task { await saveCode() } }
                             .disabled(codeDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .listRowBackground(Theme.surface)
                     }
                 } header: {
                     Text("连接")
@@ -43,7 +48,8 @@ struct SettingsScreen: View {
                 Section("模型") {
                     if settings.knownModels.isEmpty {
                         Text(settings.config.hasAccessCode ? "还没读到模型列表" : "填好访问密码后自动读取")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .listRowBackground(Theme.surface)
                     } else {
                         Picker("当前模型", selection: $settings.model) {
                             if !settings.knownModels.contains(settings.model) {
@@ -56,6 +62,7 @@ struct SettingsScreen: View {
                             }
                         }
                         .pickerStyle(.navigationLink)
+                        .listRowBackground(Theme.surface)
                     }
                     Button {
                         Task { await loadModels() }
@@ -63,41 +70,49 @@ struct SettingsScreen: View {
                         HStack {
                             Text("刷新模型列表")
                             Spacer()
-                            if loadingModels { ProgressView() }
+                            if loadingModels { ProgressView().tint(Theme.accent) }
                         }
                     }
                     .disabled(loadingModels || !settings.config.hasAccessCode)
+                    .listRowBackground(Theme.surface)
+
                     Button {
                         Task { await test() }
                     } label: {
                         HStack {
                             Text("测试连接")
                             Spacer()
-                            if testing { ProgressView() }
+                            if testing { ProgressView().tint(Theme.accent) }
                         }
                     }
                     .disabled(testing || !settings.isConfigured)
+                    .listRowBackground(Theme.surface)
+
                     if let note {
                         Label(note.text, systemImage: note.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(note.ok ? .green : .red)
                             .textSelection(.enabled)
+                            .listRowBackground(Theme.surface)
                     }
                 }
 
                 Section {
                     TextField("系统提示词（可留空）", text: $settings.systemPrompt, axis: .vertical)
                         .lineLimit(2...6)
+                        .listRowBackground(Theme.surface)
                     VStack(alignment: .leading) {
                         HStack {
                             Text("温度")
                             Spacer()
                             Text(settings.temperature, format: .number.precision(.fractionLength(1)))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.secondaryInk)
                                 .monospacedDigit()
                         }
                         Slider(value: $settings.temperature, in: 0...2, step: 0.1)
+                            .tint(Theme.accent)
                     }
+                    .listRowBackground(Theme.surface)
                 } header: {
                     Text("对话")
                 } footer: {
@@ -115,14 +130,28 @@ struct SettingsScreen: View {
                             Button("恢复默认地址") { settings.baseURL = SettingsStore.defaultServer }
                         }
                     }
+                    .listRowBackground(Theme.surface)
+
                     LabeledContent("版本", value: appVersion)
+                        .listRowBackground(Theme.surface)
                 } footer: {
-                    Text("絮语 · 对话只保存在这台手机上。")
+                    Text("絮语 · 对话同步保存在你的服务器上。")
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(AmbientBackground())
+            .background(Theme.background)
             .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        Haptics.soft()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Theme.accent)
+                }
+            }
             .scrollDismissesKeyboard(.interactively)
             .onAppear { codeDraft = settings.apiKey }
         }

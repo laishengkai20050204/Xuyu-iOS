@@ -11,31 +11,31 @@ struct MessageRow: View {
             HStack {
                 Spacer(minLength: 48)
                 Text(message.content)
-                    .font(.body)
+                    .font(.system(size: 16))
+                    .foregroundStyle(Theme.ink)
+                    .lineSpacing(3)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                    .background {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(Theme.userBubble)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .strokeBorder(Theme.accent.opacity(0.14), lineWidth: 0.6)
-                            }
-                    }
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 10)
+                    .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .contextMenu { copyButton(message.content) }
             }
+            .padding(.top, 4)
         } else {
-            VStack(alignment: .leading, spacing: 6) {
-                AssistantCard(message: message, stopping: store.stopping.contains(message.id))
+            VStack(alignment: .leading, spacing: 8) {
+                AssistantBody(message: message, stopping: store.stopping.contains(message.id))
                     .contextMenu { copyButton(copyText) }
-                if isLast && !message.isActive && !copyText.isEmpty {
-                    MessageActions(text: copyText)
-                        .padding(.leading, 8)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+
+                if !message.isActive && !copyText.isEmpty {
+                    let meta = Timeline(events: message.events).meta?
+                        .replacingOccurrences(of: "`", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    MessageActions(text: copyText, meta: isLast ? meta : nil)
+                        .transition(.opacity)
                 }
             }
-            .animation(.spring(response: 0.4, dampingFraction: 0.85), value: message.isActive)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(.easeOut(duration: 0.25), value: message.isActive)
         }
     }
 
@@ -47,47 +47,67 @@ struct MessageRow: View {
     private func copyButton(_ text: String) -> some View {
         Button {
             UIPasteboard.general.string = text.hiddenStripped
+            Haptics.soft()
         } label: { Label("复制", systemImage: "doc.on.doc") }
     }
 }
 
-/// 最后一条回复下面的复制按钮。
+/// 回复下方的克制操作行：复制按钮 + 可选元信息
 struct MessageActions: View {
     let text: String
+    var meta: String? = nil
     @State private var copied = false
 
     var body: some View {
-        Button {
-            UIPasteboard.general.string = text
-            Haptics.soft()
-            copied = true
-            Task {
-                try? await Task.sleep(nanoseconds: 1_400_000_000)
-                copied = false
-            }
-        } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 34, height: 30)
+        HStack(spacing: 10) {
+            Button {
+                UIPasteboard.general.string = text
+                Haptics.soft()
+                copied = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    copied = false
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 13, weight: .medium))
+                        .contentTransition(.symbolEffect(.replace))
+                    if copied {
+                        Text("已复制")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .foregroundStyle(copied ? Theme.accent : Theme.tertiaryInk)
+                .padding(.vertical, 4)
+                .padding(.trailing, 6)
                 .contentShape(Rectangle())
+            }
+            .accessibilityLabel("复制")
+            .buttonStyle(PressableStyle(scale: 0.9))
+
+            if let meta, !meta.isEmpty {
+                Text(meta)
+                    .font(.caption2)
+                    .foregroundStyle(Theme.tertiaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 0)
         }
-        .accessibilityLabel("复制")
-        .font(.system(size: 14, weight: .medium))
-        .foregroundStyle(.secondary)
-        .buttonStyle(PressableStyle(scale: 0.85))
+        .padding(.top, 2)
     }
 }
 
-/// 一条回复：按发生顺序显示思考、工具步骤和文字。
-struct AssistantCard: View {
+/// 去卡片化的 Claude 风格回复正文：直接铺在暖纸画布上，按时间顺序呈现思考、工具与正文。
+struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 26, style: .continuous) }
-
     private var noteText: String? {
         if stopping { return "正在停止…" }
-        if message.status == "queued" { return "排队中，等上一条回复完成" }
+        if message.status == "queued" { return "排队中，等待上一条回复完成" }
         return nil
     }
 
@@ -120,52 +140,65 @@ struct AssistantCard: View {
             }
 
             if active && t.items.isEmpty && content.isEmpty {
-                TypingDots()
-                    .padding(.vertical, 6)
-                    .transition(.opacity)
-            }
-
-            if active, let note = noteText {
-                Label(note, systemImage: message.status == "queued" ? "hourglass" : "stop.circle")
+                HStack(spacing: 8) {
+                    Mascot(size: 18, active: true)
+                    Text(message.status == "queued" ? "排队中…" : "思考中…")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .shimmer(true)
+                }
+                .padding(.vertical, 4)
+                .transition(.opacity)
+            } else if running {
+                HStack(spacing: 6) {
+                    Mascot(size: 15, active: true)
+                    if let note = noteText {
+                        Text(note)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .shimmer(true)
+                    }
+                }
+                .padding(.top, 2)
+                .transition(.opacity)
+            } else if active, let note = noteText {
+                Label(note, systemImage: "hourglass")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.secondaryInk)
                     .shimmer(true)
             }
 
             if let err = message.errorText {
-                Label(err, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .padding(.top, 2)
+                    Text(err)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if message.status == "stopped" {
-                Label("已停止", systemImage: "stop.circle")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !active, let meta = t.meta?.replacingOccurrences(of: "`", with: ""), !meta.isEmpty {
-                Text(meta)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Image(systemName: "stop.circle")
+                        .font(.caption)
+                    Text("已停止生成")
+                        .font(.footnote)
+                }
+                .foregroundStyle(Theme.tertiaryInk)
             }
         }
-        .animation(.easeOut(duration: 0.25), value: t.items.count)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.assistantCard, in: shape)
-        .overlay {
-            if running {
-                StreamingGlow(shape: shape)
-                    .transition(.opacity)
-            }
-        }
-        .animation(.easeInOut(duration: 0.5), value: running)
+        .padding(.vertical, 2)
+        .animation(.easeOut(duration: 0.2), value: t.items.count)
     }
 }
 
-// MARK: - 工具步骤
+// MARK: - 工具步骤（极简细边框折叠卡片）
 
 enum ToolStyle {
     static func icon(_ name: String) -> String {
@@ -184,7 +217,6 @@ enum ToolStyle {
         }
     }
 
-    /// 步骤名称：常见工具换成中文，MCP 工具去掉前缀。
     static func label(_ name: String) -> String {
         switch name.lowercased() {
         case "bash": return "终端"
@@ -208,7 +240,6 @@ enum ToolStyle {
     }
 }
 
-/// 一组连续的工具步骤。收起时只显示一行：正在做什么，或一共用了几个工具。
 struct StepsGroup: View {
     let steps: [ToolStep]
     let running: Bool
@@ -228,50 +259,59 @@ struct StepsGroup: View {
             return ToolStyle.label(c.name) + d
         }
         let failed = steps.filter(\.failed).count
-        return "用了 \(steps.count) 个工具" + (failed > 0 ? "，\(failed) 个出错" : "")
+        return "使用了 \(steps.count) 个工具" + (failed > 0 ? "（\(failed) 个出错）" : "")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.tap()
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { expanded.toggle() }
+                withAnimation(.easeOut(duration: 0.24)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: current.map { ToolStyle.icon($0.name) } ?? "square.stack.3d.up")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 18)
+                    Image(systemName: current.map { ToolStyle.icon($0.name) } ?? "wrench.and.screwdriver")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(running ? Theme.accent : Theme.secondaryInk)
+                        .frame(width: 16)
                         .symbolEffect(.pulse, isActive: running)
-                        .contentTransition(.symbolEffect(.replace))
                     Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .shimmer(running)
-                        .contentTransition(.opacity)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryInk)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .animation(.smooth, value: title)
 
             if expanded {
+                Rectangle()
+                    .fill(Theme.hairline)
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 12)
+
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(steps) { step in
                         StepRow(step: step, running: running && !step.done)
                     }
                 }
-                .padding(.leading, 6)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .transition(.opacity)
             }
+        }
+        .background(Theme.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.7)
         }
     }
 }
@@ -284,35 +324,35 @@ struct StepRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { open.toggle() }
+                withAnimation(.easeOut(duration: 0.2)) { open.toggle() }
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: ToolStyle.icon(step.name))
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 18)
-                        .foregroundStyle(step.failed ? Color.red : Color.secondary)
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 16)
+                        .foregroundStyle(step.failed ? Color.red : Theme.secondaryInk)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(ToolStyle.label(step.name) + (step.sub ? "（子任务）" : ""))
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Theme.ink)
                         if !step.detail.isEmpty {
                             Text(step.detail)
                                 .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Theme.secondaryInk)
                                 .lineLimit(open ? nil : 1)
                                 .truncationMode(.middle)
                         }
                     }
                     Spacer(minLength: 4)
                     if running {
-                        ProgressView().controlSize(.mini)
+                        ProgressView().controlSize(.mini).tint(Theme.accent)
                     } else if step.failed {
                         Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.red)
                     } else if step.done {
-                        Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
+                        Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.tertiaryInk)
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -320,13 +360,14 @@ struct StepRow: View {
             if open {
                 VStack(alignment: .leading, spacing: 6) {
                     if !step.input.isEmpty && step.input != step.detail {
-                        detailBox(step.input, color: .secondary)
+                        detailBox(step.input, color: Theme.secondaryInk)
                     }
                     if let r = step.result, !r.isEmpty {
-                        detailBox(r, color: step.failed ? .red : .secondary)
+                        detailBox(r, color: step.failed ? .red : Theme.secondaryInk)
                     }
                 }
-                .padding(.leading, 26)
+                .padding(.leading, 24)
+                .padding(.bottom, 4)
                 .transition(.opacity)
             }
         }
@@ -339,129 +380,209 @@ struct StepRow: View {
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
-            .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.5)
+            }
     }
 }
 
-/// 思考过程：可以展开收起，思考中时文字上有一道光扫过。
+/// 思考过程：Claude 风格的极简折叠行，展开后细竖线缩进呈现。
 struct ReasoningView: View {
     let text: String
     let thinking: Bool
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Button {
                 Haptics.tap()
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { expanded.toggle() }
+                withAnimation(.easeOut(duration: 0.22)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .symbolEffect(.pulse, isActive: thinking)
-                    Text(thinking ? "思考中" : "思考过程")
+                    Text(thinking ? "正在思考…" : "思考过程")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
                         .shimmer(thinking)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryInk)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
+                .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if expanded {
+            if expanded && !text.isEmpty {
                 Text(text)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(2)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 10)
+                    .padding(.leading, 12)
                     .overlay(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.3)).frame(width: 2)
+                        Capsule()
+                            .fill(Theme.secondaryInk.opacity(0.32))
+                            .frame(width: 2)
                     }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(.opacity)
             }
         }
     }
 }
 
-/// 等第一个字时的三个跳动小点
-struct TypingDots: View {
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 5) {
-                ForEach(0..<3, id: \.self) { i in
-                    let v = (sin(t * 6.0 - Double(i) * 0.8) + 1.0) / 2.0
-                    Circle()
-                        .fill(Theme.accent.opacity(0.3 + 0.7 * v))
-                        .frame(width: 7, height: 7)
-                        .offset(y: CGFloat(-4.0 * v))
-                }
-            }
-        }
-        .accessibilityLabel("正在回复")
-    }
-}
-
-// MARK: - 简单的 Markdown：代码块单独排版，其余用系统的行内 Markdown
+// MARK: - 高可读性 Markdown 渲染（支持标题层级、引用块、分割线、代码块与行内格式）
 
 struct MarkdownText: View {
     let text: String
 
     private enum Block: Identifiable {
-        case text(Int, String)
+        case heading(Int, Int, String)
+        case quote(Int, String)
+        case divider(Int)
+        case paragraph(Int, String)
         case code(Int, String, String)
+
         var id: Int {
             switch self {
-            case .text(let i, _), .code(let i, _, _): return i
+            case .heading(let i, _, _),
+                 .quote(let i, _),
+                 .divider(let i),
+                 .paragraph(let i, _),
+                 .code(let i, _, _):
+                return i
             }
         }
     }
 
     private var blocks: [Block] {
         var out: [Block] = []
-        var buf: [String] = []
-        var code: [String] = []
-        var lang = ""
+        var paraBuf: [String] = []
+        var quoteBuf: [String] = []
+        var codeBuf: [String] = []
+        var codeLang = ""
         var inCode = false
-        func flushText() {
-            let s = buf.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !s.isEmpty { out.append(.text(out.count, s)) }
-            buf = []
+
+        func flushParagraph() {
+            let s = paraBuf.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !s.isEmpty { out.append(.paragraph(out.count, s)) }
+            paraBuf = []
         }
+
+        func flushQuote() {
+            let s = quoteBuf.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !s.isEmpty { out.append(.quote(out.count, s)) }
+            quoteBuf = []
+        }
+
         for line in text.components(separatedBy: "\n") {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("```") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
                 if inCode {
-                    out.append(.code(out.count, lang, code.joined(separator: "\n")))
-                    code = []
+                    out.append(.code(out.count, codeLang, codeBuf.joined(separator: "\n")))
+                    codeBuf = []
+                    codeLang = ""
                     inCode = false
                 } else {
-                    flushText()
-                    lang = String(t.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    flushParagraph()
+                    flushQuote()
+                    codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                     inCode = true
                 }
                 continue
             }
-            if inCode { code.append(line) } else { buf.append(line) }
+
+            if inCode {
+                codeBuf.append(line)
+                continue
+            }
+
+            // 分割线
+            if trimmed.range(of: #"^([-*_]\s*){3,}$"#, options: .regularExpression) != nil {
+                flushParagraph()
+                flushQuote()
+                out.append(.divider(out.count))
+                continue
+            }
+
+            // 标题 (# ~ ######)
+            if let r = trimmed.range(of: #"^(#{1,6})\s+"#, options: .regularExpression) {
+                flushParagraph()
+                flushQuote()
+                let hashes = trimmed[r].prefix { $0 == "#" }.count
+                let content = String(trimmed[r.upperBound...])
+                out.append(.heading(out.count, hashes, content))
+                continue
+            }
+
+            // 引用块 (> ...)
+            if let r = trimmed.range(of: #"^>\s?"#, options: .regularExpression) {
+                flushParagraph()
+                quoteBuf.append(String(trimmed[r.upperBound...]))
+                continue
+            } else if !quoteBuf.isEmpty {
+                flushQuote()
+            }
+
+            // 空行分段，让段落间距像出版物一样舒展
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            paraBuf.append(line)
         }
-        if inCode { out.append(.code(out.count, lang, code.joined(separator: "\n"))) }
-        flushText()
+
+        if inCode {
+            out.append(.code(out.count, codeLang, codeBuf.joined(separator: "\n")))
+        }
+        flushQuote()
+        flushParagraph()
         return out
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             ForEach(blocks) { block in
                 switch block {
-                case .text(_, let s):
-                    Text(Self.attributed(s))
-                        .font(.body)
-                        .lineSpacing(3)
+                case .heading(_, let level, let content):
+                    Text(Self.inlineAttributed(content))
+                        .font(headingFont(level))
+                        .foregroundStyle(Theme.ink)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, level <= 2 ? 6 : 3)
+
+                case .quote(_, let content):
+                    Text(Self.inlineAttributed(content))
+                        .font(.system(size: 15.5))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 12)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(Theme.accent.opacity(0.65)).frame(width: 2.5)
+                        }
+
+                case .divider:
+                    Rectangle()
+                        .fill(Theme.hairline)
+                        .frame(height: 0.8)
+                        .padding(.vertical, 4)
+
+                case .paragraph(_, let content):
+                    Text(Self.paragraphAttributed(content))
+                        .font(.system(size: 16.5))
+                        .foregroundStyle(Theme.ink)
+                        .lineSpacing(5)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                 case .code(_, let lang, let code):
                     CodeBlock(language: lang, code: code)
                 }
@@ -469,28 +590,31 @@ struct MarkdownText: View {
         }
     }
 
-    /// 把标题、列表符号换成好看的样子，再交给系统解析粗体、斜体、行内代码和链接。
-    static func attributed(_ s: String) -> AttributedString {
-        let lines = s.components(separatedBy: "\n").map { raw -> String in
-            let line = raw
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let r = trimmed.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
-                return "**" + trimmed[r.upperBound...] + "**"
-            }
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return .system(size: 21, weight: .semibold, design: .serif)
+        case 2: return .system(size: 18.5, weight: .semibold)
+        default: return .system(size: 16.5, weight: .semibold)
+        }
+    }
+
+    static func paragraphAttributed(_ s: String) -> AttributedString {
+        let lines = s.components(separatedBy: "\n").map { line -> String in
             if let r = line.range(of: #"^(\s*)[-*+]\s+"#, options: .regularExpression) {
-                let indent = line[line.startIndex..<r.lowerBound]
                 let lead = line[r].prefix { $0 == " " }
-                return String(indent) + String(lead) + "•  " + line[r.upperBound...]
-            }
-            if trimmed.range(of: #"^([-*_]\s*){3,}$"#, options: .regularExpression) != nil {
-                return "———"
+                return String(lead) + "•  " + line[r.upperBound...]
             }
             return line
         }
-        let joined = lines.joined(separator: "\n")
-        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
-                                                           failurePolicy: .returnPartiallyParsedIfPossible)
-        return (try? AttributedString(markdown: joined, options: opts)) ?? AttributedString(joined)
+        return inlineAttributed(lines.joined(separator: "\n"))
+    }
+
+    static func inlineAttributed(_ s: String) -> AttributedString {
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        return (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
     }
 }
 
@@ -502,9 +626,9 @@ struct CodeBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(language.isEmpty ? "代码" : language)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                Text(language.isEmpty ? "代码" : language.lowercased())
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.secondaryInk)
                 Spacer()
                 Button {
                     UIPasteboard.general.string = code.hiddenStripped
@@ -515,24 +639,38 @@ struct CodeBlock: View {
                         copied = false
                     }
                 } label: {
-                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(.medium))
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(copied ? "已复制" : "复制")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(copied ? Theme.accent : Theme.secondaryInk)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Theme.accent)
             }
             .padding(.horizontal, 12)
-            .padding(.top, 9)
-            .padding(.bottom, 6)
+            .padding(.vertical, 8)
+            .background(Theme.codeHeader)
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 0.5)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
-                    .font(.system(.footnote, design: .monospaced))
+                    .font(.system(size: 13.5, design: .monospaced))
+                    .foregroundStyle(Theme.ink)
+                    .lineSpacing(3)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
+                    .padding(12)
             }
         }
-        .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Theme.codeBlock)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
     }
 }

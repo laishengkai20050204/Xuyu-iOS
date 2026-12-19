@@ -1,72 +1,66 @@
 import SwiftUI
 
-/// 絮语的小吉祥物：一个圆滚滚的对话气泡，有两只眼睛。回复时会轻轻跳动、眨眼。
+/// 暖橘星芒徽标：对标 Claude 的极简放射星形。
+/// 静止时温暖沉静；思考或回复时轻柔旋转与呼吸。
 struct Mascot: View {
-    var size: CGFloat = 34
+    var size: CGFloat = 32
     var active: Bool = false
 
-    @State private var blink = false
-    @State private var bounce = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            // 回复时身后有一圈柔和的光
-            Circle()
-                .fill(Theme.accent.opacity(active ? 0.45 : 0))
-                .blur(radius: size * 0.32)
-                .scaleEffect(active ? (bounce ? 1.35 : 1.1) : 0.8)
-                .animation(.easeInOut(duration: 0.45), value: bounce)
-                .animation(.easeInOut(duration: 0.4), value: active)
-            BubbleShape()
-                .fill(LinearGradient(colors: [Theme.accent, Theme.accentTeal],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-            HStack(spacing: size * 0.18) {
-                eye
-                eye
+        Group {
+            if active && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                    let t = ctx.date.timeIntervalSinceReferenceDate
+                    let angle = (t * 48).truncatingRemainder(dividingBy: 360)
+                    let pulse = 1.0 + 0.08 * sin(t * 3.8)
+                    sparkMark
+                        .scaleEffect(pulse)
+                        .rotationEffect(.degrees(angle))
+                }
+            } else {
+                sparkMark
             }
-            .offset(y: -size * 0.06)
         }
         .frame(width: size, height: size)
-        .scaleEffect(bounce ? 1.08 : 1.0)
-        .offset(y: bounce ? -1.5 : 0)
-        .task(id: active) {
-            bounce = false
-            guard active else { return }
-            while !Task.isCancelled {
-                withAnimation(.easeInOut(duration: 0.45)) { bounce.toggle() }
-                try? await Task.sleep(nanoseconds: 450_000_000)
-            }
-            bounce = false
-        }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64.random(in: 2_500_000_000...5_000_000_000))
-                withAnimation(.easeInOut(duration: 0.08)) { blink = true }
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                withAnimation(.easeInOut(duration: 0.08)) { blink = false }
-            }
-        }
         .accessibilityHidden(true)
     }
 
-    private var eye: some View {
-        Capsule()
-            .fill(.white)
-            .frame(width: size * 0.13, height: blink ? size * 0.03 : size * 0.17)
+    private var sparkMark: some View {
+        SparkShape(rays: 10)
+            .fill(Theme.accent)
+            .frame(width: size, height: size)
     }
 }
 
-/// 圆角气泡 + 左下角的小尾巴
-struct BubbleShape: Shape {
+/// 柔边放射星芒：由若干圆头放射短瓣围绕中心汇合而成。
+struct SparkShape: Shape {
+    var rays: Int = 10
+
     func path(in rect: CGRect) -> Path {
-        let w = rect.width, h = rect.height
-        var p = Path()
-        let body = CGRect(x: 0, y: h * 0.06, width: w, height: h * 0.74)
-        p.addRoundedRect(in: body, cornerSize: CGSize(width: h * 0.36, height: h * 0.36), style: .continuous)
-        p.move(to: CGPoint(x: w * 0.22, y: h * 0.70))
-        p.addLine(to: CGPoint(x: w * 0.16, y: h * 0.98))
-        p.addLine(to: CGPoint(x: w * 0.46, y: h * 0.78))
-        p.closeSubpath()
-        return p
+        let count = max(rays, 4)
+        let cx = rect.midX
+        let cy = rect.midY
+        let r = min(rect.width, rect.height) * 0.5
+        let innerR = r * 0.22
+        let rayWidth = r * 0.185
+
+        var path = Path()
+        // 中心柔圆，使各瓣自然衔接
+        path.addEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
+
+        for i in 0..<count {
+            let angle = (Double(i) / Double(count)) * 2.0 * .pi - .pi / 2.0
+            // 交替微调瓣长，营造手工感与有机节奏
+            let lengthFactor: CGFloat = (i % 2 == 0) ? 0.98 : 0.84
+            let rayLength = r * lengthFactor
+            let capsuleRect = CGRect(x: -rayWidth * 0.5, y: -rayLength, width: rayWidth, height: rayLength)
+            let capsule = Path(roundedRect: capsuleRect, cornerRadius: rayWidth * 0.5, style: .continuous)
+            let transform = CGAffineTransform(translationX: cx, y: cy)
+                .rotated(by: CGFloat(angle))
+            path.addPath(capsule.applying(transform))
+        }
+        return path
     }
 }

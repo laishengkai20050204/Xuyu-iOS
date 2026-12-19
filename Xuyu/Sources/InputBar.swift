@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 底部浮动的玻璃输入栏：＋、输入框、麦克风、发送。
+/// Claude 风格的底部双层圆角输入卡片：
+/// 上层为多行自适应输入框，下层左置「＋」与模型快捷切换，右置语音与陶土橘发送/停止按钮。
 struct InputBar: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var settings: SettingsStore
@@ -8,46 +9,66 @@ struct InputBar: View {
 
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
+    let openSettings: () -> Void
 
     @State private var textBeforeSpeech = ""
-    @State private var sendTick = 0
 
     private var canSend: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// 正在回复、输入框又是空的：按钮变成停止。输入了新内容就还是发送（排在后面处理）。
+    /// 正在回复、输入框又是空的：按钮变成停止；输入了新内容则仍为发送（排队处理）。
     private var showStop: Bool { store.isStreaming && !canSend }
 
+    private var modelShortName: String {
+        let name = settings.model.isEmpty ? "选择模型" : settings.label(settings.model)
+        return name
+    }
+
     var body: some View {
-        GlassGroup(spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息…", text: $text, axis: .vertical)
+                .font(.system(size: 16))
+                .foregroundStyle(Theme.ink)
+                .tint(Theme.accent)
+                .lineLimit(1...6)
+                .focused(focused)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 2)
+                .submitLabel(.return)
+
+            HStack(spacing: 6) {
+                // 左侧：「+」快捷菜单 + 模型切换胶囊
                 Menu {
                     Button {
                         if let s = UIPasteboard.general.string { text += s }
-                    } label: { Label("粘贴", systemImage: "doc.on.clipboard") }
+                    } label: { Label("粘贴剪贴板", systemImage: "doc.on.clipboard") }
                     Button {
+                        Haptics.tap()
                         store.startNewConversation()
-                    } label: { Label("新对话", systemImage: "plus.bubble") }
+                        text = ""
+                    } label: { Label("新建对话", systemImage: "square.and.pencil") }
                     if !text.isEmpty {
-                        Button(role: .destructive) { text = "" } label: { Label("清空输入", systemImage: "xmark.circle") }
+                        Divider()
+                        Button(role: .destructive) { text = "" } label: {
+                            Label("清空输入", systemImage: "xmark.circle")
+                        }
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 20, weight: .regular))
-                        .foregroundStyle(.primary)
-                        .frame(width: 42, height: 42)
-                        .background(Color.primary.opacity(0.05), in: Circle())
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .frame(width: 34, height: 34)
+                        .background(Theme.surfaceSubtle, in: Circle())
                 }
                 .buttonStyle(.plain)
 
-                TextField(speech.isRecording ? "正在听…" : "问点什么", text: $text, axis: .vertical)
-                    .font(.body)
-                    .lineLimit(1...6)
-                    .focused(focused)
-                    .padding(.vertical, 10)
-                    .submitLabel(.return)
+                modelPickerMenu
 
+                Spacer(minLength: 4)
+
+                // 右侧：语音输入 + 发送/停止按钮
                 if !canSend || speech.isRecording {
                     Button {
                         Haptics.tap()
@@ -59,15 +80,18 @@ struct InputBar: View {
                         }
                     } label: {
                         Image(systemName: speech.isRecording ? "waveform" : "mic")
-                            .font(.system(size: 19, weight: .regular))
-                            .foregroundStyle(speech.isRecording ? Color.white : Color.primary)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(speech.isRecording ? Color.white : Theme.secondaryInk)
                             .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
-                            .frame(width: 42, height: 42)
-                            .background(speech.isRecording ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.primary.opacity(0.05)),
-                                        in: Circle())
+                            .frame(width: 34, height: 34)
+                            .background(
+                                speech.isRecording ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.clear),
+                                in: Circle()
+                            )
                     }
-                    .buttonStyle(PressableStyle(scale: 0.88))
-                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                    .buttonStyle(PressableStyle(scale: 0.9))
+                    .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
                 }
 
                 Button {
@@ -76,43 +100,34 @@ struct InputBar: View {
                     } else if canSend {
                         if speech.isRecording { speech.stop() }
                         Haptics.tap()
-                        sendTick += 1
                         store.send(text, config: settings.config)
                         text = ""
                     }
                 } label: {
                     Image(systemName: showStop ? "stop.fill" : "arrow.up")
-                        .font(.system(size: showStop ? 15 : 18, weight: .bold))
-                        .foregroundStyle(canSend ? Color.white : Color(uiColor: .systemBackground))
-                        .frame(width: 42, height: 42)
-                        .background {
-                            ZStack {
-                                Circle().fill(Color.primary.opacity(showStop ? 1 : 0.22))
-                                Circle().fill(Theme.accentGradient)
-                                    .opacity(canSend ? 1 : 0)
-                                    .scaleEffect(canSend ? 1 : 0.4)
-                            }
-                        }
-                        .shadow(color: Theme.accent.opacity(canSend ? 0.35 : 0), radius: 8, y: 3)
+                        .font(.system(size: showStop ? 12 : 15, weight: .bold))
+                        .foregroundStyle(sendForeground)
+                        .frame(width: 34, height: 34)
+                        .background(sendBackground, in: Circle())
                         .contentTransition(.symbolEffect(.replace))
-                        .symbolEffect(.bounce.up, value: sendTick)
                 }
-                .buttonStyle(PressableStyle(scale: 0.88))
+                .buttonStyle(PressableStyle(scale: 0.9))
                 .disabled(!showStop && !canSend)
                 .accessibilityLabel(showStop ? "停止" : "发送")
             }
-            .padding(6)
-            .padding(.leading, 0)
-            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: canSend)
-            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: showStop)
-            .glass(RoundedRectangle(cornerRadius: 27, style: .continuous), interactive: true)
-            .overlay {
-                RoundedRectangle(cornerRadius: 27, style: .continuous)
-                    .strokeBorder(Theme.accent.opacity(focused.wrappedValue ? 0.35 : 0), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-            .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
         }
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(focused.wrappedValue ? Theme.borderFocus : Theme.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: Theme.shadow, radius: 14, x: 0, y: 4)
+        .animation(.easeOut(duration: 0.2), value: canSend)
+        .animation(.easeOut(duration: 0.2), value: showStop)
+        .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .onChange(of: speech.transcript) { _, t in
             guard speech.isRecording || !t.isEmpty else { return }
             let sep = textBeforeSpeech.isEmpty || textBeforeSpeech.hasSuffix(" ") ? "" : " "
@@ -124,5 +139,58 @@ struct InputBar: View {
         } message: {
             Text(speech.errorMessage ?? "")
         }
+    }
+
+    private var sendForeground: Color {
+        if canSend { return .white }
+        if showStop { return Theme.background }
+        return Theme.tertiaryInk
+    }
+
+    private var sendBackground: Color {
+        if canSend { return Theme.accent }
+        if showStop { return Theme.ink }
+        return Theme.surfaceSubtle
+    }
+
+    private var modelPickerMenu: some View {
+        Menu {
+            if settings.knownModels.isEmpty {
+                Text("到设置里填访问密码后自动读取")
+            }
+            ForEach(settings.modelGroups, id: \.0) { group, items in
+                Section(group) {
+                    ForEach(Array(items.prefix(8))) { m in
+                        Button {
+                            Haptics.soft()
+                            settings.model = m.id
+                        } label: {
+                            if m.id == settings.model {
+                                Label(m.label, systemImage: "checkmark")
+                            } else {
+                                Text(m.label)
+                            }
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
+        } label: {
+            HStack(spacing: 4) {
+                Text(modelShortName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Theme.surfaceSubtle.opacity(0.7), in: Capsule())
+            .frame(maxWidth: 180, alignment: .leading)
+        }
+        .buttonStyle(.plain)
     }
 }

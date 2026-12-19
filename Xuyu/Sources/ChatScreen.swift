@@ -3,7 +3,10 @@ import SwiftUI
 struct ChatScreen: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var settings: SettingsStore
-    @Binding var tab: AppTab
+
+    let openDrawer: () -> Void
+    let openSettings: () -> Void
+    let onNewChat: () -> Void
 
     @State private var renaming = false
     @State private var atBottom = true
@@ -11,12 +14,17 @@ struct ChatScreen: View {
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
+    /// 除当前对话外，是否有其他对话正在后台运行
+    private var hasOtherRunning: Bool {
+        store.conversations.contains { $0.running && $0.id != store.currentID }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if messages.isEmpty {
                     EmptyState(configured: settings.isConfigured,
-                               openSettings: { tab = .settings },
+                               openSettings: openSettings,
                                pick: { prompt in
                                    Haptics.tap()
                                    store.send(prompt, config: settings.config)
@@ -24,31 +32,41 @@ struct ChatScreen: View {
                         .frame(maxWidth: .infinity)
                         .containerRelativeFrame(.vertical)
                 } else {
-                    LazyVStack(spacing: 14) {
+                    LazyVStack(spacing: 22) {
                         ForEach(messages) { m in
                             MessageRow(message: m, isLast: m.id == messages.last?.id)
                                 .id(m.id)
                                 .transition(.messageIn)
                         }
-                        Color.clear.frame(height: 1).id("bottom")
+                        Color.clear.frame(height: 16).id("bottom")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .animation(.spring(response: 0.45, dampingFraction: 0.84), value: messages.count)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .animation(.easeOut(duration: 0.25), value: messages.count)
                 }
             }
             .modifier(BottomTracker(atBottom: $atBottom))
             .overlay(alignment: .bottom) {
                 if !atBottom && !messages.isEmpty {
-                    GlassIconButton(systemName: "arrow.down", size: 42) {
+                    Button {
                         Haptics.soft()
-                        withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                            .frame(width: 36, height: 36)
+                            .background(Theme.surface, in: Circle())
+                            .overlay { Circle().strokeBorder(Theme.hairline, lineWidth: 0.8) }
+                            .shadow(color: Theme.shadow, radius: 8, y: 3)
                     }
-                    .padding(.bottom, 10)
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    .buttonStyle(PressableStyle(scale: 0.9))
+                    .padding(.bottom, 12)
+                    .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    .accessibilityLabel("回到底部")
                 }
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: atBottom)
+            .animation(.easeOut(duration: 0.2), value: atBottom)
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
             .refreshable {
@@ -58,14 +76,14 @@ struct ChatScreen: View {
                 if store.isStreaming && atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: messages.count) { _, _ in
-                withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
+                withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: store.currentID) { _, _ in
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
         .sensoryFeedback(trigger: store.phase) { old, new in
-            if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.6) }
+            if new == .writing && old == .thinking { return .impact(weight: .light, intensity: 0.5) }
             if new == .idle && old != .idle { return .success }
             return nil
         }
@@ -81,108 +99,105 @@ struct ChatScreen: View {
         }
     }
 
-    // MARK: 顶栏
+    // MARK: 极简单行顶栏（Claude 风格）
 
-    private var statusText: String {
-        if let a = store.activity { return a }
-        return settings.model.isEmpty ? "未选择模型" : settings.label(settings.model)
+    private var headerTitle: String {
+        if let conv = store.current, !conv.title.isEmpty, conv.title != Conversation.defaultTitle {
+            return conv.title
+        }
+        return "絮语"
     }
 
     private var topBar: some View {
-        ZStack(alignment: .top) {
-            HStack(alignment: .top) {
-                GlassIconButton(systemName: "line.3.horizontal") {
-                    Haptics.tap()
-                    tab = .history
-                }
-                Spacer()
-                GlassGroup(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Button {
-                            Haptics.tap()
-                            store.startNewConversation()
-                        } label: {
-                            Image(systemName: "plus.bubble")
-                                .font(.system(size: 18, weight: .medium))
-                                .frame(width: 50, height: 50)
-                                .contentShape(Rectangle())
-                        }
-                        Menu {
-                            Button {
-                                newTitle = store.current?.title ?? ""
-                                renaming = true
-                            } label: { Label("重命名", systemImage: "pencil") }
-                            .disabled(store.current == nil)
-                            Button {
-                                UIPasteboard.general.string = transcript()
-                            } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
-                            .disabled(messages.isEmpty)
-                            Divider()
-                            Button(role: .destructive) {
-                                if let id = store.currentID { store.delete(id) }
-                            } label: { Label("删除这个对话", systemImage: "trash") }
-                            .disabled(store.current == nil)
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 18, weight: .medium))
-                                .frame(width: 50, height: 50)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .foregroundStyle(.primary)
-                    .buttonStyle(.plain)
-                    .glass(Capsule(), interactive: true)
-                }
-            }
-
-            VStack(spacing: 6) {
+        ZStack {
+            // 中央标题与活动状态
+            VStack(spacing: 1) {
                 Menu {
-                    if settings.knownModels.isEmpty {
-                        Text("到设置里填访问密码后自动读取")
+                    if store.current != nil {
+                        Button {
+                            newTitle = store.current?.title ?? ""
+                            renaming = true
+                        } label: { Label("重命名对话", systemImage: "pencil") }
+                        Button {
+                            UIPasteboard.general.string = transcript()
+                            Haptics.soft()
+                        } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
+                        Divider()
+                        Button(role: .destructive) {
+                            if let id = store.currentID { store.delete(id) }
+                        } label: { Label("删除这个对话", systemImage: "trash") }
+                        Divider()
                     }
-                    ForEach(settings.modelGroups, id: \.0) { group, items in
-                        Section(group) {
-                            // 这里只放前几个，全部模型在设置里选
-                            ForEach(Array(items.prefix(8))) { m in
-                                Button {
-                                    settings.model = m.id
-                                } label: {
-                                    if m.id == settings.model {
-                                        Label(m.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(m.label)
+                    if !settings.knownModels.isEmpty {
+                        ForEach(settings.modelGroups, id: \.0) { group, items in
+                            Section(group) {
+                                ForEach(Array(items.prefix(8))) { m in
+                                    Button {
+                                        Haptics.soft()
+                                        settings.model = m.id
+                                    } label: {
+                                        if m.id == settings.model {
+                                            Label(m.label, systemImage: "checkmark")
+                                        } else {
+                                            Text(m.label)
+                                        }
                                     }
                                 }
                             }
                         }
+                        Divider()
                     }
-                    Divider()
-                    Button { tab = .settings } label: { Label("全部模型和设置", systemImage: "gearshape") }
+                    Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
                 } label: {
-                    Mascot(size: 34, active: store.isStreaming)
-                        .frame(width: 62, height: 62)
-                        .contentShape(Circle())
+                    HStack(spacing: 4) {
+                        Text(headerTitle)
+                            .font(store.current == nil
+                                  ? .system(size: 18, weight: .medium, design: .serif)
+                                  : .system(size: 16, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                    .frame(maxWidth: 200)
                 }
                 .buttonStyle(.plain)
-                .glass(Circle(), interactive: true)
 
-                Text(statusText)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(store.isStreaming ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .shimmer(store.isStreaming)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .glass(Capsule())
-                    .frame(maxWidth: 220)
-                    .contentTransition(.opacity)
-                    .animation(.smooth, value: statusText)
+                if let activity = store.activity {
+                    Text(activity)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                        .shimmer(true)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: store.activity)
+
+            // 左右功能按钮
+            HStack {
+                ChromeIconButton(systemName: "line.3.horizontal", badge: hasOtherRunning) {
+                    Haptics.tap()
+                    openDrawer()
+                }
+                .accessibilityLabel("历史对话")
+
+                Spacer()
+
+                if !messages.isEmpty {
+                    ChromeIconButton(systemName: "square.and.pencil", iconSize: 17) {
+                        Haptics.tap()
+                        onNewChat()
+                    }
+                    .accessibilityLabel("新建对话")
+                }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 10)
-        .edgeFade(.top)
+        .frame(height: 46)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+        .paperFade(.top)
     }
 
     private func transcript() -> String {
@@ -190,7 +205,7 @@ struct ChatScreen: View {
     }
 }
 
-/// 没有消息时的欢迎页：吉祥物、问候语、几条可以直接点的开场白，依次浮现。
+/// 欢迎页：暖橘星芒 + 衬线体问候语 + 克制的快捷提示卡片
 struct EmptyState: View {
     let configured: Bool
     let openSettings: () -> Void
@@ -218,7 +233,7 @@ struct EmptyState: View {
         let h = Calendar.current.component(.hour, from: Date())
         switch h {
         case 5..<11: return "早上好，聊点什么？"
-        case 11..<14: return "午安，想聊什么？"
+        case 11..<14: return "午安，想聊些什么？"
         case 14..<18: return "下午好，有什么想问的？"
         case 18..<23: return "晚上好，今晚聊点什么？"
         default: return "夜深了，还在想事情？"
@@ -226,52 +241,61 @@ struct EmptyState: View {
     }
 
     var body: some View {
-        VStack(spacing: 18) {
-            Mascot(size: 52)
-                .appearIn(delay: 0.0, offset: 8)
+        VStack(spacing: 20) {
+            Mascot(size: 46)
+                .appearIn(delay: 0.0, offset: 6)
+
             Text(greeting)
-                .font(.system(size: 28, weight: .regular, design: .serif))
+                .font(.system(size: 30, weight: .regular, design: .serif))
+                .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.center)
-                .appearIn(delay: 0.08)
+                .appearIn(delay: 0.06)
+
             if !configured {
                 Button(action: openSettings) {
-                    Text("先去设置里填访问密码")
+                    Text("去设置填写访问密码")
                         .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .background(Theme.accent, in: Capsule())
                 }
                 .buttonStyle(PressableStyle())
-                .foregroundStyle(Theme.accent)
-                .glass(Capsule(), interactive: true, tint: Theme.accent.opacity(0.12))
-                .appearIn(delay: 0.16)
+                .appearIn(delay: 0.14)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                           spacing: 10) {
                     ForEach(Array(starters.enumerated()), id: \.element.title) { index, s in
                         Button { pick(s.prompt) } label: {
-                            VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
                                 Image(systemName: s.icon)
-                                    .font(.system(size: 17, weight: .medium))
+                                    .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(Theme.accent)
+                                    .frame(width: 20)
                                 Text(s.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
                                     .lineLimit(1)
+                                Spacer(minLength: 0)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.8)
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .buttonStyle(PressableStyle(scale: 0.96))
-                        .glass(RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
-                        .appearIn(delay: 0.18 + Double(index) * 0.06)
+                        .buttonStyle(PressableStyle(scale: 0.97))
+                        .appearIn(delay: 0.12 + Double(index) * 0.04)
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, 8)
             }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 60)
+        .padding(.bottom, 40)
     }
 }
 
