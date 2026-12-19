@@ -39,6 +39,7 @@ struct ChatScreen: View {
                             EmptyState(configured: settings.isConfigured,
                                        openSettings: openSettings,
                                        pick: { prompt in
+                                           guard !store.isBusy else { return }
                                            Haptics.send()
                                            store.send(prompt, config: settings.config)
                                        })
@@ -76,10 +77,9 @@ struct ChatScreen: View {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(Theme.ink)
-                                    .frame(width: 38, height: 38)
+                                    .frame(width: 24, height: 24)
                             }
-                            .liquidGlassCircle(interactive: true)
-                            .buttonStyle(PressableStyle(scale: 0.9))
+                            .liquidGlassButton(prominent: false, circle: true)
                             .padding(.bottom, 12)
                             .transition(.scale(scale: 0.72).combined(with: .opacity))
                             .accessibilityLabel("回到底部")
@@ -226,10 +226,6 @@ struct ChatScreen: View {
                     }
                 }
             }
-            .sensoryFeedback(trigger: store.phase) { old, new in
-                if new == .idle && old == .working { return .success }
-                return nil
-            }
             .alert("重命名对话", isPresented: $renaming) {
                 TextField("标题", text: $newTitle)
                 Button("取消", role: .cancel) {}
@@ -295,11 +291,10 @@ struct EmptyState: View {
                     Text("去设置填写访问密码")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                 }
-                .liquidGlassCapsule(tint: Theme.accent, interactive: true)
-                .buttonStyle(PressableStyle())
+                .liquidGlassButton(prominent: true, circle: false)
                 .appearIn(delay: 0.12)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],

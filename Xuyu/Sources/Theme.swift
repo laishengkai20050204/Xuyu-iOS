@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Claude 风格的暖纸与陶土橘视觉体系，搭配 iOS 26 原生液态玻璃控制层：
-/// 内容画布保持温润纸感，悬浮按钮与输入栏使用苹果原生 Liquid Glass。
+/// 内容画布保持温润纸感，悬浮控制层使用苹果原生 Liquid Glass（严格避免玻璃叠玻璃）。
 enum Theme {
     /// 标志性陶土橘（Terracotta #D97757）
     static let accent = Color(red: 0.851, green: 0.467, blue: 0.341)
@@ -67,32 +67,15 @@ enum Theme {
     })
 }
 
-// MARK: - iOS 26 原生液态玻璃（Liquid Glass）容器与材质适配
-
-/// iOS 26+ 使用原生 GlassEffectContainer，支持玻璃元素融合变形（Morphing）；
-/// 低版本透明直出。
-struct AdaptiveGlassContainer<Content: View>: View {
-    var spacing: CGFloat = 10
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
-    }
-}
+// MARK: - iOS 26 原生液态玻璃（Liquid Glass）容器与按钮样式
 
 extension View {
-    /// 液态玻璃圆角卡片（用于底部输入栏、抽屉设置入口等悬浮控制面）
+    /// 液态玻璃圆角容器（用于底部输入栏、抽屉设置入口等；非交互表面，绝不拦截子控件点击）
     @ViewBuilder
-    func liquidGlassCard(cornerRadius: CGFloat = 26, interactive: Bool = false, focused: Bool = false) -> some View {
+    func liquidGlassCard(cornerRadius: CGFloat = 26, focused: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
             self.glassEffect(
-                interactive ? .regular.interactive() : .regular,
+                .regular,
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
         } else {
@@ -107,78 +90,55 @@ extension View {
         }
     }
 
-    /// 液态玻璃胶囊（用于搜索栏、悬浮提示等）
+    /// 液态玻璃胶囊容器（用于搜索框等非按钮容器）
     @ViewBuilder
-    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = true) -> some View {
+    func liquidGlassCapsuleSurface() -> some View {
         if #available(iOS 26.0, *) {
-            if let tint {
-                self.glassEffect(
-                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
-                    in: Capsule()
-                )
-            } else {
-                self.glassEffect(
-                    interactive ? .regular.interactive() : .regular,
-                    in: Capsule()
-                )
-            }
+            self.glassEffect(.regular, in: Capsule())
         } else {
             self
-                .background {
-                    if let tint {
-                        Capsule().fill(tint)
-                    } else {
-                        Capsule().fill(.ultraThinMaterial)
-                    }
-                }
+                .background(.ultraThinMaterial, in: Capsule())
                 .overlay {
-                    if tint == nil {
-                        Capsule().strokeBorder(Theme.hairline, lineWidth: 0.7).allowsHitTesting(false)
-                    }
+                    Capsule().strokeBorder(Theme.hairline, lineWidth: 0.7).allowsHitTesting(false)
                 }
         }
     }
 
-    /// 液态玻璃圆钮（用于回到底部、发送、语音、抽屉新建按钮）
+    /// 苹果原生 iOS 26 液态玻璃独立按钮样式（直接挂在 Button 上，原生交互弹性与点击零冲突）
     @ViewBuilder
-    func liquidGlassCircle(tint: Color? = nil, interactive: Bool = true) -> some View {
+    func liquidGlassButton(prominent: Bool = false, circle: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
-            if let tint {
-                self.glassEffect(
-                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
-                    in: Circle()
-                )
+            if prominent {
+                self
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(circle ? .circle : .capsule)
+                    .tint(Theme.accent)
             } else {
-                self.glassEffect(
-                    interactive ? .regular.interactive() : .regular,
-                    in: Circle()
-                )
+                self
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(circle ? .circle : .capsule)
             }
         } else {
-            self
-                .background {
-                    if let tint {
-                        Circle().fill(tint)
-                    } else {
-                        Circle().fill(.ultraThinMaterial)
-                    }
-                }
-                .overlay {
-                    if tint == nil {
+            if prominent {
+                self
+                    .background(Theme.accent, in: Capsule())
+                    .buttonStyle(PressableStyle(scale: 0.94))
+            } else if circle {
+                self
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay {
                         Circle().strokeBorder(Theme.hairline, lineWidth: 0.8).allowsHitTesting(false)
                     }
-                }
-                .shadow(color: Theme.shadow, radius: 8, y: 3)
-        }
-    }
-
-    /// iOS 26 液态玻璃形变 ID（与 AdaptiveGlassContainer 配合实现语音/发送融合过渡）
-    @ViewBuilder
-    func liquidGlassID(_ id: String, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffectID(id, in: namespace)
-        } else {
-            self
+                    .shadow(color: Theme.shadow, radius: 8, y: 3)
+                    .buttonStyle(PressableStyle(scale: 0.9))
+            } else {
+                self
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(Theme.hairline, lineWidth: 0.8).allowsHitTesting(false)
+                    }
+                    .buttonStyle(PressableStyle(scale: 0.94))
+            }
         }
     }
 
@@ -192,7 +152,7 @@ extension View {
         }
     }
 
-    /// 低版本回退的暖纸边缘渐隐（iOS 26 已由原生 softScrollEdge + Liquid Glass 接管）
+    /// 低版本回退的暖纸边缘渐隐
     @ViewBuilder
     func paperFadeFallback(_ edge: VerticalEdge) -> some View {
         if #available(iOS 26.0, *) {

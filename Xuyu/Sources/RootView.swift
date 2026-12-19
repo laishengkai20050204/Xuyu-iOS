@@ -59,7 +59,7 @@ struct RootView: View {
                 .shadow(color: .black.opacity(0.16 * progress), radius: 18, x: 4)
                 .allowsHitTesting(progress > 0.01)
             }
-            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth))
+            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenHeight: geo.size.height))
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
@@ -118,14 +118,14 @@ struct RootView: View {
         }
     }
 
-    private func drawerGesture(drawerWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+    private func drawerGesture(drawerWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 18, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.15 else { return }
+                guard abs(dx) > abs(dy) * 1.25 else { return }
                 if !drawerOpen {
-                    guard value.startLocation.x < 36, dx > 0 else { return }
+                    guard value.startLocation.x < 28, value.startLocation.y < screenHeight - 130, dx > 0 else { return }
                     if inputFocused { inputFocused = false }
                     dragTranslation = dx
                     if dx > drawerWidth * 0.28 && !crossedThreshold {
@@ -144,7 +144,7 @@ struct RootView: View {
                 let dx = value.translation.width
                 let velocity = value.predictedEndTranslation.width
                 if !drawerOpen {
-                    if value.startLocation.x < 36 && (dx > drawerWidth * 0.28 || velocity > 220) {
+                    if value.startLocation.x < 28 && value.startLocation.y < screenHeight - 130 && (dx > drawerWidth * 0.28 || velocity > 220) {
                         setDrawer(true)
                     } else {
                         setDrawer(false)

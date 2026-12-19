@@ -873,6 +873,7 @@ ROUTES = [
     ("DELETE", re.compile(rf"^/v2/conversations/{ID_RE}$"), "delete"),
     ("POST", re.compile(rf"^/v2/conversations/{ID_RE}/messages$"), "send"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
+    ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "legacy_events"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
 ]
 
@@ -1167,6 +1168,35 @@ class Handler(BaseHTTPRequestHandler):
             },
             extra_headers={"ETag": etag},
         )
+
+    def r_legacy_events(self, run_id, query):
+        """兜底旧版流式 App：等待任务结束再发一次 end，防止旧客户端 404 疯狂重连震动。"""
+        if not q1("SELECT id FROM runs WHERE id=?", (run_id,)):
+            return self._err(404, "没有这条任务。")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.wfile.write(b": ok\n\n")
+        self.wfile.flush()
+        for _ in range(300):
+            sync_run(run_id)
+            run = q1("SELECT status, error, asst_msg_id FROM runs WHERE id=?", (run_id,))
+            if not run or run["status"] not in ("running", "queued"):
+                status = run["status"] if run else "done"
+                err = run["error"] if run else None
+                msg = q1("SELECT content FROM messages WHERE id=?", (run["asst_msg_id"],)) if run else None
+                if msg and msg.get("content"):
+                    ev1 = json.dumps({"seq": 1, "type": "content", "data": {"text": msg["content"]}}, ensure_ascii=False)
+                    self.wfile.write(f"data: {ev1}\n\n".encode())
+                ev2 = json.dumps({"seq": 2, "type": "end", "data": {"status": status, "error": err}}, ensure_ascii=False)
+                self.wfile.write(f"data: {ev2}\n\n".encode())
+                self.wfile.flush()
+                return
+            time.sleep(1.5)
+            self.wfile.write(b": ping\n\n")
+            self.wfile.flush()
 
     def do_GET(self):
         self._handle("GET")

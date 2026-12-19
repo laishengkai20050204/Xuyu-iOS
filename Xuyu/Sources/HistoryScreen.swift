@@ -49,12 +49,11 @@ struct HistoryDrawer: View {
                     onNewChat()
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 16, weight: .regular))
+                        .font(.system(size: 15, weight: .regular))
                         .foregroundStyle(Theme.ink)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 22, height: 22)
                 }
-                .liquidGlassCircle(interactive: true)
-                .buttonStyle(PressableStyle(scale: 0.9))
+                .liquidGlassButton(prominent: false, circle: true)
                 .accessibilityLabel("新建对话")
             }
             .padding(.horizontal, 16)
@@ -83,7 +82,7 @@ struct HistoryDrawer: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .liquidGlassCapsule(interactive: false)
+            .liquidGlassCapsuleSurface()
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
@@ -185,9 +184,9 @@ struct HistoryDrawer: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+                .liquidGlassCard(cornerRadius: 18)
                 .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
-            .liquidGlassCard(cornerRadius: 18, interactive: true)
             .buttonStyle(PressableStyle(scale: 0.98))
             .padding(.horizontal, 14)
             .padding(.top, 6)
