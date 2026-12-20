@@ -35,6 +35,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: 用麦克风把你说的话转成文字发给 AI。
         NSSpeechRecognitionUsageDescription: 把你说的话识别成文字，填进输入框。
+        NSCameraUsageDescription: 用相机拍摄照片并发送给 AI 分析。
+        NSPhotoLibraryUsageDescription: 从相册选择照片或视频发送给 AI。
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.xuyu.chat

@@ -17,9 +17,9 @@ struct InputBar: View {
 
     @State private var textBeforeSpeech = ""
     @State private var uploads: [PendingUpload] = []
+    @State private var showCamera = false
     @State private var showPhotoPicker = false
     @State private var showFilePicker = false
-    @State private var photoItems: [PhotosPickerItem] = []
     @State private var uploadAlert: String?
 
     private var hasUploading: Bool {
@@ -87,12 +87,29 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: uploads.count)
         .animation(.easeOut(duration: 0.2), value: speech.isRecording)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
-        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 5, matching: .any(of: [.images, .videos]))
-        .onChange(of: photoItems) { _, picked in
-            guard !picked.isEmpty else { return }
-            let batch = picked
-            photoItems = []
-            Task { await handlePhotoItems(batch) }
+        .sheet(isPresented: $showPhotoPicker) {
+            SystemPhotoPicker(maxSelectionCount: 5) { picked in
+                Task {
+                    for item in picked {
+                        await enqueueUpload(data: item.data, filename: item.filename, mime: item.mime, isImage: item.isImage)
+                    }
+                }
+            } onError: { msg in
+                uploadAlert = msg
+            }
+            .ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { image in
+                guard let data = image.jpegData(compressionQuality: 0.88) ?? image.pngData() else { return }
+                let isPNG = image.jpegData(compressionQuality: 0.88) == nil
+                let name = "Camera_\(Int(Date().timeIntervalSince1970) % 100000).\(isPNG ? "png" : "jpg")"
+                let mime = isPNG ? "image/png" : "image/jpeg"
+                Task {
+                    await enqueueUpload(data: data, filename: name, mime: mime, isImage: true)
+                }
+            }
+            .ignoresSafeArea()
         }
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
@@ -133,13 +150,25 @@ struct InputBar: View {
             }
 
             Button {
-                focused.wrappedValue = false
-                showPhotoPicker = true
+                presentAfterMenuDismiss {
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        showCamera = true
+                    } else {
+                        uploadAlert = "当前设备无法使用相机。"
+                    }
+                }
+            } label: { Label("拍照", systemImage: "camera") }
+
+            Button {
+                presentAfterMenuDismiss {
+                    showPhotoPicker = true
+                }
             } label: { Label("选择照片或视频", systemImage: "photo.on.rectangle.angled") }
 
             Button {
-                focused.wrappedValue = false
-                showFilePicker = true
+                presentAfterMenuDismiss {
+                    showFilePicker = true
+                }
             } label: { Label("选择任意文件", systemImage: "doc") }
 
             Divider()
@@ -403,19 +432,11 @@ struct InputBar: View {
         }
     }
 
-    private func handlePhotoItems(_ items: [PhotosPickerItem]) async {
-        for item in items {
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self) else { continue }
-                let ut = item.supportedContentTypes.first
-                let ext = ut?.preferredFilenameExtension ?? "jpg"
-                let mime = ut?.preferredMIMEType ?? "image/jpeg"
-                let isImage = ut?.conforms(to: .image) ?? true
-                let name = "IMG_\(Int(Date().timeIntervalSince1970) % 100000).\(ext)"
-                await enqueueUpload(data: data, filename: name, mime: mime, isImage: isImage)
-            } catch {
-                uploadAlert = "读取相册文件失败：\(error.localizedDescription)"
-            }
+    private func presentAfterMenuDismiss(_ action: @escaping @MainActor () -> Void) {
+        focused.wrappedValue = false
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            action()
         }
     }
 
@@ -460,6 +481,168 @@ struct InputBar: View {
                 uploads[idx].state = .failed(error.localizedDescription)
             }
             uploadAlert = "上传「\(filename)」失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - 原生相册选择器（PHPickerViewController，规避 SwiftUI .photosPicker 在 Menu/safeAreaInset 下无响应）
+
+private struct PickedMediaItem: Sendable {
+    let data: Data
+    let filename: String
+    let mime: String
+    let isImage: Bool
+}
+
+private struct SystemPhotoPicker: UIViewControllerRepresentable {
+    var maxSelectionCount: Int = 5
+    let onPick: ([PickedMediaItem]) -> Void
+    let onError: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.selectionLimit = maxSelectionCount
+        config.filter = .any(of: [.images, .videos])
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let parent: SystemPhotoPicker
+
+        init(parent: SystemPhotoPicker) {
+            self.parent = parent
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            parent.dismiss()
+            guard !results.isEmpty else { return }
+
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var collected: [PickedMediaItem] = []
+            var firstError: String?
+
+            for (idx, res) in results.enumerated() {
+                let provider = res.itemProvider
+                let targetType: UTType
+                if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+                    targetType = .movie
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                    targetType = .image
+                } else if let first = provider.registeredTypeIdentifiers.first, let ut = UTType(first) {
+                    targetType = ut
+                } else {
+                    continue
+                }
+
+                group.enter()
+                provider.loadFileRepresentation(forTypeIdentifier: targetType.identifier) { url, err in
+                    defer { group.leave() }
+                    if let err {
+                        lock.lock()
+                        if firstError == nil { firstError = "读取相册文件失败：\(err.localizedDescription)" }
+                        lock.unlock()
+                        return
+                    }
+                    guard let url else { return }
+                    do {
+                        var data = try Data(contentsOf: url)
+                        var ext = url.pathExtension.lowercased()
+                        if ext.isEmpty {
+                            ext = targetType.preferredFilenameExtension ?? (targetType.conforms(to: .movie) ? "mov" : "jpg")
+                        }
+                        let ut = UTType(filenameExtension: ext) ?? targetType
+                        let isImage = ut.conforms(to: .image)
+                        var mime = ut.preferredMIMEType ?? (isImage ? "image/jpeg" : "video/quicktime")
+                        var filename = url.lastPathComponent
+                        if filename.isEmpty {
+                            filename = "Media_\(Int(Date().timeIntervalSince1970) % 100000)_\(idx).\(ext)"
+                        }
+
+                        // 将 iPhone HEIC/HEIF 自动转为通用 JPEG，确保多模态视觉模型 100% 可读
+                        if isImage && !["jpg", "jpeg", "png", "gif", "webp"].contains(ext),
+                           let uiImg = UIImage(data: data),
+                           let jpg = uiImg.jpegData(compressionQuality: 0.88) {
+                            data = jpg
+                            ext = "jpg"
+                            mime = "image/jpeg"
+                            let stem = (filename as NSString).deletingPathExtension
+                            filename = "\(stem.isEmpty ? "IMG_\(idx)" : stem).jpg"
+                        }
+
+                        lock.lock()
+                        collected.append(PickedMediaItem(data: data, filename: filename, mime: mime, isImage: isImage))
+                        lock.unlock()
+                    } catch {
+                        lock.lock()
+                        if firstError == nil { firstError = "读取相册文件失败：\(error.localizedDescription)" }
+                        lock.unlock()
+                    }
+                }
+            }
+
+            group.notify(queue: .main) {
+                if !collected.isEmpty {
+                    self.parent.onPick(collected)
+                }
+                if let err = firstError {
+                    self.parent.onError(err)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 原生相机拍照（UIImagePickerController）
+
+private struct CameraPicker: UIViewControllerRepresentable {
+    let onCapture: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let parent: CameraPicker
+
+        init(parent: CameraPicker) {
+            self.parent = parent
+        }
+
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            let image = (info[.editedImage] ?? info[.originalImage]) as? UIImage
+            parent.dismiss()
+            if let image {
+                parent.onCapture(image)
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.dismiss()
         }
     }
 }
