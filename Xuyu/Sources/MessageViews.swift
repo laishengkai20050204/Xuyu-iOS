@@ -351,7 +351,7 @@ enum ToolStyle {
         case "read": return "读文件"
         case "write": return "写文件"
         case "edit", "multiedit": return "改文件"
-        case "websearch", "web_search": return "搜索网页"
+        case "websearch", "web_search": return "web_search"
         case "webfetch": return "打开网页"
         case "grep", "glob": return "查找"
         case "todowrite": return "待办清单"
