@@ -570,6 +570,7 @@ class ClaudeSDKAgent(AgentEngine):
         @tool(
             "emit_artifact",
             "向用户的 iPhone 手机端直接交付一个文件产物（图片、图表 PNG/JPG、SVG、Excel、PDF、Word、单文件交互式 HTML、音视频、压缩包等）。"
+            "注意：HTML 与 SVG 工件必须同时完整支持浅色与深色双主题（跟随软件外观自动切换，禁止写死纯白背景或单主题文字色）。"
             "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；"
             "kind 可留空自动识别（image/svg/html/pdf/audio/video/file）；"
             "mode 可留空（html 默认 synced 双向状态同步；需要用户操作后点提交唤醒下一轮可填 prompt）。",
@@ -899,6 +900,10 @@ class ClaudeSDKAgent(AgentEngine):
         lines.extend([
             "双向 Artifact 与交互提问规范：",
             "  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 mcp__xuyu__emit_artifact。",
+            "  - 【硬性规则·工件浅色/深色双主题适配】凡是生成 HTML、SVG 或代码块内可视化工件，必须同时完整适配浅色与深色两套模式，严禁写死纯白背景（#fff）或仅在浅色下可见的深色文字/边框！",
+            "      * App 渲染工件时会严格跟随软件当前的浅色/深色外观，自动设置 prefers-color-scheme、html[data-theme=\"light\"|\"dark\"]、html.dark、window.xuyu.theme（并支持 window.xuyu.onThemeChange(fn) 实时切换回调）；",
+            "      * App 已预注入与絮语暖纸风格一致的 CSS 变量：--xuyu-bg、--xuyu-surface、--xuyu-surface-subtle、--xuyu-ink、--xuyu-secondary-ink、--xuyu-tertiary-ink、--xuyu-border、--xuyu-accent、--xuyu-accent-soft；",
+            "      * 编写 HTML/SVG 时必须声明 <meta name=\"color-scheme\" content=\"light dark\">，优先直接使用上述 --xuyu-* CSS 变量，并对自定义配色同时用 @media (prefers-color-scheme: dark) 与 html[data-theme=\"dark\"] 双重覆盖；若使用 Canvas/Chart.js/ECharts 等脚本绘图，必须读取 window.xuyu.theme 并注册 window.xuyu.onThemeChange(theme => ...) 动态重绘。",
             "  - 编写交互式 HTML 页面时，App 会自动注入 window.xuyu 桥接对象，并自动监听页面内带 name/id/data-xuyu-key 的表单控件变更实时同步到服务器：",
             "      * window.xuyu.state：服务器上保存的最新状态对象（页面重开自动恢复并回填表单）；",
             "      * window.xuyu.setState(obj)：自定义状态变更时调用，350ms 防抖静默同步到服务器，下一轮你能直接看到；",

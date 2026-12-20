@@ -77,6 +77,31 @@ enum ThinkingEffort: String, CaseIterable, Identifiable {
     }
 }
 
+/// 软件外观模式（控制整个 App 与 HTML/SVG 工件的浅色/深色渲染）
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 struct APIConfig {
     var baseURL: String
     var apiKey: String          // 登录令牌 / 访问码
@@ -127,6 +152,7 @@ final class SettingsStore {
         static let temperature = "settings.temperature"
         static let models = "settings.modelInfos"
         static let effort = "settings.effort"
+        static let appearance = "settings.appearance"
         static let currentUser = "settings.currentUser"
     }
 
@@ -138,6 +164,7 @@ final class SettingsStore {
     var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
     var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
     var effort: String { didSet { defaults.set(effort, forKey: Key.effort) } }
+    var appearance: String { didSet { defaults.set(appearance, forKey: Key.appearance) } }
     var currentUser: UserProfile? {
         didSet {
             if Demo.isOn { return }
@@ -182,6 +209,7 @@ final class SettingsStore {
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
         effort = defaults.string(forKey: Key.effort) ?? ThinkingEffort.high.rawValue
+        appearance = defaults.string(forKey: Key.appearance) ?? AppearanceMode.system.rawValue
         if let data = defaults.data(forKey: Key.currentUser),
            let u = try? JSONDecoder().decode(UserProfile.self, from: data) {
             currentUser = u
@@ -213,6 +241,11 @@ final class SettingsStore {
     var thinkingEffort: ThinkingEffort {
         get { ThinkingEffort(rawValue: effort) ?? .high }
         set { effort = newValue.rawValue }
+    }
+
+    var appearanceMode: AppearanceMode {
+        get { AppearanceMode(rawValue: appearance) ?? .system }
+        set { appearance = newValue.rawValue }
     }
 
     func applyLogin(token: String, user: UserProfile) {

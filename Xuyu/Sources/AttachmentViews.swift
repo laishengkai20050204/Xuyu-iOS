@@ -1029,6 +1029,7 @@ struct HTMLPreviewSheet: View {
                     dismiss()
                 }
             )
+            .background(Theme.background)
             .ignoresSafeArea(edges: .bottom)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -1072,14 +1073,23 @@ struct InlineWebPreviewSheet: View {
         <html>
         <head>
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
+        <meta name="color-scheme" content="light dark">
         <style>
           html, body {
             margin: 0; padding: 16px; min-height: 100vh; box-sizing: border-box;
             display: flex; align-items: center; justify-content: center;
-            background: #FAF9F5;
+            background: var(--xuyu-bg, #FAF9F5);
+            color: var(--xuyu-ink, #191816);
           }
           @media (prefers-color-scheme: dark) {
-            html, body { background: #262624; }
+            html:not([data-theme="light"]), html:not([data-theme="light"]) body {
+              background: var(--xuyu-bg, #262624);
+              color: var(--xuyu-ink, #EDEBE6);
+            }
+          }
+          html[data-theme="dark"], html[data-theme="dark"] body {
+            background: var(--xuyu-bg, #262624);
+            color: var(--xuyu-ink, #EDEBE6);
           }
           svg { max-width: 100%; height: auto; display: block; }
         </style>
@@ -1098,6 +1108,7 @@ struct InlineWebPreviewSheet: View {
                 onStateChange: { _ in },
                 onSubmit: { _, _ in }
             )
+            .background(Theme.background)
             .ignoresSafeArea(edges: .bottom)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -1125,8 +1136,13 @@ private struct LocalWebContentView: UIViewRepresentable {
     let onStateChange: ([String: JSONValue]) -> Void
     let onSubmit: ([String: JSONValue], String?) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var themeName: String { colorScheme == .dark ? "dark" : "light" }
+    private var uiStyle: UIUserInterfaceStyle { colorScheme == .dark ? .dark : .light }
+
     func makeCoordinator() -> Coordinator {
-        Coordinator(onStateChange: onStateChange, onSubmit: onSubmit)
+        Coordinator(initialTheme: themeName, onStateChange: onStateChange, onSubmit: onSubmit)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1134,6 +1150,99 @@ private struct LocalWebContentView: UIViewRepresentable {
         cfg.allowsInlineMediaPlayback = true
         let ucc = WKUserContentController()
 
+        // 1. 全量注入絮语浅色/深色主题桥接（同步软件外观、CSS 变量、data-theme 与 window.xuyu.theme）
+        let themeJS = """
+        (function() {
+          var currentTheme = \(Self.jsString(themeName));
+          var themeListeners = [];
+
+          function ensureThemeBase() {
+            var root = document.documentElement;
+            if (!root) return;
+            var host = document.head || root;
+            if (!document.querySelector('meta[name="color-scheme"]')) {
+              var m = document.createElement('meta');
+              m.name = 'color-scheme';
+              m.content = 'light dark';
+              host.appendChild(m);
+            }
+            if (!document.getElementById('xuyu-theme-base')) {
+              var st = document.createElement('style');
+              st.id = 'xuyu-theme-base';
+              st.textContent = [
+                ':root, html[data-theme="light"] {',
+                '  color-scheme: light;',
+                '  --xuyu-bg: #FAF9F5;',
+                '  --xuyu-surface: #FFFFFF;',
+                '  --xuyu-surface-subtle: #F0EEE6;',
+                '  --xuyu-ink: #191816;',
+                '  --xuyu-secondary-ink: #6B6964;',
+                '  --xuyu-tertiary-ink: #9C9992;',
+                '  --xuyu-border: rgba(0, 0, 0, 0.09);',
+                '  --xuyu-accent: #D97757;',
+                '  --xuyu-accent-soft: #F7EAE4;',
+                '}',
+                'html[data-theme="dark"] {',
+                '  color-scheme: dark;',
+                '  --xuyu-bg: #262624;',
+                '  --xuyu-surface: #30302E;',
+                '  --xuyu-surface-subtle: #2D2D2B;',
+                '  --xuyu-ink: #EDEBE6;',
+                '  --xuyu-secondary-ink: #A6A39C;',
+                '  --xuyu-tertiary-ink: #777570;',
+                '  --xuyu-border: rgba(255, 255, 255, 0.11);',
+                '  --xuyu-accent: #D97757;',
+                '  --xuyu-accent-soft: #48342D;',
+                '}',
+                ':where(html, body) {',
+                '  background-color: var(--xuyu-bg);',
+                '  color: var(--xuyu-ink);',
+                '}'
+              ].join('\\n');
+              host.insertBefore(st, host.firstChild);
+            }
+          }
+
+          function applyTheme(next) {
+            var t = (next === 'dark') ? 'dark' : 'light';
+            var changed = (currentTheme !== t);
+            currentTheme = t;
+            ensureThemeBase();
+            var root = document.documentElement;
+            if (root) {
+              root.setAttribute('data-theme', t);
+              root.style.colorScheme = t;
+              root.classList.toggle('dark', t === 'dark');
+              root.classList.toggle('light', t === 'light');
+            }
+            if (window.xuyu) {
+              window.xuyu.theme = t;
+            }
+            if (changed) {
+              for (var i = 0; i < themeListeners.length; i++) {
+                try { themeListeners[i](t); } catch (e) {}
+              }
+              try {
+                window.dispatchEvent(new CustomEvent('xuyu:themechange', { detail: { theme: t } }));
+              } catch (e) {}
+            }
+          }
+
+          window.xuyu = Object.assign(window.xuyu || {}, {
+            theme: currentTheme,
+            onThemeChange: function(fn) {
+              if (typeof fn === 'function') themeListeners.push(fn);
+            }
+          });
+          window.__xuyuApplyTheme = applyTheme;
+
+          applyTheme(currentTheme);
+          document.addEventListener('DOMContentLoaded', function() { applyTheme(currentTheme); }, { once: true });
+        })();
+        """
+        ucc.addUserScript(WKUserScript(source: themeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+
+        // 2. 双向状态 Artifact 桥接与自动 DOM 采集（仅带 artifact 元数据时启用）
         if let art = artifact {
             ucc.add(WeakScriptMessageHandler(target: context.coordinator), name: "xuyuBridge")
             let initJSON = JSONValue.encodeDictToJSONString(art.state ?? [:])
@@ -1151,7 +1260,7 @@ private struct LocalWebContentView: UIViewRepresentable {
                 } catch (e) {}
               }
 
-              window.xuyu = {
+              window.xuyu = Object.assign(window.xuyu || {}, {
                 artifactId: \(Self.jsString(art.id)),
                 mode: \(Self.jsString(mode)),
                 status: \(Self.jsString(status)),
@@ -1181,7 +1290,7 @@ private struct LocalWebContentView: UIViewRepresentable {
                 onStateChange: function(fn) {
                   if (typeof fn === 'function') this._listeners.push(fn);
                 }
-              };
+              });
 
               function fieldKey(el) {
                 if (!el || !el.tagName) return null;
@@ -1275,8 +1384,12 @@ private struct LocalWebContentView: UIViewRepresentable {
         cfg.userContentController = ucc
 
         let web = WKWebView(frame: .zero, configuration: cfg)
+        web.navigationDelegate = context.coordinator
+        web.overrideUserInterfaceStyle = uiStyle
         web.isOpaque = false
-        web.backgroundColor = .clear
+        let bg = UIColor(Theme.background)
+        web.backgroundColor = bg
+        web.scrollView.backgroundColor = bg
         if let html = inlineHTML {
             web.loadHTMLString(html, baseURL: fileURL?.deletingLastPathComponent())
         } else if let url = fileURL {
@@ -1288,6 +1401,14 @@ private struct LocalWebContentView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.onStateChange = onStateChange
         context.coordinator.onSubmit = onSubmit
+        uiView.overrideUserInterfaceStyle = uiStyle
+        let bg = UIColor(Theme.background)
+        uiView.backgroundColor = bg
+        uiView.scrollView.backgroundColor = bg
+        if context.coordinator.lastTheme != themeName {
+            context.coordinator.lastTheme = themeName
+            uiView.evaluateJavaScript("window.__xuyuApplyTheme && window.__xuyuApplyTheme('\(themeName)');", completionHandler: nil)
+        }
     }
 
     private static func jsString(_ s: String) -> String {
@@ -1298,14 +1419,21 @@ private struct LocalWebContentView: UIViewRepresentable {
         return "\"\(escaped)\""
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        var lastTheme: String
         var onStateChange: ([String: JSONValue]) -> Void
         var onSubmit: ([String: JSONValue], String?) -> Void
 
-        init(onStateChange: @escaping ([String: JSONValue]) -> Void,
+        init(initialTheme: String,
+             onStateChange: @escaping ([String: JSONValue]) -> Void,
              onSubmit: @escaping ([String: JSONValue], String?) -> Void) {
+            self.lastTheme = initialTheme
             self.onStateChange = onStateChange
             self.onSubmit = onSubmit
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript("window.__xuyuApplyTheme && window.__xuyuApplyTheme('\(lastTheme)');", completionHandler: nil)
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

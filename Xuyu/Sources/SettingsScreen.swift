@@ -133,8 +133,15 @@ struct SettingsScreen: View {
                     }
                 }
 
-                // 对话偏好
+                // 对话与外观偏好
                 Section {
+                    Picker("外观模式", selection: $settings.appearance) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .listRowBackground(Theme.surface)
+
                     Picker("默认思考强度", selection: $settings.effort) {
                         ForEach(ThinkingEffort.allCases) { level in
                             Text(level.label).tag(level.rawValue)
