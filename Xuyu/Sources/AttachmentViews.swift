@@ -531,10 +531,12 @@ struct InteractiveFormCardView: View {
     @State private var customText: [String: String] = [:]
     @State private var customSelected: Set<String> = []
     @State private var initialized = false
+    @State private var isSeeding = false
 
     private var fields: [FormField] { card.fields ?? [] }
     private var isSubmitted: Bool { card.isSubmitted }
     private var isSubmitting: Bool { store.submittingArtifacts.contains(card.id) }
+    private var isDraftSynced: Bool { store.syncedArtifacts.contains(card.id) }
 
     private var canSubmit: Bool {
         guard !isSubmitted && !isSubmitting else { return false }
@@ -561,6 +563,16 @@ struct InteractiveFormCardView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                 Spacer()
+                if !isSubmitted && isDraftSynced {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.icloud")
+                            .font(.system(size: 11))
+                        Text("已同步")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.tertiaryInk)
+                    .transition(.opacity)
+                }
                 Text(isSubmitted ? "已提交" : "待确认")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isSubmitted ? Theme.secondaryInk : Theme.accent)
@@ -623,19 +635,38 @@ struct InteractiveFormCardView: View {
                 seedInitialValues()
             }
         }
+        .onChange(of: values) { _, _ in syncDraftIfNeeded() }
+        .onChange(of: customText) { _, _ in syncDraftIfNeeded() }
+        .onChange(of: customSelected) { _, _ in syncDraftIfNeeded() }
     }
 
     private func seedInitialValues() {
         guard !initialized else { return }
-        initialized = true
+        isSeeding = true
+        defer {
+            initialized = true
+            isSeeding = false
+        }
         var initMap: [String: JSONValue] = [:]
         for f in fields {
             if let existing = card.state?[f.id] {
-                initMap[f.id] = existing
                 if f.type == "single_choice", let s = existing.stringValue,
                    let opts = f.options, !opts.contains(s), !s.isEmpty {
+                    initMap[f.id] = existing
                     customSelected.insert(f.id)
                     customText[f.id] = s
+                } else if f.type == "multi_choice", let arr = existing.arrayValue {
+                    let strs = arr.compactMap(\.stringValue)
+                    let opts = Set(f.options ?? [])
+                    let known = strs.filter { opts.contains($0) }
+                    let extras = strs.filter { !opts.contains($0) && !$0.isEmpty }
+                    initMap[f.id] = .array(known.map { .string($0) })
+                    if !extras.isEmpty {
+                        customSelected.insert(f.id)
+                        customText[f.id] = extras.joined(separator: "、")
+                    }
+                } else {
+                    initMap[f.id] = existing
                 }
             } else if let def = f.defaultValue {
                 initMap[f.id] = def
@@ -648,6 +679,22 @@ struct InteractiveFormCardView: View {
             }
         }
         values = initMap
+    }
+
+    private func currentDraftState() -> [String: JSONValue] {
+        var out: [String: JSONValue] = [:]
+        for f in fields {
+            let val = resolvedValue(for: f)
+            if val != .null {
+                out[f.id] = val
+            }
+        }
+        return out
+    }
+
+    private func syncDraftIfNeeded() {
+        guard initialized && !isSeeding && !isSubmitted && !isSubmitting else { return }
+        store.syncArtifactState(artifactID: card.id, state: currentDraftState(), config: settings.config)
     }
 
     private func resolvedValue(for f: FormField) -> JSONValue {
@@ -1095,30 +1142,38 @@ private struct LocalWebContentView: UIViewRepresentable {
             let js = """
             (function() {
               var initialState = \(initJSON);
+              var lastManualAt = 0;
+              var autoTimer = null;
+
+              function postState(st) {
+                try {
+                  window.webkit.messageHandlers.xuyuBridge.postMessage({ type: 'setState', state: st });
+                } catch (e) {}
+              }
+
               window.xuyu = {
                 artifactId: \(Self.jsString(art.id)),
                 mode: \(Self.jsString(mode)),
                 status: \(Self.jsString(status)),
-                state: initialState,
+                state: (initialState && typeof initialState === 'object' && !Array.isArray(initialState)) ? Object.assign({}, initialState) : {},
                 _listeners: [],
                 setState: function(next) {
                   if (!next || typeof next !== 'object' || Array.isArray(next)) return;
-                  this.state = next;
-                  try {
-                    window.webkit.messageHandlers.xuyuBridge.postMessage({ type: 'setState', state: next });
-                  } catch (e) {}
+                  lastManualAt = Date.now();
+                  this.state = Object.assign({}, next);
+                  postState(this.state);
                   for (var i = 0; i < this._listeners.length; i++) {
-                    try { this._listeners[i](next); } catch (e) {}
+                    try { this._listeners[i](this.state); } catch (e) {}
                   }
                 },
                 submit: function(payload, summary) {
                   var data = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload : this.state;
-                  this.state = data;
+                  this.state = Object.assign({}, data);
                   this.status = 'submitted';
                   try {
                     window.webkit.messageHandlers.xuyuBridge.postMessage({
                       type: 'submit',
-                      state: data,
+                      state: this.state,
                       summary: (typeof summary === 'string') ? summary : ''
                     });
                   } catch (e) {}
@@ -1127,6 +1182,92 @@ private struct LocalWebContentView: UIViewRepresentable {
                   if (typeof fn === 'function') this._listeners.push(fn);
                 }
               };
+
+              function fieldKey(el) {
+                if (!el || !el.tagName) return null;
+                var tag = el.tagName.toLowerCase();
+                if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return null;
+                if (el.type === 'password' || el.type === 'file' || el.type === 'submit' || el.type === 'button') return null;
+                return el.getAttribute('data-xuyu-key') || el.name || el.id || null;
+              }
+
+              function readControlValue(el) {
+                var tag = el.tagName.toLowerCase();
+                if (tag === 'select') {
+                  if (el.multiple) {
+                    return Array.prototype.slice.call(el.selectedOptions || []).map(function(o) { return o.value; });
+                  }
+                  return el.value;
+                }
+                if (el.type === 'checkbox') {
+                  if (el.name) {
+                    var peers = document.querySelectorAll('input[type="checkbox"][name="' + CSS.escape(el.name) + '"]');
+                    if (peers.length > 1) {
+                      return Array.prototype.slice.call(peers).filter(function(p) { return p.checked; }).map(function(p) { return p.value || 'on'; });
+                    }
+                  }
+                  return !!el.checked;
+                }
+                if (el.type === 'radio') {
+                  return el.checked ? el.value : undefined;
+                }
+                if (el.type === 'range' || el.type === 'number') {
+                  var num = Number(el.value);
+                  return isNaN(num) ? el.value : num;
+                }
+                return el.value;
+              }
+
+              function hydrateDOM() {
+                var st = window.xuyu.state || {};
+                var keys = Object.keys(st);
+                if (!keys.length) return;
+                var controls = document.querySelectorAll('input, textarea, select');
+                for (var i = 0; i < controls.length; i++) {
+                  var el = controls[i];
+                  var k = fieldKey(el);
+                  if (!k || !(k in st)) continue;
+                  var val = st[k];
+                  var tag = el.tagName.toLowerCase();
+                  try {
+                    if (el.type === 'checkbox') {
+                      if (Array.isArray(val)) {
+                        el.checked = val.indexOf(el.value) !== -1;
+                      } else {
+                        el.checked = !!val;
+                      }
+                    } else if (el.type === 'radio') {
+                      el.checked = (String(el.value) === String(val));
+                    } else if (tag === 'select' && el.multiple && Array.isArray(val)) {
+                      for (var j = 0; j < el.options.length; j++) {
+                        el.options[j].selected = val.indexOf(el.options[j].value) !== -1;
+                      }
+                    } else if (val !== null && val !== undefined) {
+                      el.value = String(val);
+                    }
+                  } catch (e) {}
+                }
+              }
+
+              function onAutoChange(ev) {
+                var el = ev.target;
+                var k = fieldKey(el);
+                if (!k) return;
+                var val = readControlValue(el);
+                if (val === undefined) return;
+                if (autoTimer) clearTimeout(autoTimer);
+                autoTimer = setTimeout(function() {
+                  if (Date.now() - lastManualAt < 120) return;
+                  var next = Object.assign({}, window.xuyu.state || {});
+                  next[k] = val;
+                  window.xuyu.state = next;
+                  postState(next);
+                }, 220);
+              }
+
+              document.addEventListener('DOMContentLoaded', hydrateDOM, { once: true });
+              document.addEventListener('input', onAutoChange, true);
+              document.addEventListener('change', onAutoChange, true);
             })();
             """
             ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))

@@ -107,6 +107,10 @@ private struct SendDTO: Decodable {
     let user_message: MessageDTO
     let assistant_message: MessageDTO
 }
+private struct ArtifactSubmitDTO: Decodable {
+    let conversation: ConversationDTO
+    let assistant_message: MessageDTO
+}
 private struct UploadDTO: Decodable {
     let file: FileAttachment
 }
@@ -355,9 +359,9 @@ enum BackendAPI {
         return try await call("PATCH", "/artifacts/\(artifactID)/state", config: config, body: body, as: ArtifactStateResp.self).state_rev
     }
 
-    /// 提交提问表单或交互式 HTML 结果，后端自动锁定状态并续跑会话
+    /// 提交提问表单或交互式 HTML 结果，后端静默落库并直接唤醒智能体续跑（不产生多余用户气泡）
     static func submitArtifact(artifactID: String, state: [String: JSONValue], summary: String?, config: APIConfig)
-        async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
+        async throws -> (conversation: Conversation, assistant: ChatMessage) {
         let body = try JSONEncoder().encode(ArtifactSubmitBody(
             state: state,
             summary: summary,
@@ -365,8 +369,8 @@ enum BackendAPI {
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             effort: config.effort
         ))
-        let d = try await call("POST", "/artifacts/\(artifactID)/submit", config: config, body: body, as: SendDTO.self)
-        return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
+        let d = try await call("POST", "/artifacts/\(artifactID)/submit", config: config, body: body, as: ArtifactSubmitDTO.self)
+        return (Conversation(d.conversation), d.assistant_message.message)
     }
 
     static func uploadFile(data: Data, filename: String, mime: String, conversationID: String?, config: APIConfig) async throws -> FileAttachment {

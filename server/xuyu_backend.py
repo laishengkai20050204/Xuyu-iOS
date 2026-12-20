@@ -810,7 +810,10 @@ class UserStore:
             "AND content != '' ORDER BY ord",
             (conv_id, ord_),
         )
-        return [{"role": r["role"], "content": r["content"]} for r in rows]
+        return [
+            {"role": "user" if r["role"] == "artifact_event" else r["role"], "content": r["content"]}
+            for r in rows
+        ]
 
     async def dispatch_run(self, run_id: str):
         run = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
@@ -1252,11 +1255,61 @@ class UserStore:
             "run_id": run_id,
         }
 
+    def create_artifact_resume(self, conv_id: str, art_row: dict, state: dict, summary: str,
+                               model: str, system: str = "", effort: str = ""):
+        """静默唤醒智能体续跑：不生成可见用户气泡，将提交事件记为隐藏记录供历史重建，并通过 artifact_updates 传递完整状态。"""
+        now = time.time()
+        event_msg_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        title = art_row.get("title") or "交互工件"
+        event_text = format_artifact_submission(art_row, state, summary)
+        trigger_text = (
+            f"我已完成交互工件「{title}」的操作并确认提交，请直接根据上方同步的最新工件状态继续处理（无需复述原始 JSON）。"
+        )
+        if summary:
+            trigger_text += f"\n补充说明：{summary}"
+
+        with self.lock:
+            conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
+            if not conv:
+                return 404, {"error": {"message": "对话不存在。"}}
+            self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+            busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
+            status = "queued" if busy else "running"
+            progress_init = "排队中，等待上一条完成…" if busy else "正在继续处理…"
+            n = self.q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,))["n"]
+            # 隐藏事件消息：不向客户端展示，但在底层会话过期需用 SQLite 重建历史时保留完整上下文
+            self.db.execute(
+                "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (event_msg_id, conv_id, n + 1, "artifact_event", event_text, "done", model, None, now),
+            )
+            self.db.execute(
+                "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now),
+            )
+            self.db.execute(
+                "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, system, "[]", progress_init, effort),
+            )
+            conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
+            asst_m = self.q1("SELECT * FROM messages WHERE id=?", (asst_id,))
+
+        if status == "running":
+            submit_coro(self.dispatch_run(run_id))
+
+        return 200, {
+            "conversation": conv,
+            "assistant_message": self.message_out(asst_m),
+            "run_id": run_id,
+        }
+
     def list_conversations(self):
         rows = self.q(
             """SELECT c.*,
                (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
-               (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
+               (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role != 'artifact_event' AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
                FROM conversations c ORDER BY updated_at DESC LIMIT 500"""
         )
         for r in rows:
@@ -1268,7 +1321,7 @@ class UserStore:
         conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         if not conv:
             return None
-        msgs = self.q("SELECT * FROM messages WHERE conv_id=? ORDER BY ord", (conv_id,))
+        msgs = self.q("SELECT * FROM messages WHERE conv_id=? AND role != 'artifact_event' ORDER BY ord", (conv_id,))
         return {"conversation": conv, "messages": [self.message_out(m) for m in msgs]}
 
     def delete_conversation(self, conv_id: str):
@@ -1412,16 +1465,11 @@ async def watch_active_runs():
 def format_artifact_submission(art_row: dict, state: dict, custom_summary: str) -> str:
     title = art_row.get("title") or "交互提交"
     if custom_summary:
-        body = custom_summary.strip()
-        if state:
-            raw_json = json.dumps(state, ensure_ascii=False)
-            if len(raw_json) <= 1500:
-                return f"{body}\n\n（来源：{title}，数据：`{raw_json}`）"
-        return body
+        return f"[交互工件提交 · {title}]\n{custom_summary.strip()}"
 
     spec = _loads_json(art_row.get("spec_json"), {})
     fields = spec.get("fields") if isinstance(spec, dict) else None
-    lines = [f"【{title}】"]
+    lines = [f"[交互工件提交 · {title}]"]
     if isinstance(fields, list) and fields:
         for f in fields:
             fid = f.get("id")
@@ -1655,19 +1703,23 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         new_rev = int(row.get("state_rev") or 1) + 1
         new_status = "submitted" if row["mode"] == "prompt" else row["status"]
+        # 故意保持 seen_rev < new_rev，让紧随其后的 dispatch_run 通过 artifact_updates 把最新状态静默喂给智能体
+        prev_seen = min(int(row.get("seen_rev") or 1), new_rev - 1)
         with st.lock:
             st.db.execute(
                 "UPDATE artifacts SET state_json=?, state_rev=?, seen_rev=?, status=?, updated_at=? WHERE id=?",
-                (json.dumps(state, ensure_ascii=False), new_rev, new_rev, new_status, now, artifact_id),
+                (json.dumps(state, ensure_ascii=False), new_rev, prev_seen, new_status, now, artifact_id),
             )
 
-        submit_text = format_artifact_submission(row, state, summary)
-        code, resp = st.create_message(row["conv_id"], {
-            "text": submit_text,
-            "model": model,
-            "system": str(body.get("system") or ""),
-            "effort": str(body.get("effort") or ""),
-        })
+        code, resp = st.create_artifact_resume(
+            conv_id=row["conv_id"],
+            art_row=row,
+            state=state,
+            summary=summary,
+            model=model,
+            system=str(body.get("system") or ""),
+            effort=str(body.get("effort") or "").strip().lower(),
+        )
         if code == 200:
             resp["artifact"] = {
                 "id": artifact_id,
