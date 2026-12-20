@@ -87,12 +87,12 @@ struct AdaptiveGlassContainer<Content: View>: View {
 }
 
 extension View {
-    /// 液态玻璃圆角容器（用于底部输入栏、抽屉设置入口等；非交互表面，绝不拦截子控件点击）
+    /// 液态玻璃圆角容器（用于底部一体化输入栏、登录输入框、抽屉设置入口等；严禁再在内部嵌套 .glass 控件）
     @ViewBuilder
-    func liquidGlassCard(cornerRadius: CGFloat = 26, focused: Bool = false) -> some View {
+    func liquidGlassCard(cornerRadius: CGFloat = 26, focused: Bool = false, interactive: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
             self.glassEffect(
-                .regular,
+                interactive ? .regular.interactive() : .regular,
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
         } else {

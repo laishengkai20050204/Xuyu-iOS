@@ -52,7 +52,7 @@ SEARCH_FALLBACK_MODEL = os.getenv("XUYU_SEARCH_FALLBACK_MODEL", "gemini-3.5-flas
 HISTORY_CHARS = 60000
 
 SAFE_DISALLOWED_TOOLS = [
-    "WebSearch", "Bash", "BashOutput", "KillShell",
+    "WebSearch", "AskUserQuestion", "Bash", "BashOutput", "KillShell",
     "Read", "Write", "Edit", "MultiEdit",
     "NotebookRead", "NotebookEdit",
     "Grep", "Glob", "Task", "Agent", "TodoWrite", "Skill",
@@ -904,7 +904,7 @@ class ClaudeSDKAgent(AgentEngine):
             "      * window.xuyu.setState(obj)：用户修改选项/滑块/笔记时调用，自动同步到服务器，下一轮你能直接看到；",
             "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，立刻带着结果唤醒你继续执行。",
             "  - 遇到核心指标或可勾选待办清单时，调用 mcp__xuyu__emit_card（checklist 的勾选状态会自动同步给你）。",
-            "  - 当需求不明确、有多种路线可选，或高危操作前需要用户拍板时，优先调用 mcp__xuyu__ask_user 弹出原生表单卡片，然后简短结束本轮，等待用户点选提交自动续跑。",
+            "  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 mcp__xuyu__ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑。",
             "  - 如需回查历史 Artifact 状态，可调用 mcp__xuyu__read_artifact_state。",
             "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
@@ -981,7 +981,7 @@ class ClaudeSDKAgent(AgentEngine):
         kwargs = dict(
             cwd=cwd,
             permission_mode="bypassPermissions",
-            disallowed_tools=SAFE_DISALLOWED_TOOLS if is_safe else ["WebSearch"],
+            disallowed_tools=SAFE_DISALLOWED_TOOLS if is_safe else ["WebSearch", "AskUserQuestion"],
             include_partial_messages=False,
             resume=sid,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},

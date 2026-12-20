@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// iOS 26 原生分体式液态玻璃输入栏：
-/// 外层 GlassEffectContainer 包裹三个平级兄弟（左 + 玻璃圆钮 | 中单层液态玻璃输入槽 | 右发送/语音玻璃圆钮），
-/// 彻底杜绝玻璃叠玻璃导致的手势拦截，同时支持剪贴板粘贴图片、任意文件上传、模型与思考档位快速切换。
+/// Claude iOS 风格一体化液态玻璃输入卡片（方案 A）：
+/// 整张宽幅单层 Liquid Glass 卡片（上排附件+多行输入，下排通透工具条：左 + / 模型 / 思考 ｜ 右 语音/陶土橘发送/停止），
+/// 内部控件均不叠加 .glass，既通透协调、重心均衡，又 100% 避免玻璃叠玻璃导致的点击失效。
 struct InputBar: View {
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
@@ -41,52 +41,47 @@ struct InputBar: View {
     }
 
     var body: some View {
-        AdaptiveGlassContainer(spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
-                // 1. 左侧：独立 iOS 26 液态玻璃「＋」圆钮
-                plusMenuButton
-
-                // 2. 中间：单层非交互液态玻璃输入槽（附件条 + 多行输入 + 模型与思考档位）
-                VStack(alignment: .leading, spacing: 4) {
-                    if !uploads.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(uploads) { item in
-                                    pendingChip(item)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.top, 10)
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. 待上传附件横滑条（仅在有附件时显示）
+            if !uploads.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(uploads) { item in
+                            pendingChip(item)
                         }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-
-                    TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息…", text: $text, axis: .vertical)
-                        .font(.system(size: 16))
-                        .foregroundStyle(Theme.ink)
-                        .tint(Theme.accent)
-                        .lineLimit(1...6)
-                        .focused(focused)
-                        .padding(.horizontal, 14)
-                        .padding(.top, uploads.isEmpty ? 11 : 5)
-                        .padding(.bottom, 2)
-                        .submitLabel(.return)
-
-                    HStack(spacing: 6) {
-                        modelPickerChip
-                        effortPickerChip
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .liquidGlassCard(cornerRadius: 24, focused: focused.wrappedValue)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
-                // 3. 右侧：独立 iOS 26 液态玻璃语音 / 发送 / 停止圆钮
+            // 2. 上排：干净的多行输入区
+            TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息…", text: $text, axis: .vertical)
+                .font(.system(size: 16.5))
+                .foregroundStyle(Theme.ink)
+                .tint(Theme.accent)
+                .lineLimit(1...6)
+                .focused(focused)
+                .padding(.horizontal, 16)
+                .padding(.top, uploads.isEmpty ? 13 : 6)
+                .padding(.bottom, 6)
+                .submitLabel(.return)
+
+            // 3. 下排：通透无底色工具条（左 + / 模型 / 思考 ｜ 右 语音 / 陶土橘发送 / 停止）
+            HStack(spacing: 6) {
+                plusMenuButton
+                modelPickerButton
+                effortPickerButton
+                Spacer(minLength: 4)
                 rightActionButton
             }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 9)
         }
+        .frame(maxWidth: .infinity)
+        .liquidGlassCard(cornerRadius: 26, focused: focused.wrappedValue, interactive: true)
         .animation(.snappy(duration: 0.24), value: canSend)
         .animation(.snappy(duration: 0.24), value: showStop)
         .animation(.snappy(duration: 0.24), value: uploads.count)
@@ -126,7 +121,7 @@ struct InputBar: View {
         }
     }
 
-    // MARK: 左侧液态玻璃「＋」菜单
+    // MARK: 工具条左侧：通透「＋」菜单
 
     private var plusMenuButton: some View {
         Menu {
@@ -175,76 +170,21 @@ struct InputBar: View {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(size: 16.5, weight: .medium))
                 .foregroundStyle(Theme.ink)
-                .frame(width: 24, height: 24)
+                .frame(width: 34, height: 34)
+                .contentShape(Circle())
         }
-        .liquidGlassButton(prominent: false, circle: true)
+        .buttonStyle(.plain)
         .accessibilityLabel("添加文件或快捷操作")
     }
 
-    // MARK: 右侧独立液态玻璃主按钮（语音 ↔ 陶土橘发送 ↔ 停止）
+    // MARK: 工具条左侧：通透模型与思考强度选择
 
-    @ViewBuilder
-    private var rightActionButton: some View {
-        if hasUploading {
-            Button {} label: {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Theme.accent)
-                    .frame(width: 24, height: 24)
-            }
-            .liquidGlassButton(prominent: false, circle: true)
-            .disabled(true)
-        } else if canSend {
-            Button {
-                triggerSend()
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 24, height: 24)
-            }
-            .liquidGlassButton(prominent: true, circle: true)
-            .accessibilityLabel("发送")
-        } else if showStop {
-            Button {
-                store.stop()
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 24, height: 24)
-            }
-            .liquidGlassButton(prominent: false, circle: true)
-            .accessibilityLabel("停止")
-        } else {
-            Button {
-                Haptics.tap()
-                if speech.isRecording {
-                    speech.stop()
-                } else {
-                    textBeforeSpeech = text
-                    speech.start()
-                }
-            } label: {
-                Image(systemName: speech.isRecording ? "waveform" : "mic")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(speech.isRecording ? .white : Theme.ink)
-                    .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
-                    .frame(width: 24, height: 24)
-            }
-            .liquidGlassButton(prominent: speech.isRecording, circle: true)
-            .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
-        }
-    }
-
-    // MARK: 输入槽内轻量模型与思考档位胶囊
-
-    private var modelPickerChip: some View {
+    private var modelPickerButton: some View {
         Menu {
             if settings.knownModels.isEmpty {
-                Text("到设置里填访问密码后自动读取")
+                Text("登录后在设置里刷新模型列表")
             }
             ForEach(settings.modelGroups, id: \.0) { group, items in
                 Section(group) {
@@ -265,25 +205,26 @@ struct InputBar: View {
             Divider()
             Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(modelShortName)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.secondaryInk)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(Theme.tertiaryInk)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Theme.surfaceSubtle.opacity(0.75), in: Capsule())
-            .frame(maxWidth: 145, alignment: .leading)
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .frame(maxWidth: 148, alignment: .leading)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
 
-    private var effortPickerChip: some View {
+    private var effortPickerButton: some View {
         let cur = settings.thinkingEffort
+        let isDeep = (cur == .high)
         return Menu {
             ForEach(ThinkingEffort.allCases) { level in
                 Button {
@@ -298,23 +239,79 @@ struct InputBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 3.5) {
                 Image(systemName: cur.icon)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(cur == .high ? Theme.accent : Theme.secondaryInk)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isDeep ? Theme.accent : Theme.secondaryInk)
                 Text(cur.label)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(cur == .high ? Theme.accent : Theme.secondaryInk)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isDeep ? Theme.accent : Theme.secondaryInk)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                (cur == .high ? Theme.accentSoft : Theme.surfaceSubtle).opacity(0.8),
-                in: Capsule()
-            )
+            .frame(height: 34)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("思考强度：\(cur.label)")
+    }
+
+    // MARK: 工具条右侧：语音 ↔ 陶土橘实心发送圆钮 ↔ 停止（无嵌套玻璃）
+
+    @ViewBuilder
+    private var rightActionButton: some View {
+        if hasUploading {
+            ProgressView()
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .frame(width: 34, height: 34)
+        } else if canSend {
+            Button {
+                triggerSend()
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent, in: Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("发送")
+        } else if showStop {
+            Button {
+                store.stop()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Theme.surface)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.ink, in: Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("停止")
+        } else {
+            Button {
+                Haptics.tap()
+                if speech.isRecording {
+                    speech.stop()
+                } else {
+                    textBeforeSpeech = text
+                    speech.start()
+                }
+            } label: {
+                Image(systemName: speech.isRecording ? "waveform" : "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(speech.isRecording ? .white : Theme.ink)
+                    .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        speech.isRecording ? Theme.accent : Color.clear,
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
+        }
     }
 
     // MARK: 发送与上传处理
@@ -399,7 +396,7 @@ struct InputBar: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.7)

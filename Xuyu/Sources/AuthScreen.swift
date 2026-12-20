@@ -79,135 +79,136 @@ struct AuthScreen: View {
                         .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     }
 
-                    // 登录卡片
-                    VStack(spacing: 16) {
-                        if !useAccessCode {
-                            Picker("模式", selection: $mode) {
-                                ForEach(Mode.allCases) { m in
-                                    Text(m.rawValue).tag(m)
+                    // 登录表单区（每个输入框独立液态玻璃槽，平级排列无玻璃嵌套）
+                    AdaptiveGlassContainer(spacing: 12) {
+                        VStack(spacing: 14) {
+                            if !useAccessCode {
+                                Picker("模式", selection: $mode) {
+                                    ForEach(Mode.allCases) { m in
+                                        Text(m.rawValue).tag(m)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .onChange(of: mode) { _, _ in
+                                    Haptics.selection()
+                                    errorMessage = nil
                                 }
                             }
-                            .pickerStyle(.segmented)
-                            .onChange(of: mode) { _, _ in
-                                Haptics.selection()
-                                errorMessage = nil
-                            }
-                        }
 
-                        if useAccessCode {
-                            VStack(spacing: 12) {
-                                inputField(
-                                    icon: "key.fill",
-                                    placeholder: "输入访问码（如 jrw5-…）",
-                                    text: $accessCodeDraft,
-                                    isSecure: !showPassword,
-                                    field: .token,
-                                    showEye: true
-                                )
+                            if useAccessCode {
+                                VStack(spacing: 12) {
+                                    inputField(
+                                        icon: "key.fill",
+                                        placeholder: "输入访问码（如 jrw5-…）",
+                                        text: $accessCodeDraft,
+                                        isSecure: !showPassword,
+                                        field: .token,
+                                        showEye: true
+                                    )
+                                }
+                            } else if mode == .login {
+                                VStack(spacing: 12) {
+                                    inputField(
+                                        icon: "person",
+                                        placeholder: "账号 / 用户名（如 admin）",
+                                        text: $username,
+                                        field: .username
+                                    )
+                                    inputField(
+                                        icon: "lock",
+                                        placeholder: "登录密码",
+                                        text: $password,
+                                        isSecure: !showPassword,
+                                        field: .password,
+                                        showEye: true
+                                    )
+                                }
+                            } else {
+                                VStack(spacing: 12) {
+                                    inputField(
+                                        icon: "ticket",
+                                        placeholder: "邀请码（向管理员获取）",
+                                        text: $inviteCode,
+                                        field: .invite
+                                    )
+                                    inputField(
+                                        icon: "person",
+                                        placeholder: "设置账号（2-32位字母/数字）",
+                                        text: $username,
+                                        field: .username
+                                    )
+                                    inputField(
+                                        icon: "face.smiling",
+                                        placeholder: "显示昵称（选填）",
+                                        text: $displayName,
+                                        field: .name,
+                                        autocap: true
+                                    )
+                                    inputField(
+                                        icon: "lock",
+                                        placeholder: "设置密码（至少 6 位）",
+                                        text: $password,
+                                        isSecure: !showPassword,
+                                        field: .password,
+                                        showEye: true
+                                    )
+                                    inputField(
+                                        icon: "lock.rotation",
+                                        placeholder: "再次输入密码",
+                                        text: $confirmPassword,
+                                        isSecure: !showPassword,
+                                        field: .confirm
+                                    )
+                                    if !confirmPassword.isEmpty && confirmPassword != password {
+                                        Text("两次输入的密码不一致")
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.leading, 6)
+                                    }
+                                }
                             }
-                        } else if mode == .login {
-                            VStack(spacing: 12) {
-                                inputField(
-                                    icon: "person",
-                                    placeholder: "账号 / 用户名（如 admin）",
-                                    text: $username,
-                                    field: .username
-                                )
-                                inputField(
-                                    icon: "lock",
-                                    placeholder: "登录密码",
-                                    text: $password,
-                                    isSecure: !showPassword,
-                                    field: .password,
-                                    showEye: true
-                                )
-                            }
-                        } else {
-                            VStack(spacing: 12) {
-                                inputField(
-                                    icon: "ticket",
-                                    placeholder: "邀请码（向管理员获取）",
-                                    text: $inviteCode,
-                                    field: .invite
-                                )
-                                inputField(
-                                    icon: "person",
-                                    placeholder: "设置账号（2-32位字母/数字）",
-                                    text: $username,
-                                    field: .username
-                                )
-                                inputField(
-                                    icon: "face.smiling",
-                                    placeholder: "显示昵称（选填）",
-                                    text: $displayName,
-                                    field: .name,
-                                    autocap: true
-                                )
-                                inputField(
-                                    icon: "lock",
-                                    placeholder: "设置密码（至少 6 位）",
-                                    text: $password,
-                                    isSecure: !showPassword,
-                                    field: .password,
-                                    showEye: true
-                                )
-                                inputField(
-                                    icon: "lock.rotation",
-                                    placeholder: "再次输入密码",
-                                    text: $confirmPassword,
-                                    isSecure: !showPassword,
-                                    field: .confirm
-                                )
-                                if !confirmPassword.isEmpty && confirmPassword != password {
-                                    Text("两次输入的密码不一致")
-                                        .font(.caption)
+
+                            if let errorMessage {
+                                HStack(alignment: .top, spacing: 7) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.footnote)
                                         .foregroundStyle(.red)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.leading, 4)
+                                        .padding(.top, 1)
+                                    Text(errorMessage)
+                                        .font(.footnote)
+                                        .foregroundStyle(.red)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 0)
                                 }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             }
-                        }
 
-                        if let errorMessage {
-                            HStack(alignment: .top, spacing: 7) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                                    .padding(.top, 1)
-                                Text(errorMessage)
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                                    .multilineTextAlignment(.leading)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        }
-
-                        Button {
-                            Task { await submit() }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if busy {
-                                    ProgressView().controlSize(.small).tint(.white)
+                            Button {
+                                Task { await submit() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if busy {
+                                        ProgressView().controlSize(.small).tint(.white)
+                                    }
+                                    Text(primaryButtonTitle)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
                                 }
-                                Text(primaryButtonTitle)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    canSubmit ? Theme.accent : Theme.tertiaryInk.opacity(0.42),
+                                    in: Capsule()
+                                )
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(
-                                canSubmit ? Theme.accent : Theme.tertiaryInk.opacity(0.42),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            )
+                            .buttonStyle(PressableStyle(scale: 0.98))
+                            .disabled(!canSubmit)
+                            .padding(.top, 4)
                         }
-                        .buttonStyle(PressableStyle(scale: 0.98))
-                        .disabled(!canSubmit)
                     }
-                    .padding(18)
-                    .liquidGlassCard(cornerRadius: 24)
 
                     // 底部辅助切换与服务器地址
                     VStack(spacing: 12) {
@@ -231,13 +232,9 @@ struct AuthScreen: View {
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .font(.footnote)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            .strokeBorder(Theme.hairline, lineWidth: 0.8)
-                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .liquidGlassCard(cornerRadius: 14, interactive: true)
                                 if settings.baseURL != SettingsStore.defaultServer {
                                     Button("恢复默认服务器地址") {
                                         settings.baseURL = SettingsStore.defaultServer
@@ -316,13 +313,9 @@ struct AuthScreen: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 12)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(focusedField == field ? Theme.accent.opacity(0.75) : Theme.hairline, lineWidth: 0.9)
-        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 13)
+        .liquidGlassCard(cornerRadius: 18, focused: focusedField == field, interactive: true)
     }
 
     private func submit() async {
