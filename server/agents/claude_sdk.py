@@ -43,6 +43,8 @@ MAX_CONCURRENT = int(os.getenv("XUYU_CLAUDE_MAX", "2"))
 EFFORT = os.getenv("XUYU_CLAUDE_EFFORT", "high")
 FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
 MAX_RUNTIME = int(os.getenv("XUYU_MAX_RUNTIME", "7200"))
+SEARCH_MODEL = os.getenv("XUYU_SEARCH_MODEL", "gpt-6.2-sol")
+SEARCH_FALLBACK_MODEL = os.getenv("XUYU_SEARCH_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 HISTORY_CHARS = 60000
 
 PRIMARY = {
@@ -50,6 +52,7 @@ PRIMARY = {
     "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern",
     "WebSearch": "query", "WebFetch": "url", "Task": "description", "Agent": "description",
     "Skill": "skill",
+    "mcp__xuyu__web_search": "query",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_card": "title",
     "mcp__xuyu__ask_user": "title",
@@ -61,6 +64,7 @@ TOOL_LABELS = {
     "bash": "终端", "read": "读文件", "write": "写文件", "edit": "改文件", "multiedit": "改文件",
     "websearch": "搜索网页", "webfetch": "打开网页", "grep": "查找", "glob": "查找文件",
     "todowrite": "待办清单", "task": "子任务", "agent": "子任务", "toolsearch": "找工具",
+    "mcp__xuyu__web_search": "搜索网页",
     "mcp__xuyu__list_tasks": "查看任务",
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
@@ -180,6 +184,143 @@ def result_text(content):
         else:
             out.append(str(c))
     return "\n".join(out)
+
+
+def _clean_citation_url(url: str) -> str:
+    url = (url or "").strip()
+    if "?utm_source=openai" in url:
+        url = url.replace("?utm_source=openai", "")
+    elif "&utm_source=openai" in url:
+        url = url.replace("&utm_source=openai", "")
+    return url
+
+
+def _search_via_responses(base: str, token: str, query: str, model: str) -> tuple[str, list[tuple[str, str]]]:
+    payload = {
+        "model": model,
+        "tools": [{"type": "web_search"}],
+        "tool_choice": {"type": "web_search"},
+        "input": (
+            f"Search the web for: {query}\n"
+            "Provide concise, accurate, up-to-date findings with exact dates, key facts, and source URLs. "
+            "Do not fabricate facts or links."
+        ),
+    }
+    req = urllib.request.Request(
+        base + "/v1/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "xuyu-backend",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=35) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+
+    texts: list[str] = []
+    citations: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            txt = (part.get("text") or "").strip()
+            if txt:
+                texts.append(txt)
+            for ann in part.get("annotations") or []:
+                if isinstance(ann, dict) and ann.get("type") == "url_citation":
+                    u = _clean_citation_url(ann.get("url") or "")
+                    t = (ann.get("title") or u).strip()
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        citations.append((t, u))
+    return "\n\n".join(texts).strip(), citations
+
+
+def _search_via_gemini(base: str, token: str, query: str, model: str) -> tuple[str, list[tuple[str, str]]]:
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [{
+                "text": (
+                    f"Search the web for: {query}\n"
+                    "Provide concise, accurate, up-to-date findings with exact dates, key facts, and source URLs. "
+                    "Do not fabricate facts or links."
+                )
+            }],
+        }],
+        "tools": [{"google_search": {}}],
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/models/{model}:generateContent",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "x-goog-api-key": token,
+            "Content-Type": "application/json",
+            "User-Agent": "xuyu-backend",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=35) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+
+    texts: list[str] = []
+    citations: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    for cand in (data.get("candidates") or [])[:1]:
+        if not isinstance(cand, dict):
+            continue
+        for part in (cand.get("content") or {}).get("parts") or []:
+            if isinstance(part, dict) and part.get("text"):
+                txt = re.sub(r"<a2ui-json>.*?</a2ui-json>", "", str(part["text"]), flags=re.S).strip()
+                if txt:
+                    texts.append(txt)
+        gm = cand.get("groundingMetadata") or {}
+        for ch in gm.get("groundingChunks") or []:
+            web = ch.get("web") if isinstance(ch, dict) else None
+            if isinstance(web, dict):
+                u = _clean_citation_url(web.get("uri") or "")
+                t = (web.get("title") or u).strip()
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    citations.append((t, u))
+    return "\n\n".join(texts).strip(), citations
+
+
+def modelflare_web_search(query: str) -> str:
+    """复用 Modelflare API 执行真实联网搜索：主通道 OpenAI Responses web_search，回退 Gemini google_search。"""
+    q = (query or "").strip()
+    if not q:
+        return "搜索关键词不能为空。"
+    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
+    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
+    if not token:
+        return "联网搜索未配置上游密钥（ANTHROPIC_AUTH_TOKEN）。"
+
+    errors: list[str] = []
+    providers = [
+        (f"responses/{SEARCH_MODEL}", lambda: _search_via_responses(base, token, q, SEARCH_MODEL)),
+        (f"gemini/{SEARCH_FALLBACK_MODEL}", lambda: _search_via_gemini(base, token, q, SEARCH_FALLBACK_MODEL)),
+    ]
+    for name, fn in providers:
+        try:
+            summary, citations = fn()
+            if summary or citations:
+                lines = [f"[联网搜索结果 · {name}]"]
+                if summary:
+                    lines.append(summary)
+                if citations:
+                    lines.append("\n来源链接：")
+                    for title, url in citations[:10]:
+                        lines.append(f"- {title}: {url}")
+                return "\n".join(lines)
+            errors.append(f"{name}: 返回为空")
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}: {short(str(e), 120)}")
+    return "联网搜索失败（" + "；".join(errors) + "）"
 
 
 @dataclass
@@ -360,6 +501,20 @@ class ClaudeSDKAgent(AgentEngine):
     def _tools(self, rec: _TaskState):
         inspector = self.inspector
         inp = rec.inp
+
+        @tool(
+            "web_search",
+            "联网搜索实时信息、新闻、文档、价格与最新动态（经 Modelflare 真实搜索引擎执行，返回摘要与来源链接）。"
+            "需要查最新信息或你不确定的事实时务必使用本工具；需要看某个网页正文全文时再配合 WebFetch 使用。",
+            {"query": str},
+        )
+        async def web_search(args):
+            q = str(args.get("query") or "").strip()
+            if not q:
+                return {"content": [{"type": "text", "text": "搜索关键词不能为空"}], "is_error": True}
+            res = await asyncio.to_thread(modelflare_web_search, q)
+            is_err = res.startswith("联网搜索失败") or res.startswith("联网搜索未配置")
+            return {"content": [{"type": "text", "text": res}], "is_error": is_err}
 
         @tool(
             "list_tasks",
@@ -613,6 +768,7 @@ class ClaudeSDKAgent(AgentEngine):
         return create_sdk_mcp_server(
             "xuyu",
             tools=[
+                web_search,
                 list_tasks,
                 task_detail,
                 emit_artifact,
@@ -642,6 +798,7 @@ class ClaudeSDKAgent(AgentEngine):
             "  - 遇到核心指标或可勾选待办清单时，调用 mcp__xuyu__emit_card（checklist 的勾选状态会自动同步给你）。",
             "  - 当需求不明确、有多种路线可选，或高危操作前需要用户拍板时，优先调用 mcp__xuyu__ask_user 弹出原生表单卡片，然后简短结束本轮，等待用户点选提交自动续跑。",
             "  - 如需回查历史 Artifact 状态，可调用 mcp__xuyu__read_artifact_state。",
+            "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ]
@@ -718,6 +875,7 @@ class ClaudeSDKAgent(AgentEngine):
         options = ClaudeAgentOptions(
             cwd=WORKDIR,
             permission_mode="bypassPermissions",
+            disallowed_tools=["WebSearch"],
             include_partial_messages=False,
             resume=sid,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
