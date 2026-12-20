@@ -61,7 +61,7 @@ SAFE_DISALLOWED_TOOLS = [
 PRIMARY = {
     "Bash": "command", "Read": "file_path", "Write": "file_path", "Edit": "file_path",
     "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern",
-    "WebSearch": "query", "WebFetch": "url", "Task": "description", "Agent": "description",
+    "WebSearch": "query", "web_search": "query", "WebFetch": "url", "Task": "description", "Agent": "description",
     "Skill": "skill",
     "mcp__xuyu__web_search": "query",
     "mcp__xuyu__read_workspace_file": "file_path",
@@ -75,7 +75,7 @@ PRIMARY = {
 
 TOOL_LABELS = {
     "bash": "终端", "read": "读文件", "write": "写文件", "edit": "改文件", "multiedit": "改文件",
-    "websearch": "搜索网页", "webfetch": "打开网页", "grep": "查找", "glob": "查找文件",
+    "websearch": "搜索网页", "web_search": "搜索网页", "webfetch": "打开网页", "grep": "查找", "glob": "查找文件",
     "todowrite": "待办清单", "task": "子任务", "agent": "子任务", "toolsearch": "找工具",
     "mcp__xuyu__web_search": "搜索网页",
     "mcp__xuyu__read_workspace_file": "读工作区文件",
@@ -89,6 +89,12 @@ TOOL_LABELS = {
     "mcp__xuyu__read_memory": "读取记忆",
     "mcp__xuyu__update_memory": "更新记忆",
 }
+
+
+def normalize_tool_name(name: str) -> str:
+    if (name or "").lower() == "mcp__xuyu__web_search":
+        return "web_search"
+    return name or "工具"
 
 
 def tool_label(name: str) -> str:
@@ -459,13 +465,14 @@ class ClaudeSDKAgent(AgentEngine):
         self._mutate(rec, _op)
 
     def _add_step(self, rec: _TaskState, step_id: str, name: str, detail: str, inp_str: str, sub: bool):
+        norm_name = normalize_tool_name(name)
         def _op(r: _TaskState):
             r.trace_seq += 1
             sid = step_id or f"s{r.trace_seq}"
             entry = {
                 "id": sid,
                 "kind": "step",
-                "name": name or "工具",
+                "name": norm_name,
                 "detail": detail or "",
                 "input": inp_str or "",
                 "sub": bool(sub),
@@ -475,7 +482,7 @@ class ClaudeSDKAgent(AgentEngine):
             }
             r.step_index[sid] = len(r.snapshot.trace)
             r.snapshot.trace.append(entry)
-            lbl = tool_label(name)
+            lbl = tool_label(norm_name)
             r.snapshot.progress = f"正在用 {lbl}" + (f" · {short(detail, 36)}" if detail else "…")
         self._mutate(rec, _op)
 
