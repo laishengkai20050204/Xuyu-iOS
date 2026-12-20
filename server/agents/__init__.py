@@ -55,6 +55,7 @@ class AgentInput:
     account_artifacts_dir: str = ""
     system_prompt: str = ""
     effort: str = ""
+    client_device: str = ""        # phone / pad / desktop（由客户端上报，指导回复与工件适配对应屏幕）
     memory_path: str = ""
     history: list[dict] = field(default_factory=list)
     prior_state: dict = field(default_factory=dict)

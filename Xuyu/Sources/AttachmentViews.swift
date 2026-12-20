@@ -132,6 +132,10 @@ struct ArtifactsListView: View {
                     AuthenticatedImageBlock(file: item) { img, url in
                         fullImage = (img, url)
                     }
+                } else if item.isWebPreviewable {
+                    InlineWebArtifactCard(file: item) { localURL in
+                        webPreview = (item, localURL)
+                    }
                 } else {
                     artifactCard(item)
                 }
@@ -268,6 +272,248 @@ struct ArtifactsListView: View {
                 errorTip = error.localizedDescription
             }
         }
+    }
+}
+
+// MARK: - 分层内联渲染 HTML & SVG 工件卡片（消息流直接显示 + 自动测高 + 超长渐隐展开 + 离屏释放内存）
+
+struct InlineWebArtifactCard: View {
+    let file: FileAttachment
+    let onExpand: (URL) -> Void
+
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+
+    @State private var localURL: URL?
+    @State private var failed = false
+    @State private var isVisible = false
+    @State private var measuredHeight: CGFloat = 0
+    @State private var syncBadge = false
+
+    private var minHeight: CGFloat { file.isSVG ? 140 : 180 }
+    private var maxHeight: CGFloat { file.isSVG ? 340 : 380 }
+
+    private var clampedHeight: CGFloat {
+        if measuredHeight <= 0 {
+            return file.isSVG ? 210 : 250
+        }
+        return min(max(measuredHeight, minHeight), maxHeight)
+    }
+
+    private var isOverflowing: Bool {
+        measuredHeight > maxHeight + 14
+    }
+
+    private var isPinned: Bool {
+        file.isAccountScoped || store.accountArtifacts.contains(where: { $0.id == file.id })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 顶部极简标题与操作条
+            HStack(spacing: 8) {
+                Image(systemName: file.iconName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 22, height: 22)
+                    .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                Text(file.displayTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+
+                if syncBadge || (file.stateRev ?? 1) > 1 {
+                    Image(systemName: "checkmark.icloud")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
+
+                Spacer(minLength: 4)
+
+                // 固定到「我的工件」按钮
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 4)
+                        .accessibilityLabel("已固定到我的工件")
+                } else {
+                    Button {
+                        Haptics.tap()
+                        Task {
+                            _ = await store.promoteArtifact(id: file.id, title: file.displayTitle, config: settings.config)
+                        }
+                    } label: {
+                        if store.promotingArtifacts.contains(file.id) {
+                            ProgressView().controlSize(.mini).tint(Theme.accent)
+                        } else {
+                            Image(systemName: "pin")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.secondaryInk)
+                                .padding(5)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("固定到我的工件")
+                }
+
+                // 全屏展开按钮
+                Button {
+                    if let url = localURL {
+                        Haptics.tap()
+                        onExpand(url)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("全屏")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(localURL == nil)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Theme.surface)
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 0.6)
+
+            // 内联渲染视口（滚出屏幕自动释放 WKWebView 内存，滚回即用缓存秒加载）
+            ZStack(alignment: .bottom) {
+                Theme.background
+
+                if let url = localURL {
+                    if isVisible {
+                        LocalWebContentView(
+                            fileURL: url,
+                            inlineHTML: file.isSVG ? svgWrappedInline(url) : nil,
+                            artifact: file.isInteractive ? file : nil,
+                            inlineMode: true,
+                            onHeightChange: { h in
+                                guard h > 24 else { return }
+                                if abs(h - measuredHeight) > 6 {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        measuredHeight = h
+                                    }
+                                }
+                            },
+                            onStateChange: { nextState in
+                                guard file.isInteractive else { return }
+                                store.syncArtifactState(artifactID: file.id, state: nextState, config: settings.config)
+                                withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
+                            },
+                            onSubmit: { payload, summary in
+                                guard file.isInteractive else { return }
+                                Haptics.send()
+                                store.submitArtifact(
+                                    artifactID: file.id,
+                                    title: file.displayTitle,
+                                    state: payload,
+                                    summary: summary ?? "",
+                                    config: settings.config
+                                )
+                            }
+                        )
+                        .id("\(file.id)-v\(file.contentRev ?? 1)")
+                    }
+                } else if failed {
+                    VStack(spacing: 8) {
+                        Label("加载工件失败", systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Button("重试") {
+                            Task { await loadFile() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 8) {
+                        ProgressView().tint(Theme.accent)
+                        Text("正在加载预览…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                // 内容超出内联上限高度时，底部显示柔和渐隐 + 展开完整交互按钮
+                if isOverflowing, let url = localURL {
+                    ZStack(alignment: .bottom) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Theme.background.opacity(0.0), location: 0.0),
+                                .init(color: Theme.background.opacity(0.86), location: 0.65),
+                                .init(color: Theme.background, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 68)
+                        .allowsHitTesting(false)
+
+                        Button {
+                            Haptics.tap()
+                            onExpand(url)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(file.isHTML ? "展开完整交互" : "查看大图")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Theme.hairline, lineWidth: 0.8)
+                            }
+                            .shadow(color: Theme.shadow, radius: 6, y: 2)
+                        }
+                        .buttonStyle(PressableStyle(scale: 0.96))
+                        .padding(.bottom, 10)
+                    }
+                }
+            }
+            .frame(height: clampedHeight)
+            .clipped()
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.85)
+        }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task(id: "\(file.id)-v\(file.contentRev ?? 1)") {
+            await loadFile()
+        }
+    }
+
+    private func loadFile() async {
+        failed = false
+        do {
+            localURL = try await BackendAPI.downloadFile(file, config: settings.config)
+        } catch {
+            failed = true
+        }
+    }
+
+    private func svgWrappedInline(_ url: URL) -> String? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return InlineWebPreviewSheet.wrapSVG(raw, inline: true)
     }
 }
 
@@ -1165,8 +1411,9 @@ struct InlineWebPreviewSheet: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
-    static func wrapSVG(_ svg: String) -> String {
-        """
+    static func wrapSVG(_ svg: String, inline: Bool = false) -> String {
+        let heightRule = inline ? "min-height: 0; padding: 12px;" : "min-height: 100vh; padding: 16px;"
+        return """
         <!doctype html>
         <html>
         <head>
@@ -1174,7 +1421,7 @@ struct InlineWebPreviewSheet: View {
         <meta name="color-scheme" content="light dark">
         <style>
           html, body {
-            margin: 0; padding: 16px; min-height: 100vh; box-sizing: border-box;
+            margin: 0; \(heightRule) box-sizing: border-box;
             display: flex; align-items: center; justify-content: center;
             background: var(--xuyu-bg, #FAF9F5);
             color: var(--xuyu-ink, #191816);
@@ -1232,6 +1479,8 @@ private struct LocalWebContentView: UIViewRepresentable {
     let fileURL: URL?
     let inlineHTML: String?
     let artifact: FileAttachment?
+    var inlineMode: Bool = false
+    var onHeightChange: ((CGFloat) -> Void)? = nil
     let onStateChange: ([String: JSONValue]) -> Void
     let onSubmit: ([String: JSONValue], String?) -> Void
 
@@ -1241,13 +1490,17 @@ private struct LocalWebContentView: UIViewRepresentable {
     private var uiStyle: UIUserInterfaceStyle { colorScheme == .dark ? .dark : .light }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(initialTheme: themeName, onStateChange: onStateChange, onSubmit: onSubmit)
+        Coordinator(initialTheme: themeName, onHeightChange: onHeightChange, onStateChange: onStateChange, onSubmit: onSubmit)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         let ucc = WKUserContentController()
+
+        if artifact != nil || inlineMode {
+            ucc.add(WeakScriptMessageHandler(target: context.coordinator), name: "xuyuBridge")
+        }
 
         // 1. 全量注入絮语浅色/深色主题桥接（同步软件外观、CSS 变量、data-theme 与 window.xuyu.theme）
         let themeJS = """
@@ -1343,7 +1596,6 @@ private struct LocalWebContentView: UIViewRepresentable {
 
         // 2. 双向状态 Artifact 桥接与自动 DOM 采集（仅带 artifact 元数据时启用）
         if let art = artifact {
-            ucc.add(WeakScriptMessageHandler(target: context.coordinator), name: "xuyuBridge")
             let initJSON = JSONValue.encodeDictToJSONString(art.state ?? [:])
             let mode = art.mode ?? "synced"
             let status = art.status ?? "open"
@@ -1480,6 +1732,44 @@ private struct LocalWebContentView: UIViewRepresentable {
             """
             ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
+        // 3. 内联模式高度自适应监测（通知 SwiftUI 动态撑开或显示超长渐隐）
+        if inlineMode {
+            let resizeJS = """
+            (function() {
+              var lastH = 0;
+              var timer = null;
+              function report() {
+                try {
+                  var body = document.body;
+                  var doc = document.documentElement;
+                  if (!body || !doc) return;
+                  var h = Math.max(body.scrollHeight || 0, body.offsetHeight || 0, doc.scrollHeight || 0);
+                  if (h > 20 && Math.abs(h - lastH) > 4) {
+                    lastH = h;
+                    window.webkit.messageHandlers.xuyuBridge.postMessage({ type: 'resize', height: h });
+                  }
+                } catch (e) {}
+              }
+              function schedule() {
+                if (timer) clearTimeout(timer);
+                timer = setTimeout(report, 140);
+              }
+              window.addEventListener('DOMContentLoaded', function() {
+                report();
+                setTimeout(report, 260);
+                setTimeout(report, 700);
+                if (typeof ResizeObserver !== 'undefined' && document.body) {
+                  try { new ResizeObserver(schedule).observe(document.body); } catch (e) {}
+                }
+                if (typeof MutationObserver !== 'undefined' && document.body) {
+                  try { new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true }); } catch (e) {}
+                }
+              });
+              window.addEventListener('load', schedule);
+            })();
+            """
+            ucc.addUserScript(WKUserScript(source: resizeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         cfg.userContentController = ucc
 
         let web = WKWebView(frame: .zero, configuration: cfg)
@@ -1489,6 +1779,10 @@ private struct LocalWebContentView: UIViewRepresentable {
         let bg = UIColor(Theme.background)
         web.backgroundColor = bg
         web.scrollView.backgroundColor = bg
+        if inlineMode {
+            web.scrollView.isScrollEnabled = false
+            web.scrollView.bounces = false
+        }
         if let html = inlineHTML {
             web.loadHTMLString(html, baseURL: fileURL?.deletingLastPathComponent())
         } else if let url = fileURL {
@@ -1498,12 +1792,17 @@ private struct LocalWebContentView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onHeightChange = onHeightChange
         context.coordinator.onStateChange = onStateChange
         context.coordinator.onSubmit = onSubmit
         uiView.overrideUserInterfaceStyle = uiStyle
         let bg = UIColor(Theme.background)
         uiView.backgroundColor = bg
         uiView.scrollView.backgroundColor = bg
+        if inlineMode {
+            uiView.scrollView.isScrollEnabled = false
+            uiView.scrollView.bounces = false
+        }
         if context.coordinator.lastTheme != themeName {
             context.coordinator.lastTheme = themeName
             uiView.evaluateJavaScript("window.__xuyuApplyTheme && window.__xuyuApplyTheme('\(themeName)');", completionHandler: nil)
@@ -1520,13 +1819,16 @@ private struct LocalWebContentView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var lastTheme: String
+        var onHeightChange: ((CGFloat) -> Void)?
         var onStateChange: ([String: JSONValue]) -> Void
         var onSubmit: ([String: JSONValue], String?) -> Void
 
         init(initialTheme: String,
+             onHeightChange: ((CGFloat) -> Void)?,
              onStateChange: @escaping ([String: JSONValue]) -> Void,
              onSubmit: @escaping ([String: JSONValue], String?) -> Void) {
             self.lastTheme = initialTheme
+            self.onHeightChange = onHeightChange
             self.onStateChange = onStateChange
             self.onSubmit = onSubmit
         }
@@ -1539,6 +1841,15 @@ private struct LocalWebContentView: UIViewRepresentable {
             guard message.name == "xuyuBridge",
                   let body = message.body as? [String: Any],
                   let type = body["type"] as? String else { return }
+            if type == "resize" {
+                let rawH = (body["height"] as? NSNumber)?.doubleValue ?? 0
+                if rawH > 0 {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onHeightChange?(CGFloat(rawH))
+                    }
+                }
+                return
+            }
             let rawState = body["state"] as? [String: Any] ?? [:]
             let mapped = rawState.mapValues { JSONValue.fromAny($0) }
             if type == "setState" {

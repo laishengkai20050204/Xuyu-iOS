@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum APIError: LocalizedError {
     case notConfigured
@@ -133,6 +134,7 @@ private struct SendBody: Encodable {
     let attachments: [String]
     let effort: String
     let referenced_artifacts: [String]?
+    let client_device: String
 }
 
 private struct ArtifactStateBody: Encodable {
@@ -150,6 +152,7 @@ private struct ArtifactSubmitBody: Encodable {
     let system: String
     let effort: String
     let conv_id: String?
+    let client_device: String
 }
 
 private struct AccountArtifactListDTO: Decodable {
@@ -319,16 +322,27 @@ enum BackendAPI {
         return c
     }
 
+    @MainActor
+    private static func currentClientDevice() -> String {
+        switch UIDevice.current.userInterfaceIdiom {
+        case .pad: return "pad"
+        case .mac: return "desktop"
+        default: return "phone"
+        }
+    }
+
     static func send(_ text: String, attachments: [String], referencedArtifactIDs: [String] = [],
                      conversationID: String, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
+        let device = await currentClientDevice()
         let body = try JSONEncoder().encode(SendBody(
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             attachments: attachments,
             effort: config.effort,
-            referenced_artifacts: referencedArtifactIDs.isEmpty ? nil : referencedArtifactIDs))
+            referenced_artifacts: referencedArtifactIDs.isEmpty ? nil : referencedArtifactIDs,
+            client_device: device))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
@@ -408,13 +422,15 @@ enum BackendAPI {
     static func submitArtifact(artifactID: String, state: [String: JSONValue], summary: String?,
                                conversationID: String? = nil, config: APIConfig)
         async throws -> (conversation: Conversation, assistant: ChatMessage) {
+        let device = await currentClientDevice()
         let body = try JSONEncoder().encode(ArtifactSubmitBody(
             state: state,
             summary: summary,
             model: config.model.trimmingCharacters(in: .whitespaces),
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             effort: config.effort,
-            conv_id: conversationID
+            conv_id: conversationID,
+            client_device: device
         ))
         let d = try await call("POST", "/artifacts/\(artifactID)/submit", config: config, body: body, as: ArtifactSubmitDTO.self)
         return (Conversation(d.conversation), d.assistant_message.message)

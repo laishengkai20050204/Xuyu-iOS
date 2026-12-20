@@ -877,17 +877,29 @@ struct MarkdownTable: View {
         col < aligns.count ? aligns[col].textAlignment : .leading
     }
 
+    private func textAlign(for col: Int) -> TextAlignment {
+        guard col < aligns.count else { return .leading }
+        switch aligns[col] {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow(alignment: .top) {
                     ForEach(0..<colCount, id: \.self) { col in
                         let title = col < headers.count ? headers[col] : ""
                         Text(MarkdownText.inlineAttributed(title))
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(Theme.ink)
+                            .multilineTextAlignment(textAlign(for: col))
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
-                            .frame(minWidth: 72, maxWidth: 220, alignment: alignment(for: col))
+                            .frame(minWidth: 76, maxWidth: 260, alignment: alignment(for: col))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                     }
@@ -900,15 +912,18 @@ struct MarkdownTable: View {
                         .frame(height: 0.6)
                         .gridCellUnsizedAxes(.horizontal)
 
-                    GridRow {
+                    GridRow(alignment: .top) {
                         ForEach(0..<colCount, id: \.self) { col in
                             let val = col < row.count ? row[col] : ""
                             Text(MarkdownText.inlineAttributed(val))
                                 .font(.system(size: 14))
                                 .foregroundStyle(Theme.ink)
-                                .lineSpacing(2)
+                                .multilineTextAlignment(textAlign(for: col))
+                                .lineSpacing(3)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
-                                .frame(minWidth: 72, maxWidth: 220, alignment: alignment(for: col))
+                                .frame(minWidth: 76, maxWidth: 260, alignment: alignment(for: col))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8.5)
                         }

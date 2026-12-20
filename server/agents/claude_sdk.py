@@ -913,8 +913,26 @@ class ClaudeSDKAgent(AgentEngine):
         inp = rec.inp
         is_safe = (inp.tools_mode == "safe")
         others = self.inspector.describe_tasks(user_id=inp.user_id, current_task=rec.task_id, brief=True) if self.inspector else ""
+        dev = (inp.client_device or "").strip().lower()
+        if dev == "desktop":
+            device_line = (
+                "当前用户设备：电脑端（Desktop 宽屏）。回复与 HTML/SVG 工件可充分利用宽屏空间，"
+                "适度使用多栏看板、横向对比卡片或宽表格。"
+            )
+        elif dev == "pad":
+            device_line = (
+                "当前用户设备：平板端（iPad 中等屏幕）。回复与 HTML/SVG 工件建议使用紧凑两栏或自适应布局，"
+                "兼顾触控点击面积与信息密度。"
+            )
+        else:
+            device_line = (
+                "当前用户设备：手机端（iPhone 竖屏窄屏）。回复与 HTML/SVG 工件请优先移动端单列紧凑排版，"
+                "避免超过 4 列的宽表格与过长单行代码；交互式 HTML 与 SVG 会在消息流中直接内联渲染（也可点击全屏），"
+                "请确保在 340px~390px 窄屏宽度下触控顺手、无横向溢出、核心内容首屏可见。"
+            )
         lines = [
-            "你在「絮语」里和用户对话。絮语是用户自己的 iPhone App，回复会整包渲染在手机上：用清晰的 Markdown（支持标题、表格、代码块），直奔重点。",
+            "你在「絮语」里和用户对话。絮语是用户自己的跨端个人智能体工作台，回复支持清晰的 Markdown（标题、表格、代码块），直奔重点。",
+            device_line,
             f"这是对话「{inp.title}」。",
             f"本对话专属工作区目录：{inp.workspace_dir}",
             f"  - 用户上传的附件存放于：{inp.inbox_dir}",

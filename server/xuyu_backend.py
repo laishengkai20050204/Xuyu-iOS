@@ -229,6 +229,17 @@ def probe_image_size(path: str) -> dict:
     return {}
 
 
+def _norm_client_device(raw) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("desktop", "pc", "mac", "macos", "windows", "linux", "web"):
+        return "desktop"
+    if s in ("pad", "ipad", "tablet"):
+        return "pad"
+    if s in ("phone", "iphone", "ios", "android", "mobile"):
+        return "phone"
+    return ""
+
+
 def _loads_json(raw, default):
     if not raw:
         return default
@@ -633,6 +644,7 @@ class UserStore:
             ("rev", "INTEGER DEFAULT 1"),
             ("effort", "TEXT DEFAULT ''"),
             ("referenced_artifacts_json", "TEXT DEFAULT '[]'"),
+            ("client_device", "TEXT DEFAULT ''"),
         ):
             if col not in run_cols:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
@@ -1248,6 +1260,7 @@ class UserStore:
             account_artifacts_dir=self.account_artifacts_root,
             system_prompt=run["system"] or "",
             effort=run.get("effort") or "",
+            client_device=run.get("client_device") or "",
             memory_path=self.memory_path,
             history=self.history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
             prior_state=prior_state,
@@ -1573,6 +1586,7 @@ class UserStore:
         model = str(body.get("model") or "").strip()
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
+        client_device = _norm_client_device(body.get("client_device"))
         att_ids = body.get("attachments") or []
         if not isinstance(att_ids, list):
             att_ids = []
@@ -1619,9 +1633,9 @@ class UserStore:
             )
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             user_m = self.q1("SELECT * FROM messages WHERE id=?", (user_id_msg,))
@@ -1638,9 +1652,10 @@ class UserStore:
         }
 
     def create_artifact_resume(self, conv_id: str, art_row: dict, state: dict, summary: str,
-                               model: str, system: str = "", effort: str = ""):
+                               model: str, system: str = "", effort: str = "", client_device: str = ""):
         """静默唤醒智能体续跑：不生成可见用户气泡，将提交事件记为隐藏记录供历史重建，并通过 artifact_updates 传递完整状态。"""
         now = time.time()
+        client_device = _norm_client_device(client_device)
         event_msg_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         title = art_row.get("title") or "交互工件"
         event_text = format_artifact_submission(art_row, state, summary)
@@ -1680,9 +1695,9 @@ class UserStore:
             ref_art_json = json.dumps([art_row["id"]], ensure_ascii=False)
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, system, "[]", progress_init, effort, ref_art_json),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, system, "[]", progress_init, effort, ref_art_json, client_device),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             asst_m = self.q1("SELECT * FROM messages WHERE id=?", (asst_id,))
@@ -2154,6 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
             model=model,
             system=str(body.get("system") or ""),
             effort=str(body.get("effort") or "").strip().lower(),
+            client_device=body.get("client_device") or self.headers.get("X-Client-Device") or "",
         )
         if code == 200:
             resp["artifact"] = {
@@ -2304,7 +2320,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def r_send(self, conv_id, query):
-        code, obj = self.store.create_message(conv_id, self._body())
+        body = self._body()
+        if not body.get("client_device"):
+            hdr = self.headers.get("X-Client-Device")
+            if hdr:
+                body["client_device"] = hdr
+        code, obj = self.store.create_message(conv_id, body)
         self._send(code, obj)
 
     def r_stop(self, run_id, query):

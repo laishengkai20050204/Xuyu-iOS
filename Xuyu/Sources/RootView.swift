@@ -93,7 +93,7 @@ struct RootView: View {
                         .onTapGesture { setDrawer(false) }
                 }
             }
-            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenHeight: geo.size.height))
+            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenWidth: geo.size.width, screenHeight: geo.size.height))
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
@@ -171,15 +171,17 @@ struct RootView: View {
         }
     }
 
-    private func drawerGesture(drawerWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
+    private func drawerGesture(drawerWidth: CGFloat, screenWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > abs(dy) * 1.45 else { return }
                 if !drawerOpen {
-                    // 会话画布任意位置向右滑动即可 1:1 拖出左侧抽屉（避开底部输入栏区域）
-                    guard value.startLocation.y < screenHeight - 115, dx > 0 else { return }
+                    // 从左半屏（避开底部输入栏）向右滑动即可 1:1 拖出左侧抽屉，避免在右半屏滑宽表格/代码块时误触
+                    guard value.startLocation.x < screenWidth * 0.48,
+                          value.startLocation.y < screenHeight - 115,
+                          dx > 0 else { return }
                     if inputFocused { inputFocused = false }
                     dragTranslation = dx
                     if dx > drawerWidth * 0.26 && !crossedThreshold {
@@ -187,9 +189,8 @@ struct RootView: View {
                         Haptics.selection()
                     }
                 } else if dx < 0 {
-                    // 展开时从右侧露出的会话区或较长左滑收回抽屉（避免与列表行左滑删除冲突）
-                    let onChatPeek = value.startLocation.x >= drawerWidth - 28
-                    guard onChatPeek || dx < -24 else { return }
+                    // 展开时只在右侧露出的会话区响应左滑收回，把抽屉内的左滑完全让给列表行删除/重命名
+                    guard value.startLocation.x >= drawerWidth - 24 else { return }
                     dragTranslation = dx
                     if dx < -drawerWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
@@ -203,14 +204,14 @@ struct RootView: View {
                 let velocity = value.predictedEndTranslation.width
                 let horizontal = abs(dx) > abs(dy) * 1.2
                 if !drawerOpen {
-                    if horizontal && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
+                    if horizontal && value.startLocation.x < screenWidth * 0.48 && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
                         setDrawer(true)
                     } else {
                         setDrawer(false)
                     }
                 } else {
-                    let onChatPeek = value.startLocation.x >= drawerWidth - 28
-                    if horizontal && (onChatPeek || dx < -24) && (dx < -drawerWidth * 0.24 || velocity < -220) {
+                    let onChatPeek = value.startLocation.x >= drawerWidth - 24
+                    if horizontal && onChatPeek && (dx < -drawerWidth * 0.24 || velocity < -220) {
                         setDrawer(false)
                     } else {
                         setDrawer(true)
