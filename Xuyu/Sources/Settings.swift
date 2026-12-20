@@ -2,8 +2,48 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// 连接絮语后端所需的设置。
-/// 模型接口的地址和密钥都在服务器上配置，App 只需要后端地址和访问密码。
+/// 当前登录账号档案（对应后端 /v2/me 与 /v2/auth/login 返回）
+struct UserProfile: Codable, Equatable {
+    var id: String
+    var username: String?
+    var name: String
+    var role: String           // admin | member
+    var toolsMode: String      // full | safe
+    var hasPassword: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, username, name, role
+        case toolsMode = "tools_mode"
+        case hasPassword = "has_password"
+    }
+
+    var displayName: String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? (username ?? id) : t
+    }
+
+    var handle: String {
+        let u = (username ?? id).trimmingCharacters(in: .whitespacesAndNewlines)
+        return u.isEmpty ? id : u
+    }
+
+    var avatarLetter: String {
+        let s = displayName
+        return s.first.map { String($0).uppercased() } ?? "絮"
+    }
+
+    var isAdmin: Bool { role == "admin" }
+    var isFullTools: Bool { toolsMode == "full" }
+    var passwordConfigured: Bool { hasPassword ?? true }
+
+    var badgeText: String {
+        if isAdmin {
+            return isFullTools ? "管理员 · 完整权限" : "管理员 · 安全模式"
+        }
+        return isFullTools ? "完整权限" : "安全工作区"
+    }
+}
+
 /// 智能体思考强度档位（对应后端 Claude Agent SDK effort）
 enum ThinkingEffort: String, CaseIterable, Identifiable {
     case low
@@ -39,7 +79,7 @@ enum ThinkingEffort: String, CaseIterable, Identifiable {
 
 struct APIConfig {
     var baseURL: String
-    var apiKey: String          // 访问密码
+    var apiKey: String          // 登录令牌 / 访问码
     var model: String
     var systemPrompt: String
     var temperature: Double
@@ -72,7 +112,7 @@ struct APIConfig {
     var modelsURL: URL? { v1Root.flatMap { URL(string: $0 + "/models") } }
 }
 
-/// 设置保存在本机：访问密码进钥匙串，其余进 UserDefaults。代码里不放任何密钥。
+/// 设置与登录态保存在本机：令牌进钥匙串，其余进 UserDefaults。代码里不放任何密钥。
 @MainActor
 @Observable
 final class SettingsStore {
@@ -87,6 +127,7 @@ final class SettingsStore {
         static let temperature = "settings.temperature"
         static let models = "settings.modelInfos"
         static let effort = "settings.effort"
+        static let currentUser = "settings.currentUser"
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -97,6 +138,18 @@ final class SettingsStore {
     var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
     var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
     var effort: String { didSet { defaults.set(effort, forKey: Key.effort) } }
+    var currentUser: UserProfile? {
+        didSet {
+            if Demo.isOn { return }
+            if let currentUser, let data = try? JSONEncoder().encode(currentUser) {
+                defaults.set(data, forKey: Key.currentUser)
+            } else {
+                defaults.removeObject(forKey: Key.currentUser)
+            }
+        }
+    }
+    var authNotice: String?
+
     var models: [ModelInfo] {
         didSet {
             if !Demo.isOn, let data = try? JSONEncoder().encode(models) { defaults.set(data, forKey: Key.models) }
@@ -129,6 +182,12 @@ final class SettingsStore {
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
         effort = defaults.string(forKey: Key.effort) ?? ThinkingEffort.high.rawValue
+        if let data = defaults.data(forKey: Key.currentUser),
+           let u = try? JSONDecoder().decode(UserProfile.self, from: data) {
+            currentUser = u
+        } else {
+            currentUser = nil
+        }
         if let data = defaults.data(forKey: Key.models),
            let list = try? JSONDecoder().decode([ModelInfo].self, from: data) {
             models = list
@@ -136,8 +195,8 @@ final class SettingsStore {
             models = []
         }
         if Demo.isOn {
-            // 演示模式不碰真实设置（init 里赋值不会触发保存）
             apiKey = "demo"
+            currentUser = UserProfile(id: "demo", username: "demo", name: "演示账号", role: "admin", toolsMode: "full", hasPassword: true)
             models = Demo.models
             model = Demo.models[0].id
         }
@@ -148,10 +207,32 @@ final class SettingsStore {
                   systemPrompt: systemPrompt, temperature: temperature, effort: effort)
     }
 
+    var isSignedIn: Bool { config.hasAccessCode }
     var isConfigured: Bool { config.isComplete }
+
     var thinkingEffort: ThinkingEffort {
         get { ThinkingEffort(rawValue: effort) ?? .high }
         set { effort = newValue.rawValue }
+    }
+
+    func applyLogin(token: String, user: UserProfile) {
+        authNotice = nil
+        currentUser = user
+        apiKey = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func signOut(notice: String? = nil) {
+        authNotice = notice
+        currentUser = nil
+        apiKey = ""
+    }
+
+    /// 同步当前登录账号档案（/v2/me）
+    @discardableResult
+    func refreshProfile() async throws -> UserProfile {
+        let user = try await BackendAPI.me(config: config)
+        currentUser = user
+        return user
     }
 
     /// 从后端读取模型列表；当前模型不在列表里时自动选第一个。

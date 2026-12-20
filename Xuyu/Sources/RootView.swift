@@ -13,6 +13,19 @@ struct RootView: View {
     @FocusState private var inputFocused: Bool
 
     var body: some View {
+        Group {
+            if !Demo.isOn && !settings.isSignedIn {
+                AuthScreen()
+                    .transition(.opacity)
+            } else {
+                mainWorkspace
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: settings.isSignedIn)
+    }
+
+    private var mainWorkspace: some View {
         GeometryReader { geo in
             let drawerWidth = min(geo.size.width * 0.82, 316)
             let rawOffset = (drawerOpen ? drawerWidth : 0) + dragTranslation
@@ -64,33 +77,35 @@ struct RootView: View {
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
                 .environment(settings)
+                .environment(store)
                 .tint(Theme.accent)
         }
-        .onAppear {
-            if !Demo.isOn && !settings.isConfigured {
-                showSettings = true
-            }
-        }
-        .task {
+        .task(id: settings.baseURL + "|" + settings.apiKey) {
             if Demo.isOn {
                 await runDemo()
                 return
             }
-            store.connect(settings.config)
-            if settings.config.hasAccessCode {
+            guard settings.isSignedIn else { return }
+            do {
+                _ = try await settings.refreshProfile()
                 try? await settings.refreshModels()
+                store.connect(settings.config)
+            } catch APIError.http(401, _) {
+                showSettings = false
+                drawerOpen = false
+                store.clearLocalSessionData()
+                settings.signOut(notice: "登录已失效或账号已停用，请重新登录。")
+            } catch {
+                store.connect(settings.config)
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            guard !Demo.isOn else { return }
+            guard !Demo.isOn, settings.isSignedIn else { return }
             if phase == .active {
                 store.setActive(true)
             } else if phase == .background {
                 store.setActive(false)
             }
-        }
-        .onChange(of: settings.baseURL + "|" + settings.apiKey) { _, _ in
-            store.connect(settings.config)
         }
     }
 

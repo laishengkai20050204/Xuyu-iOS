@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsScreen: View {
     @Environment(SettingsStore.self) private var settings
+    @Environment(ChatStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     @State private var loadingModels = false
@@ -9,46 +10,80 @@ struct SettingsScreen: View {
     @State private var note: (ok: Bool, text: String)?
     @State private var showCode = false
     @State private var codeDraft = ""
+    @State private var showPasswordSheet = false
+    @State private var confirmSignOut = false
 
     var body: some View {
         @Bindable var settings = settings
         NavigationStack {
             Form {
+                // 账号分区
                 Section {
-                    HStack {
-                        Group {
-                            if showCode {
-                                TextField("访问密码", text: $codeDraft)
-                            } else {
-                                SecureField("访问密码", text: $codeDraft)
+                    if let user = settings.currentUser {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(Theme.accentSoft)
+                                    .frame(width: 44, height: 44)
+                                Text(user.avatarLetter)
+                                    .font(.system(size: 18, weight: .semibold, design: .serif))
+                                    .foregroundStyle(Theme.accent)
                             }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(user.displayName)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(Theme.ink)
+                                    Text("@\(user.handle)")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.secondaryInk)
+                                }
+                                Text(user.badgeText)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(user.isFullTools ? Theme.accent : Theme.secondaryInk)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        user.isFullTools ? Theme.accentSoft : Theme.surfaceSubtle,
+                                        in: Capsule()
+                                    )
+                            }
+                            Spacer()
                         }
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .onSubmit { Task { await saveCode() } }
-                        Button { showCode.toggle() } label: {
-                            Image(systemName: showCode ? "eye.slash" : "eye")
-                                .foregroundStyle(Theme.secondaryInk)
+                        .padding(.vertical, 2)
+                        .listRowBackground(Theme.surface)
+
+                        Button {
+                            showPasswordSheet = true
+                        } label: {
+                            Label(
+                                user.passwordConfigured ? "修改登录密码" : "设置登录密码",
+                                systemImage: "key"
+                            )
                         }
-                        .buttonStyle(.plain)
+                        .listRowBackground(Theme.surface)
+                    }
+
+                    Button(role: .destructive) {
+                        confirmSignOut = true
+                    } label: {
+                        Label("退出登录 / 切换账号", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .listRowBackground(Theme.surface)
-
-                    if codeDraft != settings.apiKey {
-                        Button("保存并连接") { Task { await saveCode() } }
-                            .disabled(codeDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                            .listRowBackground(Theme.surface)
-                    }
                 } header: {
-                    Text("连接")
+                    Text("账号")
                 } footer: {
-                    Text("模型接口和密钥都在你的服务器上配置，这里只需要填一次访问密码。密码只保存在这台手机的钥匙串里。")
+                    if let user = settings.currentUser, !user.passwordConfigured {
+                        Text("当前账号尚未设置登录密码，建议现在设置密码，以后可直接用「\(user.handle) + 密码」登录。")
+                    } else {
+                        Text("每个账号拥有完全隔离的对话记录、文件工作区与长期记忆。切换账号会自动清理本机缓存。")
+                    }
                 }
 
+                // 模型分区
                 Section("模型") {
                     if settings.knownModels.isEmpty {
-                        Text(settings.config.hasAccessCode ? "还没读到模型列表" : "填好访问密码后自动读取")
+                        Text(settings.config.hasAccessCode ? "还没读到模型列表" : "登录后自动读取")
                             .foregroundStyle(Theme.secondaryInk)
                             .listRowBackground(Theme.surface)
                     } else {
@@ -98,6 +133,7 @@ struct SettingsScreen: View {
                     }
                 }
 
+                // 对话偏好
                 Section {
                     Picker("默认思考强度", selection: $settings.effort) {
                         ForEach(ThinkingEffort.allCases) { level in
@@ -127,6 +163,7 @@ struct SettingsScreen: View {
                     Text("温度越低回答越稳定，越高越发散。")
                 }
 
+                // 高级与版本
                 Section {
                     DisclosureGroup("高级") {
                         TextField("后端地址", text: $settings.baseURL)
@@ -136,6 +173,29 @@ struct SettingsScreen: View {
                             .font(.footnote)
                         if settings.baseURL != SettingsStore.defaultServer {
                             Button("恢复默认地址") { settings.baseURL = SettingsStore.defaultServer }
+                        }
+
+                        HStack {
+                            Group {
+                                if showCode {
+                                    TextField("访问令牌", text: $codeDraft)
+                                } else {
+                                    SecureField("访问令牌", text: $codeDraft)
+                                }
+                            }
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.footnote)
+                            Button { showCode.toggle() } label: {
+                                Image(systemName: showCode ? "eye.slash" : "eye")
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if codeDraft != settings.apiKey {
+                            Button("更新访问令牌并重连") { Task { await saveCode() } }
+                                .disabled(codeDraft.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
                     }
                     .listRowBackground(Theme.surface)
@@ -159,7 +219,26 @@ struct SettingsScreen: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .onAppear { codeDraft = settings.apiKey }
+            .onAppear {
+                codeDraft = settings.apiKey
+                Task { _ = try? await settings.refreshProfile() }
+            }
+            .sheet(isPresented: $showPasswordSheet) {
+                ChangePasswordSheet()
+                    .environment(settings)
+                    .tint(Theme.accent)
+            }
+            .confirmationDialog("确定要退出当前账号吗？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                Button("退出并清理本机缓存", role: .destructive) {
+                    Haptics.tap()
+                    store.clearLocalSessionData()
+                    settings.signOut()
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("你的对话仍安全保存在服务器上，下次登录会自动恢复。")
+            }
         }
     }
 
@@ -171,10 +250,18 @@ struct SettingsScreen: View {
     }
 
     private func saveCode() async {
-        settings.apiKey = codeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        codeDraft = settings.apiKey
-        guard settings.config.hasAccessCode else { return }
-        await loadModels()
+        let next = codeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty else { return }
+        store.clearLocalSessionData()
+        settings.apiKey = next
+        codeDraft = next
+        do {
+            _ = try await settings.refreshProfile()
+            await loadModels()
+            store.connect(settings.config)
+        } catch {
+            note = (false, "令牌无效：\(error.localizedDescription)")
+        }
     }
 
     private func loadModels() async {
@@ -193,11 +280,127 @@ struct SettingsScreen: View {
         defer { testing = false }
         let start = Date()
         do {
+            let user = try await settings.refreshProfile()
             let list = try await BackendAPI.models(config: settings.config)
             let secs = Date().timeIntervalSince(start)
-            note = (true, String(format: "连接成功（%.1f 秒），后端有 %d 个模型", secs, list.count))
+            note = (true, String(format: "已连接（%.1f 秒）· 账号「%@」，共 %d 个模型", secs, user.displayName, list.count))
         } catch {
             note = (false, "连接失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - 设置 / 修改密码弹窗
+
+private struct ChangePasswordSheet: View {
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var oldPassword = ""
+    @State private var newPassword = ""
+    @State private var confirmPassword = ""
+    @State private var rotateToken = false
+    @State private var busy = false
+    @State private var errorMsg: String?
+
+    private var hasExistingPassword: Bool {
+        settings.currentUser?.passwordConfigured ?? true
+    }
+
+    private var canSave: Bool {
+        guard !busy else { return false }
+        if hasExistingPassword && oldPassword.isEmpty { return false }
+        return newPassword.count >= 6 && newPassword == confirmPassword
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if hasExistingPassword {
+                    Section("当前密码") {
+                        SecureField("输入当前登录密码", text: $oldPassword)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .listRowBackground(Theme.surface)
+                    }
+                }
+
+                Section {
+                    SecureField("输入新密码（至少 6 位）", text: $newPassword)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .listRowBackground(Theme.surface)
+                    SecureField("再次输入新密码", text: $confirmPassword)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .listRowBackground(Theme.surface)
+                    if !confirmPassword.isEmpty && confirmPassword != newPassword {
+                        Text("两次输入的新密码不一致")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .listRowBackground(Theme.surface)
+                    }
+                } header: {
+                    Text("新密码")
+                }
+
+                Section {
+                    Toggle("同时让其他已登录设备下线", isOn: $rotateToken)
+                        .tint(Theme.accent)
+                        .listRowBackground(Theme.surface)
+                } footer: {
+                    Text("开启后会刷新服务端访问令牌，当前手机会自动无缝更新，其他设备需用新密码重新登录。")
+                }
+
+                if let errorMsg {
+                    Section {
+                        Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .listRowBackground(Theme.surface)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(hasExistingPassword ? "修改密码" : "设置登录密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await save() }
+                    } label: {
+                        if busy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("保存")
+                        }
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        busy = true
+        errorMsg = nil
+        defer { busy = false }
+        do {
+            let res = try await BackendAPI.changePassword(
+                oldPassword: hasExistingPassword ? oldPassword : "",
+                newPassword: newPassword,
+                rotateToken: rotateToken,
+                config: settings.config
+            )
+            settings.applyLogin(token: res.token, user: res.user)
+            Haptics.success()
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
         }
     }
 }

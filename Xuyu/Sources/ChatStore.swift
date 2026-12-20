@@ -70,6 +70,31 @@ final class ChatStore {
 
     // MARK: 和服务器同步
 
+    /// 退出或切换账号时彻底清理本机对话缓存、文件缓存与轮询，杜绝跨账号串台
+    func clearLocalSessionData() {
+        for p in pollers.values { p.task.cancel() }
+        pollers.removeAll()
+        for t in artifactSyncTasks.values { t.cancel() }
+        artifactSyncTasks.removeAll()
+        saveTask?.cancel()
+        saveTask = nil
+        demoTask?.cancel()
+        demoTask = nil
+
+        conversations = []
+        currentID = nil
+        syncError = nil
+        stopping.removeAll()
+        submittingArtifacts.removeAll()
+        syncedArtifacts.removeAll()
+        pending.removeAll()
+
+        ImageMemoryCache.shared.clear()
+        try? FileManager.default.removeItem(at: fileURL)
+        let filesTmp = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files", isDirectory: true)
+        try? FileManager.default.removeItem(at: filesTmp)
+    }
+
     func connect(_ config: APIConfig) {
         self.config = config
         guard !Demo.isOn, config.hasAccessCode else { return }

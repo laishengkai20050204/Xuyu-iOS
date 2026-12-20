@@ -17,6 +17,10 @@ final class ImageMemoryCache {
     func set(_ img: UIImage, for id: String) {
         cache.setObject(img, forKey: id as NSString)
     }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
 }
 
 // MARK: - 用户消息附件条（图片缩略图 + 任意文件胶囊）

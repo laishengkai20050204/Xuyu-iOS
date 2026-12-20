@@ -154,7 +154,7 @@ struct HistoryDrawer: View {
                 .refreshable { await store.refreshList() }
             }
 
-            // 底部液态玻璃设置入口卡片
+            // 底部液态玻璃账号与设置入口卡片
             Button {
                 Haptics.tap()
                 onOpenSettings()
@@ -164,15 +164,22 @@ struct HistoryDrawer: View {
                         Circle()
                             .fill(Theme.accentSoft)
                             .frame(width: 34, height: 34)
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Theme.accent)
+                        if let user = settings.currentUser {
+                            Text(user.avatarLetter)
+                                .font(.system(size: 15, weight: .semibold, design: .serif))
+                                .foregroundStyle(Theme.accent)
+                        } else {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                        }
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("设置与模型")
+                        Text(settings.currentUser?.displayName ?? "设置与模型")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(Theme.ink)
-                        Text(settings.model.isEmpty ? "点击填写访问密码" : settings.label(settings.model))
+                            .lineLimit(1)
+                        Text(drawerSubtitle)
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.secondaryInk)
                             .lineLimit(1)
@@ -212,6 +219,14 @@ struct HistoryDrawer: View {
                 renamingConv = nil
             }
         }
+    }
+
+    private var drawerSubtitle: String {
+        let modelText = settings.model.isEmpty ? "设置与模型" : settings.label(settings.model)
+        if let u = settings.currentUser {
+            return "\(u.isFullTools ? "完整权限" : "安全模式") · \(modelText)"
+        }
+        return modelText
     }
 
     private func previewText(_ c: Conversation) -> String {

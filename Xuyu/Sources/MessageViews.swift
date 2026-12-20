@@ -323,6 +323,9 @@ struct LiveStatusBar: View {
 enum ToolStyle {
     static func icon(_ name: String) -> String {
         let n = name.lowercased()
+        if n == "mcp__xuyu__web_search" { return "globe" }
+        if n == "mcp__xuyu__read_workspace_file" { return "doc.text" }
+        if n == "mcp__xuyu__write_outbox_file" { return "square.and.pencil" }
         if n == "mcp__xuyu__emit_artifact" { return "paperclip" }
         if n == "mcp__xuyu__emit_card" { return "rectangle.grid.1x2" }
         if n == "mcp__xuyu__ask_user" { return "questionmark.bubble" }
@@ -354,6 +357,9 @@ enum ToolStyle {
         case "todowrite": return "待办清单"
         case "task", "agent": return "子任务"
         case "toolsearch": return "找工具"
+        case "mcp__xuyu__web_search": return "搜索网页"
+        case "mcp__xuyu__read_workspace_file": return "读工作区文件"
+        case "mcp__xuyu__write_outbox_file": return "写产物文件"
         case "mcp__xuyu__list_tasks": return "查看任务"
         case "mcp__xuyu__task_detail": return "任务详情"
         case "mcp__xuyu__emit_artifact": return "生成产物"

@@ -10,12 +10,14 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "还没填访问密码或还没选模型，请先到设置里填写。"
+            return "还没登录或还没选模型，请先到设置里检查。"
         case .badResponse:
             return "服务器返回了无法识别的内容。"
         case .http(let code, let body):
-            let detail = APIError.extractMessage(body) ?? body
-            return "请求失败（HTTP \(code)）：\(detail.prefix(300))"
+            if let detail = APIError.extractMessage(body), !detail.isEmpty {
+                return detail
+            }
+            return "请求失败（HTTP \(code)）：\(body.prefix(300))"
         case .server(let msg):
             return msg
         case .empty:
@@ -146,6 +148,33 @@ private struct ArtifactSubmitBody: Encodable {
 
 private struct RenameBody: Encodable { let title: String }
 
+private struct LoginBody: Encodable {
+    let username: String
+    let password: String
+}
+
+private struct RegisterBody: Encodable {
+    let username: String
+    let password: String
+    let name: String
+    let invite_code: String
+}
+
+private struct ChangePasswordBody: Encodable {
+    let old_password: String
+    let new_password: String
+    let rotate_token: Bool
+}
+
+private struct AuthResponseDTO: Decodable {
+    let token: String
+    let user: UserProfile
+}
+
+private struct MeResponseDTO: Decodable {
+    let user: UserProfile
+}
+
 extension Conversation {
     fileprivate mutating func apply(_ d: ConversationDTO) {
         if let t = d.title, !t.isEmpty { title = t }
@@ -210,7 +239,48 @@ enum BackendAPI {
         }
     }
 
+    private static func publicCall<T: Decodable>(_ method: String, _ path: String, config: APIConfig,
+                                                 body: Data? = nil, as type: T.Type) async throws -> T {
+        var req = URLRequest(url: try url(path, config: config))
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        let (data, response) = try await ChatAPI.session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw APIError.badResponse
+        }
+    }
+
     private struct OK: Decodable {}
+
+    static func login(username: String, password: String, config: APIConfig) async throws -> (token: String, user: UserProfile) {
+        let body = try JSONEncoder().encode(LoginBody(username: username, password: password))
+        let res = try await publicCall("POST", "/auth/login", config: config, body: body, as: AuthResponseDTO.self)
+        return (res.token, res.user)
+    }
+
+    static func register(username: String, password: String, name: String, inviteCode: String, config: APIConfig) async throws -> (token: String, user: UserProfile) {
+        let body = try JSONEncoder().encode(RegisterBody(username: username, password: password, name: name, invite_code: inviteCode))
+        let res = try await publicCall("POST", "/auth/register", config: config, body: body, as: AuthResponseDTO.self)
+        return (res.token, res.user)
+    }
+
+    static func me(config: APIConfig) async throws -> UserProfile {
+        try await call("GET", "/me", config: config, as: MeResponseDTO.self).user
+    }
+
+    static func changePassword(oldPassword: String, newPassword: String, rotateToken: Bool, config: APIConfig) async throws -> (token: String, user: UserProfile) {
+        let body = try JSONEncoder().encode(ChangePasswordBody(old_password: oldPassword, new_password: newPassword, rotate_token: rotateToken))
+        let res = try await call("POST", "/auth/password", config: config, body: body, as: AuthResponseDTO.self)
+        return (res.token, res.user)
+    }
 
     static func listConversations(config: APIConfig) async throws -> [Conversation] {
         try await call("GET", "/conversations", config: config, as: ListDTO.self).data.map { Conversation($0) }

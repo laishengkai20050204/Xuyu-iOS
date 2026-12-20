@@ -291,7 +291,7 @@ struct EmptyState: View {
 
             if !configured {
                 Button(action: openSettings) {
-                    Text("去设置填写访问密码")
+                    Text("去设置选择模型")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
