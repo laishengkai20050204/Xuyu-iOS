@@ -128,6 +128,22 @@ private struct SendBody: Encodable {
     let effort: String
 }
 
+private struct ArtifactStateBody: Encodable {
+    let state: [String: JSONValue]
+}
+
+private struct ArtifactStateResp: Decodable {
+    let state_rev: Int
+}
+
+private struct ArtifactSubmitBody: Encodable {
+    let state: [String: JSONValue]
+    let summary: String?
+    let model: String
+    let system: String
+    let effort: String
+}
+
 private struct RenameBody: Encodable { let title: String }
 
 extension Conversation {
@@ -261,6 +277,26 @@ enum BackendAPI {
     static func rename(_ id: String, to title: String, config: APIConfig) async throws {
         let body = try JSONEncoder().encode(RenameBody(title: title))
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
+    }
+
+    /// 同步交互式 Artifact 状态（checklist / HTML / 表单草稿）到服务器
+    static func syncArtifactState(artifactID: String, state: [String: JSONValue], config: APIConfig) async throws -> Int {
+        let body = try JSONEncoder().encode(ArtifactStateBody(state: state))
+        return try await call("PATCH", "/artifacts/\(artifactID)/state", config: config, body: body, as: ArtifactStateResp.self).state_rev
+    }
+
+    /// 提交提问表单或交互式 HTML 结果，后端自动锁定状态并续跑会话
+    static func submitArtifact(artifactID: String, state: [String: JSONValue], summary: String?, config: APIConfig)
+        async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
+        let body = try JSONEncoder().encode(ArtifactSubmitBody(
+            state: state,
+            summary: summary,
+            model: config.model.trimmingCharacters(in: .whitespaces),
+            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            effort: config.effort
+        ))
+        let d = try await call("POST", "/artifacts/\(artifactID)/submit", config: config, body: body, as: SendDTO.self)
+        return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
     }
 
     static func uploadFile(data: Data, filename: String, mime: String, conversationID: String?, config: APIConfig) async throws -> FileAttachment {

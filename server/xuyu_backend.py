@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
-"""絮语后端 v2.2：极简内部智能体接口（submit / query / stop）+ 实时有序 trace + 多模态产物。
+"""絮语后端 v2.4：极简内部智能体（submit/query/stop）+ 双向同步 Artifact 状态表 + 提问表单续跑。
 
-架构分层：
-- 内部智能体层（agents/）：只实现 submit / query / stop，纯数据快照，零回调、零 DB 依赖；
-- 后端外壳（本文件）：负责认证、SQLite 持久化、工作区文件总管、后台 0.5s 巡检落盘与对话队列。
-
-HTTP 接口（v2.2，完全兼容 v2.1）：
-  GET    /v2/models
-  POST   /v2/files                               上传任意文件（原始二进制流，上限 100 MB）
-  GET    /v2/files/{id}                          下载/预览文件（支持 ETag 304 与 HTTP Range）
-  GET    /v2/conversations                       对话列表
-  GET    /v2/conversations/{id}                  对话详情（含 trace / attachments / artifacts / cards / stats）
-  PATCH  /v2/conversations/{id}                  改标题
-  DELETE /v2/conversations/{id}                  删除对话及工作区目录
-  POST   /v2/conversations/{id}/messages         提交任务（文本 + 任意附件）
-  GET    /v2/runs/{id}                           轻量轮询：运行中实时返回有序 trace（思考/工具调用）+ 进度 + 产物，
-                                                 命中 If-None-Match 返回 304；完成后一次返回完整 message
-  POST   /v2/runs/{id}/stop                      停止任务
+新增接口（v2.4）：
+  PATCH  /v2/artifacts/{id}/state                同步交互式 Artifact 状态（checklist / HTML / 表单草稿）
+  POST   /v2/artifacts/{id}/submit               提交表单或交互式 HTML 结果，锁定并自动续跑智能体会话
 """
 from __future__ import annotations
 
@@ -43,7 +30,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agents import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
 
-# 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)
 ACCESS = os.environ.pop("XUYU_ACCESS_CODE").strip()
 os.environ.pop("ATOMIC_SERVE_KEY", None)
@@ -162,9 +148,18 @@ def ensure_workspace(conv_id: str) -> tuple[str, str, str, str]:
     return ws, inbox, outbox, scratch
 
 
-def file_dto(row: dict) -> dict:
+def _loads_json(raw, default):
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def file_dto(row: dict, art_row: dict | None = None) -> dict:
     meta = _loads_json(row.get("meta_json"), {})
-    return {
+    out = {
         "id": row["id"],
         "kind": row["kind"],
         "title": meta.get("title") or row["name"],
@@ -174,15 +169,14 @@ def file_dto(row: dict) -> dict:
         "url": f"/v2/files/{row['id']}",
         "meta": meta,
     }
-
-
-def _loads_json(raw, default):
-    if not raw:
-        return default
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return default
+    if art_row is not None:
+        out["mode"] = art_row["mode"]
+        out["status"] = art_row["status"]
+        out["state"] = _loads_json(art_row.get("state_json"), {})
+        out["state_rev"] = int(art_row.get("state_rev") or 1)
+        if art_row.get("submit_label"):
+            out["submit_label"] = art_row["submit_label"]
+    return out
 
 
 # ================= 数据库 =================
@@ -220,6 +214,15 @@ def db_init():
         sha256 TEXT, rel_path TEXT NOT NULL, meta_json TEXT DEFAULT '{}', created_at REAL NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_files_conv ON files(conv_id);
     CREATE INDEX IF NOT EXISTS idx_files_msg ON files(msg_id);
+    CREATE TABLE IF NOT EXISTS artifacts(
+        id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, msg_id TEXT NOT NULL,
+        kind TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'static', title TEXT NOT NULL,
+        file_id TEXT, spec_json TEXT DEFAULT '{}', state_json TEXT DEFAULT '{}',
+        state_rev INTEGER DEFAULT 1, seen_rev INTEGER DEFAULT 1,
+        status TEXT DEFAULT 'open', submit_label TEXT DEFAULT '',
+        created_at REAL NOT NULL, updated_at REAL NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conv_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_msg ON artifacts(msg_id);
     """)
 
     run_cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
@@ -279,12 +282,114 @@ def cleanup_staging():
         x("DELETE FROM files WHERE id=?", (f["id"],))
 
 
-# ================= 活跃运行登记与后台巡检（连接纯快照引擎与 SQLite） =================
+# ================= 双向 Artifact 状态存储辅助 =================
+
+def register_stateful_artifact(
+    aid: str,
+    conv_id: str,
+    msg_id: str,
+    kind: str,
+    mode: str,
+    title: str,
+    file_id: str | None = None,
+    spec: dict | None = None,
+    initial_state: dict | None = None,
+    submit_label: str = "",
+) -> dict:
+    now = time.time()
+    with db_lock:
+        db.execute(
+            """INSERT OR IGNORE INTO artifacts(
+                   id, conv_id, msg_id, kind, mode, title, file_id,
+                   spec_json, state_json, state_rev, seen_rev, status, submit_label, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,1,1,'open',?,?,?)""",
+            (
+                aid, conv_id, msg_id, kind, mode, title, file_id,
+                json.dumps(spec or {}, ensure_ascii=False),
+                json.dumps(initial_state or {}, ensure_ascii=False),
+                submit_label or "",
+                now, now,
+            ),
+        )
+        row = dict(db.execute("SELECT * FROM artifacts WHERE id=?", (aid,)).fetchone())
+    return row
+
+
+def merge_artifact_states(msg_id: str, artifacts: list[dict], cards: list[dict]) -> tuple[list[dict], list[dict]]:
+    rows = q("SELECT * FROM artifacts WHERE msg_id=?", (msg_id,))
+    if not rows:
+        return artifacts, cards
+    by_id = {r["id"]: r for r in rows}
+
+    merged_arts = []
+    for a in artifacts:
+        a2 = dict(a)
+        r = by_id.get(a2.get("id"))
+        if r:
+            a2["mode"] = r["mode"]
+            a2["status"] = r["status"]
+            a2["state"] = _loads_json(r.get("state_json"), {})
+            a2["state_rev"] = int(r.get("state_rev") or 1)
+            if r.get("submit_label"):
+                a2["submit_label"] = r["submit_label"]
+        merged_arts.append(a2)
+
+    merged_cards = []
+    for c in cards:
+        c2 = dict(c)
+        r = by_id.get(c2.get("id"))
+        if r:
+            c2["mode"] = r["mode"]
+            c2["status"] = r["status"]
+            c2["state"] = _loads_json(r.get("state_json"), {})
+            c2["state_rev"] = int(r.get("state_rev") or 1)
+            if r.get("submit_label"):
+                c2["submit_label"] = r["submit_label"]
+        merged_cards.append(c2)
+
+    return merged_arts, merged_cards
+
+
+def format_artifact_submission(art_row: dict, state: dict, custom_summary: str) -> str:
+    title = art_row.get("title") or "交互提交"
+    if custom_summary:
+        body = custom_summary.strip()
+        if state:
+            raw_json = json.dumps(state, ensure_ascii=False)
+            if len(raw_json) <= 1500:
+                return f"{body}\n\n（来源：{title}，数据：`{raw_json}`）"
+        return body
+
+    spec = _loads_json(art_row.get("spec_json"), {})
+    fields = spec.get("fields") if isinstance(spec, dict) else None
+    lines = [f"【{title}】"]
+    if isinstance(fields, list) and fields:
+        for f in fields:
+            fid = f.get("id")
+            if fid not in state:
+                continue
+            val = state[fid]
+            label = f.get("label") or fid
+            unit = f.get("unit") or ""
+            if isinstance(val, list):
+                disp = "、".join(str(x) for x in val) if val else "（未选）"
+            elif isinstance(val, bool):
+                disp = "是" if val else "否"
+            elif isinstance(val, float) and val.is_integer():
+                disp = f"{int(val)}{unit}"
+            else:
+                disp = f"{val}{unit}"
+            lines.append(f"- {label}：{disp}")
+    else:
+        for k, v in state.items():
+            lines.append(f"- {k}：{json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}")
+    return "\n".join(lines)
+
+
+# ================= 活跃运行登记与后台巡检 =================
 
 AGENTS: list[AgentEngine] = []
 LOOP = asyncio.new_event_loop()
-
-# run_id -> {task_id, engine, conv_id, asst_msg_id, last_rev, last_state, ingested_refs, artifacts}
 live_runs: dict[str, dict] = {}
 
 
@@ -293,8 +398,6 @@ def agent_for(model: str) -> AgentEngine:
 
 
 class TaskInspector:
-    """只读任务查询视图，可选注入给智能体用于 list_tasks / task_detail。"""
-
     @staticmethod
     def _ago(t):
         if not t:
@@ -369,7 +472,6 @@ class TaskInspector:
 
 
 def ingest_artifact_ref(conv_id: str, asst_msg_id: str, ref: ArtifactRef) -> dict | None:
-    """将智能体产出的本地文件路径登记到 files 表并拷贝至 outbox/，返回对外 DTO。"""
     src = ref.path
     if not src or not os.path.isfile(src):
         return None
@@ -406,7 +508,23 @@ def ingest_artifact_ref(conv_id: str, asst_msg_id: str, ref: ArtifactRef) -> dic
              json.dumps(meta, ensure_ascii=False), now),
         )
         row = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
-    return file_dto(row)
+
+    mode = ref.mode if ref.mode in ("static", "synced", "prompt") else ("synced" if kind == "html" else "static")
+    art_row = None
+    if mode in ("synced", "prompt") or kind == "html":
+        art_row = register_stateful_artifact(
+            aid=fid,
+            conv_id=conv_id,
+            msg_id=asst_msg_id,
+            kind=kind,
+            mode=mode,
+            title=ref.title or orig_name,
+            file_id=fid,
+            spec={"name": orig_name, "mime": mime},
+            initial_state=ref.initial_state,
+            submit_label=ref.submit_label,
+        )
+    return file_dto(row, art_row)
 
 
 def history_before(conv_id: str, ord_: int) -> list[dict]:
@@ -419,7 +537,6 @@ def history_before(conv_id: str, ord_: int) -> list[dict]:
 
 
 async def dispatch_run(run_id: str):
-    """通过纯 submit(AgentInput) 把一个运行中任务投递给智能体引擎。"""
     run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
     if not run:
         return
@@ -446,6 +563,31 @@ async def dispatch_run(run_id: str):
     st_row = q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (run["conv_id"], engine.id))
     prior_state = _loads_json(st_row["state"], {}) if st_row else {}
 
+    # 收集本对话所有有状态 Artifact 的最新快照与自上轮以来的增量用户变更
+    art_rows = q("SELECT * FROM artifacts WHERE conv_id=? ORDER BY updated_at ASC", (run["conv_id"],))
+    artifacts_state: dict[str, dict] = {}
+    artifact_updates: list[dict] = []
+    updated_ids: list[tuple[int, str]] = []
+    for ar in art_rows:
+        st_obj = _loads_json(ar.get("state_json"), {})
+        entry = {
+            "id": ar["id"],
+            "kind": ar["kind"],
+            "mode": ar["mode"],
+            "title": ar["title"],
+            "status": ar["status"],
+            "state_rev": int(ar.get("state_rev") or 1),
+            "state": st_obj,
+        }
+        artifacts_state[ar["id"]] = entry
+        if int(ar.get("state_rev") or 1) > int(ar.get("seen_rev") or 1):
+            artifact_updates.append(entry)
+            updated_ids.append((int(ar.get("state_rev") or 1), ar["id"]))
+    if updated_ids:
+        with db_lock:
+            for rev_val, aid in updated_ids:
+                db.execute("UPDATE artifacts SET seen_rev=? WHERE id=?", (rev_val, aid))
+
     inp = AgentInput(
         session_key=run["conv_id"],
         title=conv["title"] if conv else "新对话",
@@ -461,6 +603,8 @@ async def dispatch_run(run_id: str):
         memory_path=MEMORY_PATH,
         history=history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
         prior_state=prior_state,
+        artifact_updates=artifact_updates,
+        artifacts_state=artifacts_state,
     )
 
     now = time.time()
@@ -475,12 +619,12 @@ async def dispatch_run(run_id: str):
             "last_rev": 0,
             "last_state": prior_state,
             "ingested_count": 0,
+            "registered_cards": set(),
             "artifacts": [],
         }
 
 
 def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
-    """同步一个活跃任务的最新快照到 SQLite（线程安全，供巡检循环和 HTTP 轮询共用）。"""
     next_conv_to_start: str | None = None
     with db_lock:
         meta = live_runs.get(run_id)
@@ -493,14 +637,12 @@ def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
             live_runs.pop(run_id, None)
             return None, []
 
-        # 检查对话是否已被删除
         run_row = q1("SELECT id, conv_id, asst_msg_id FROM runs WHERE id=?", (run_id,))
         if not run_row:
             live_runs.pop(run_id, None)
             engine.release(task_id)
             return None, []
 
-        # 持久化智能体内部状态更新（如 session_id）
         if snap.state_update is not None and snap.state_update != meta["last_state"]:
             meta["last_state"] = dict(snap.state_update)
             db.execute(
@@ -508,7 +650,7 @@ def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
                 (meta["conv_id"], engine.id, json.dumps(snap.state_update, ensure_ascii=False)),
             )
 
-        # 增量登记新产出的产物文件
+        # 增量登记文件产物
         ingested = meta["ingested_count"]
         if len(snap.artifacts) > ingested:
             for ref in snap.artifacts[ingested:]:
@@ -516,6 +658,28 @@ def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
                 if dto:
                     meta["artifacts"].append(dto)
             meta["ingested_count"] = len(snap.artifacts)
+
+        # 增量登记交互式原生卡片（form / checklist）至 artifacts 状态表
+        reg_cards = meta["registered_cards"]
+        for c in snap.cards:
+            cid = c.get("id")
+            if not cid or cid in reg_cards:
+                continue
+            ctype = c.get("type") or "key_value"
+            cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype == "checklist" else "static"))
+            if cmode in ("synced", "prompt"):
+                register_stateful_artifact(
+                    aid=cid,
+                    conv_id=meta["conv_id"],
+                    msg_id=meta["asst_msg_id"],
+                    kind=ctype,
+                    mode=cmode,
+                    title=c.get("title") or "卡片",
+                    spec={"fields": c.get("fields") or [], "items": c.get("items") or []},
+                    initial_state=c.get("state") or {},
+                    submit_label=c.get("submit_label") or "",
+                )
+            reg_cards.add(cid)
 
         artifacts_copy = list(meta["artifacts"])
         step_count = sum(1 for it in snap.trace if it.get("kind") == "step")
@@ -584,7 +748,6 @@ def sync_run(run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
 
 
 async def watch_active_runs():
-    """后台轻巡检：哪怕手机锁屏断网，也能在 0.5s 内把完成结果落盘并启动排队中的下一条。"""
     while True:
         await asyncio.sleep(WATCH_INTERVAL)
         with db_lock:
@@ -626,7 +789,6 @@ def submit_coro(coro):
 
 
 def recover_after_restart():
-    """服务重启时，标记之前中断的 running 任务为 error，并继续跑排队中的任务。"""
     now = time.time()
     interrupted = q("SELECT id, asst_msg_id, conv_id FROM runs WHERE status='running'")
     for r in interrupted:
@@ -650,7 +812,6 @@ def conv_title(text: str, attachments: list[dict]) -> str:
 
 
 def _synthesize_trace(m: dict) -> list[dict]:
-    """兼容旧版没有 trace_json 的历史消息。"""
     trace = _loads_json(m.get("trace_json"), [])
     if trace:
         return trace
@@ -695,7 +856,6 @@ def message_out(m: dict) -> dict:
             live_artifacts = arts
             live_cards = snap.cards
         else:
-            # 刚完成落盘，重读最新消息行
             fresh_m = q1("SELECT * FROM messages WHERE id=?", (m["id"],))
             if fresh_m:
                 m = fresh_m
@@ -710,6 +870,10 @@ def message_out(m: dict) -> dict:
             "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
         }
 
+    arts = live_artifacts if live_artifacts is not None else _loads_json(m.get("artifacts_json"), [])
+    cards = live_cards if live_cards is not None else _loads_json(m.get("cards_json"), [])
+    arts, cards = merge_artifact_states(m["id"], arts, cards)
+
     error_text = m.get("error_text") or (run["error"] if run and run["status"] == "error" else None)
     return {
         "id": m["id"],
@@ -720,8 +884,8 @@ def message_out(m: dict) -> dict:
         "run_id": m["run_id"],
         "created_at": m["created_at"],
         "attachments": _loads_json(m.get("attachments_json"), []),
-        "artifacts": live_artifacts if live_artifacts is not None else _loads_json(m.get("artifacts_json"), []),
-        "cards": live_cards if live_cards is not None else _loads_json(m.get("cards_json"), []),
+        "artifacts": arts,
+        "cards": cards,
         "steps": _loads_json(m.get("steps_json"), []),
         "trace": live_trace if live_trace is not None else _synthesize_trace(m),
         "thinking": m.get("thinking_text") or "",
@@ -855,6 +1019,7 @@ def delete_conversation(conv_id: str):
         db.execute("DELETE FROM runs WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM files WHERE conv_id=?", (conv_id,))
+        db.execute("DELETE FROM artifacts WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
         db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
     ws = os.path.join(WORKSPACES_ROOT, conv_id)
@@ -874,6 +1039,8 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
+    ("PATCH", re.compile(rf"^/v2/artifacts/{ID_RE}/state$"), "artifact_state"),
+    ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/submit$"), "artifact_submit"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
     ("GET", re.compile(rf"^/v2/conversations/{ID_RE}$"), "get"),
     ("PATCH", re.compile(rf"^/v2/conversations/{ID_RE}$"), "rename"),
@@ -887,7 +1054,7 @@ ROUTES = [
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "xuyu-backend/2.3"
+    server_version = "xuyu-backend/2.4"
 
     def log_message(self, fmt, *args):
         pass
@@ -924,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         if path == "/health":
-            return self._send(200, {"ok": True, "version": "2.3"})
+            return self._send(200, {"ok": True, "version": "2.4"})
         if path.startswith("/v1/"):
             return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in ROUTES:
@@ -950,6 +1117,78 @@ class Handler(BaseHTTPRequestHandler):
         if not out:
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
+
+    def r_artifact_state(self, artifact_id, query):
+        row = q1("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
+        if not row:
+            return self._err(404, "没有这个交互产物。")
+        if row["mode"] == "prompt" and row["status"] == "submitted":
+            return self._err(409, "该表单已提交并锁定。")
+        body = self._body()
+        state = body.get("state")
+        if not isinstance(state, dict):
+            return self._err(400, "state 必须是 JSON 对象。")
+        now = time.time()
+        new_rev = int(row.get("state_rev") or 1) + 1
+        with db_lock:
+            db.execute(
+                "UPDATE artifacts SET state_json=?, state_rev=?, updated_at=? WHERE id=?",
+                (json.dumps(state, ensure_ascii=False), new_rev, now, artifact_id),
+            )
+        self._send(200, {
+            "ok": True,
+            "id": artifact_id,
+            "state": state,
+            "state_rev": new_rev,
+            "status": row["status"],
+        })
+
+    def r_artifact_submit(self, artifact_id, query):
+        row = q1("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
+        if not row:
+            return self._err(404, "没有这个交互产物。")
+        if row["mode"] == "prompt" and row["status"] == "submitted":
+            return self._err(409, "该表单已经提交过了。")
+        body = self._body()
+        state = body.get("state")
+        if state is None:
+            state = _loads_json(row.get("state_json"), {})
+        if not isinstance(state, dict):
+            return self._err(400, "state 必须是 JSON 对象。")
+        summary = str(body.get("summary") or "").strip()
+
+        conv = q1("SELECT * FROM conversations WHERE id=?", (row["conv_id"],))
+        model = str(body.get("model") or (conv["model"] if conv else "") or "").strip()
+        if not model:
+            choices = AGENTS[0].model_choices() if AGENTS else []
+            model = choices[0]["id"] if choices else ""
+        if not model:
+            return self._err(400, "未指定模型。")
+
+        now = time.time()
+        new_rev = int(row.get("state_rev") or 1) + 1
+        new_status = "submitted" if row["mode"] == "prompt" else row["status"]
+        with db_lock:
+            db.execute(
+                "UPDATE artifacts SET state_json=?, state_rev=?, seen_rev=?, status=?, updated_at=? WHERE id=?",
+                (json.dumps(state, ensure_ascii=False), new_rev, new_rev, new_status, now, artifact_id),
+            )
+
+        submit_text = format_artifact_submission(row, state, summary)
+        code, resp = create_message(row["conv_id"], {
+            "text": submit_text,
+            "model": model,
+            "system": str(body.get("system") or ""),
+            "effort": str(body.get("effort") or ""),
+        })
+        if code == 200:
+            resp["artifact"] = {
+                "id": artifact_id,
+                "status": new_status,
+                "state": state,
+                "state_rev": new_rev,
+            }
+        self._send(code, resp)
 
     def r_upload_file(self, query):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1097,7 +1336,6 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def r_get_run(self, run_id, query):
-        # 若任务正在引擎中运行，按需拉一次最新快照（终态时顺带完成落盘）
         snap, live_arts = sync_run(run_id)
         run = q1("SELECT * FROM runs WHERE id=?", (run_id,))
         if not run:
@@ -1113,6 +1351,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             t0 = snap.started_at or run.get("started_at") or run.get("created_at") or time.time()
             step_cnt = sum(1 for it in snap.trace if it.get("kind") == "step")
+            merged_arts, merged_cards = merge_artifact_states(run["asst_msg_id"], live_arts, snap.cards)
             self._send(
                 200,
                 {
@@ -1125,14 +1364,13 @@ class Handler(BaseHTTPRequestHandler):
                         "elapsed_ms": max(0, int((time.time() - t0) * 1000)),
                     },
                     "trace": snap.trace,
-                    "artifacts": live_arts,
-                    "cards": snap.cards,
+                    "artifacts": merged_arts,
+                    "cards": merged_cards,
                 },
                 extra_headers={"ETag": etag},
             )
             return
 
-        # 排队在对话队列里尚未投递引擎，或已进入终态
         rev = int(run.get("rev") or 1)
         etag = f'"{run["status"]}-{rev}"'
         if self.headers.get("If-None-Match") == etag:
@@ -1177,7 +1415,6 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def r_legacy_events(self, run_id, query):
-        """兜底旧版流式 App：等待任务结束再发一次 end，防止旧客户端 404 疯狂重连震动。"""
         if not q1("SELECT id FROM runs WHERE id=?", (run_id,)):
             return self._err(404, "没有这条任务。")
         self.send_response(200)
@@ -1222,7 +1459,7 @@ if __name__ == "__main__":
     db_init()
     cleanup_staging()
     AGENTS.extend(build_agents(inspector=TaskInspector()))
-    log("智能体引擎 v2.2（submit/query/stop）：" + "、".join(a.id for a in AGENTS))
+    log("智能体引擎 v2.4（双向 Artifact + 提问续跑）：" + "、".join(a.id for a in AGENTS))
     threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
     submit_coro(watch_active_runs())
     recover_after_restart()

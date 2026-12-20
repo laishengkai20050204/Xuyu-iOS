@@ -26,7 +26,7 @@ struct UserAttachmentsView: View {
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
-    @State private var webPreview: (title: String, url: URL, isSVG: Bool)?
+    @State private var webPreview: (file: FileAttachment, url: URL)?
     @State private var fullImage: (UIImage, URL)?
     @State private var loadingID: String?
 
@@ -82,7 +82,7 @@ struct UserAttachmentsView: View {
         .quickLookPreview($quickLookURL)
         .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
             if let item = webPreview {
-                HTMLPreviewSheet(title: item.title, fileURL: item.url, isSVG: item.isSVG)
+                HTMLPreviewSheet(title: item.file.displayTitle, fileURL: item.url, isSVG: item.file.isSVG, artifact: nil)
             }
         }
         .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
@@ -99,7 +99,7 @@ struct UserAttachmentsView: View {
             defer { loadingID = nil }
             if let url = try? await BackendAPI.downloadFile(file, config: settings.config) {
                 if file.isWebPreviewable {
-                    webPreview = (file.displayTitle, url, file.isSVG)
+                    webPreview = (file, url)
                 } else {
                     quickLookURL = url
                 }
@@ -108,14 +108,14 @@ struct UserAttachmentsView: View {
     }
 }
 
-// MARK: - 智能体产物列表（内嵌位图 / HTML & SVG 交互预览卡 / 原生 QuickLook 文件卡）
+// MARK: - 智能体产物列表（内嵌位图 / 双向同步 HTML & SVG 预览卡 / 原生 QuickLook 文件卡）
 
 struct ArtifactsListView: View {
     let artifacts: [FileAttachment]
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
-    @State private var webPreview: (title: String, url: URL, isSVG: Bool)?
+    @State private var webPreview: (file: FileAttachment, url: URL)?
     @State private var fullImage: (UIImage, URL)?
     @State private var loadingID: String?
     @State private var errorTip: String?
@@ -135,7 +135,12 @@ struct ArtifactsListView: View {
         .quickLookPreview($quickLookURL)
         .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
             if let item = webPreview {
-                HTMLPreviewSheet(title: item.title, fileURL: item.url, isSVG: item.isSVG)
+                HTMLPreviewSheet(
+                    title: item.file.displayTitle,
+                    fileURL: item.url,
+                    isSVG: item.file.isSVG,
+                    artifact: item.file.isInteractive ? item.file : nil
+                )
             }
         }
         .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
@@ -179,12 +184,15 @@ struct ArtifactsListView: View {
                 if loadingID == item.id {
                     ProgressView().controlSize(.small).tint(Theme.accent)
                 } else {
-                    Text(item.isWebPreviewable ? "打开" : "预览")
+                    Text(actionBadge(for: item))
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(item.isSubmitted ? Theme.secondaryInk : Theme.accent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Theme.accentSoft, in: Capsule())
+                        .background(
+                            (item.isSubmitted ? Theme.surfaceSubtle : Theme.accentSoft),
+                            in: Capsule()
+                        )
                 }
             }
             .padding(12)
@@ -200,8 +208,23 @@ struct ArtifactsListView: View {
 
     private func subtitle(for item: FileAttachment) -> String {
         if item.isSVG { return "矢量图预览 · \(item.formattedSize)" }
-        if item.isHTML { return "交互式预览 · \(item.formattedSize)" }
+        if item.isHTML {
+            if item.mode == "prompt" {
+                return item.isSubmitted ? "交互页面 · 已提交" : "交互页面 · 待操作提交"
+            }
+            if let rev = item.stateRev, rev > 1 {
+                return "交互页面 · 状态已同步"
+            }
+            return "交互式预览 · \(item.formattedSize)"
+        }
         return "\(item.fileExtension) · \(item.formattedSize)"
+    }
+
+    private func actionBadge(for item: FileAttachment) -> String {
+        if item.isHTML && item.mode == "prompt" {
+            return item.isSubmitted ? "查看" : "去填写"
+        }
+        return item.isWebPreviewable ? "打开" : "预览"
     }
 
     private func openArtifact(_ item: FileAttachment) {
@@ -212,7 +235,7 @@ struct ArtifactsListView: View {
             do {
                 let localURL = try await BackendAPI.downloadFile(item, config: settings.config)
                 if item.isWebPreviewable {
-                    webPreview = (item.displayTitle, localURL, item.isSVG)
+                    webPreview = (item, localURL)
                 } else {
                     quickLookURL = localURL
                 }
@@ -366,17 +389,34 @@ private struct OptionalAspectRatio: ViewModifier {
     }
 }
 
-// MARK: - 原生结构化卡片（指标 / 键值 / 清单）
+// MARK: - 原生结构化卡片（指标 / 键值 / 双向同步清单 / 提问与确认表单）
 
 struct NativeCardView: View {
     let card: ArtifactCard
-    @State private var checkedState: [String: Bool] = [:]
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
 
     var body: some View {
+        if card.type == "form" {
+            InteractiveFormCardView(card: card)
+        } else {
+            standardCardBody
+        }
+    }
+
+    private var standardCardBody: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(card.title)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(Theme.secondaryInk)
+            HStack {
+                Text(card.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                Spacer()
+                if card.type == "checklist" && (store.syncedArtifacts.contains(card.id) || (card.stateRev ?? 1) > 1) {
+                    Label("已同步", systemImage: "checkmark.icloud")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
+            }
 
             switch card.type {
             case "metrics":
@@ -400,12 +440,22 @@ struct NativeCardView: View {
                 }
 
             case "checklist":
+                let checkedMap = card.state?["checked"]?.objectValue ?? [:]
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(card.items) { item in
-                        let isOn = checkedState[item.id] ?? (item.checked ?? false)
+                        let isOn = checkedMap[item.id]?.boolValue ?? (item.checked ?? false)
                         Button {
                             Haptics.selection()
-                            checkedState[item.id] = !isOn
+                            var nextMap = checkedMap
+                            for it in card.items where nextMap[it.id] == nil {
+                                nextMap[it.id] = .bool(it.checked ?? false)
+                            }
+                            nextMap[item.id] = .bool(!isOn)
+                            store.syncArtifactState(
+                                artifactID: card.id,
+                                state: ["checked": .object(nextMap)],
+                                config: settings.config
+                            )
                         } label: {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
@@ -466,30 +516,489 @@ struct NativeCardView: View {
     }
 }
 
-// MARK: - 交互式 HTML & SVG 产物预览（类 Claude Artifacts）
+// MARK: - 原生交互式提问 / 确认表单卡片（ask_user Artifact）
+
+struct InteractiveFormCardView: View {
+    let card: ArtifactCard
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+
+    @State private var values: [String: JSONValue] = [:]
+    @State private var customText: [String: String] = [:]
+    @State private var customSelected: Set<String> = []
+    @State private var initialized = false
+
+    private var fields: [FormField] { card.fields ?? [] }
+    private var isSubmitted: Bool { card.isSubmitted }
+    private var isSubmitting: Bool { store.submittingArtifacts.contains(card.id) }
+
+    private var canSubmit: Bool {
+        guard !isSubmitted && !isSubmitting else { return false }
+        for f in fields where (f.required ?? false) {
+            let v = resolvedValue(for: f)
+            switch v {
+            case .null: return false
+            case .string(let s): if s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+            case .array(let a): if a.isEmpty { return false }
+            default: break
+            }
+        }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 卡片头部：标题 + 状态徽标
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: isSubmitted ? "checkmark.circle.fill" : "questionmark.bubble.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(isSubmitted ? Theme.secondaryInk : Theme.accent)
+                Text(card.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
+                Text(isSubmitted ? "已提交" : "待确认")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isSubmitted ? Theme.secondaryInk : Theme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(isSubmitted ? Theme.surfaceSubtle : Theme.accentSoft, in: Capsule())
+            }
+
+            if let desc = card.description, !desc.isEmpty {
+                Text(desc)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineSpacing(3)
+            }
+
+            // 表单字段区
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(fields) { field in
+                    fieldView(field)
+                }
+            }
+            .disabled(isSubmitted || isSubmitting)
+            .opacity(isSubmitted ? 0.85 : 1)
+
+            // 底部提交按钮
+            if !isSubmitted {
+                Button {
+                    submitForm()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isSubmitting {
+                            ProgressView().controlSize(.small).tint(.white)
+                        }
+                        Text(isSubmitting ? "正在提交…" : (card.submitLabel ?? "提交并继续"))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(
+                        canSubmit ? Theme.accent : Theme.tertiaryInk.opacity(0.45),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    )
+                }
+                .buttonStyle(PressableStyle(scale: 0.98))
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(isSubmitted ? Theme.hairline : Theme.accent.opacity(0.35), lineWidth: 0.9)
+        }
+        .onAppear { seedInitialValues() }
+        .onChange(of: card.state) { _, _ in
+            if isSubmitted {
+                initialized = false
+                seedInitialValues()
+            }
+        }
+    }
+
+    private func seedInitialValues() {
+        guard !initialized else { return }
+        initialized = true
+        var initMap: [String: JSONValue] = [:]
+        for f in fields {
+            if let existing = card.state?[f.id] {
+                initMap[f.id] = existing
+                if f.type == "single_choice", let s = existing.stringValue,
+                   let opts = f.options, !opts.contains(s), !s.isEmpty {
+                    customSelected.insert(f.id)
+                    customText[f.id] = s
+                }
+            } else if let def = f.defaultValue {
+                initMap[f.id] = def
+            } else if f.type == "toggle" {
+                initMap[f.id] = .bool(false)
+            } else if f.type == "slider" {
+                initMap[f.id] = .number(f.min ?? 0)
+            } else if f.type == "multi_choice" {
+                initMap[f.id] = .array([])
+            }
+        }
+        values = initMap
+    }
+
+    private func resolvedValue(for f: FormField) -> JSONValue {
+        if f.type == "single_choice", customSelected.contains(f.id) {
+            return .string((customText[f.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if f.type == "multi_choice" {
+            var arr = (values[f.id]?.arrayValue ?? []).compactMap(\.stringValue)
+            if customSelected.contains(f.id) {
+                let extra = (customText[f.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !extra.isEmpty && !arr.contains(extra) { arr.append(extra) }
+            }
+            return .array(arr.map { .string($0) })
+        }
+        return values[f.id] ?? .null
+    }
+
+    private func submitForm() {
+        Haptics.send()
+        var finalState: [String: JSONValue] = [:]
+        var lines = ["【\(card.title)】"]
+        for f in fields {
+            let val = resolvedValue(for: f)
+            if val == .null { continue }
+            finalState[f.id] = val
+            let unit = f.unit ?? ""
+            let display: String
+            switch val {
+            case .array(let arr):
+                let strs = arr.compactMap(\.stringValue)
+                display = strs.isEmpty ? "未选择" : strs.joined(separator: "、")
+            case .bool(let b):
+                display = b ? "是" : "否"
+            case .number(let d):
+                display = (d.rounded() == d ? "\(Int(d))" : String(format: "%.1f", d)) + unit
+            case .string(let s):
+                display = s + unit
+            default:
+                display = "-"
+            }
+            lines.append("- \(f.label)：\(display)")
+        }
+        store.submitArtifact(
+            artifactID: card.id,
+            title: card.title,
+            state: finalState,
+            summary: lines.joined(separator: "\n"),
+            config: settings.config
+        )
+    }
+
+    @ViewBuilder
+    private func fieldView(_ f: FormField) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if f.type != "toggle" {
+                HStack(spacing: 4) {
+                    Text(f.label)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    if (f.required ?? false) && !isSubmitted {
+                        Text("*")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    if f.type == "slider" {
+                        Spacer()
+                        let cur = values[f.id]?.doubleValue ?? f.min ?? 0
+                        let txt = cur.rounded() == cur ? "\(Int(cur))" : String(format: "%.1f", cur)
+                        Text(txt + (f.unit ?? ""))
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                            .monospacedDigit()
+                    }
+                }
+            }
+
+            switch f.type {
+            case "single_choice":
+                singleChoiceView(f)
+            case "multi_choice":
+                multiChoiceView(f)
+            case "toggle":
+                Toggle(isOn: Binding(
+                    get: { values[f.id]?.boolValue ?? false },
+                    set: {
+                        Haptics.selection()
+                        values[f.id] = .bool($0)
+                    }
+                )) {
+                    Text(f.label)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                }
+                .tint(Theme.accent)
+            case "slider":
+                let lo = f.min ?? 0
+                let hi = max(f.max ?? 100, lo + 1)
+                let step = f.step ?? 1
+                Slider(
+                    value: Binding(
+                        get: { values[f.id]?.doubleValue ?? lo },
+                        set: { values[f.id] = .number($0) }
+                    ),
+                    in: lo...hi,
+                    step: step
+                )
+                .tint(Theme.accent)
+            default:
+                TextField(f.placeholder ?? "请输入…", text: Binding(
+                    get: { values[f.id]?.stringValue ?? "" },
+                    set: { values[f.id] = .string($0) }
+                ), axis: .vertical)
+                .font(.system(size: 14.5))
+                .foregroundStyle(Theme.ink)
+                .tint(Theme.accent)
+                .lineLimit(1...4)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(Theme.surfaceSubtle.opacity(0.7), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            }
+        }
+    }
+
+    private func singleChoiceView(_ f: FormField) -> some View {
+        let opts = f.options ?? []
+        let selected = customSelected.contains(f.id) ? nil : values[f.id]?.stringValue
+        return VStack(alignment: .leading, spacing: 7) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 7)], spacing: 7) {
+                ForEach(opts, id: \.self) { opt in
+                    let isSel = (selected == opt)
+                    Button {
+                        Haptics.selection()
+                        customSelected.remove(f.id)
+                        values[f.id] = .string(opt)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isSel ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(isSel ? Theme.accent : Theme.tertiaryInk)
+                            Text(opt)
+                                .font(.system(size: 13.5, weight: isSel ? .semibold : .regular))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            isSel ? Theme.accentSoft : Theme.surfaceSubtle.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(isSel ? Theme.accent.opacity(0.6) : Theme.hairline, lineWidth: 0.8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if f.allowCustom ?? false {
+                    let isOther = customSelected.contains(f.id)
+                    Button {
+                        Haptics.selection()
+                        customSelected.insert(f.id)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isOther ? "checkmark.circle.fill" : "pencil.circle")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(isOther ? Theme.accent : Theme.tertiaryInk)
+                            Text("其他")
+                                .font(.system(size: 13.5, weight: isOther ? .semibold : .regular))
+                                .foregroundStyle(Theme.ink)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            isOther ? Theme.accentSoft : Theme.surfaceSubtle.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(isOther ? Theme.accent.opacity(0.6) : Theme.hairline, lineWidth: 0.8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if (f.allowCustom ?? false) && customSelected.contains(f.id) {
+                TextField(f.placeholder ?? "输入自定义选项…", text: Binding(
+                    get: { customText[f.id] ?? "" },
+                    set: { customText[f.id] = $0 }
+                ))
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.ink)
+                .tint(Theme.accent)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(Theme.surfaceSubtle.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private func multiChoiceView(_ f: FormField) -> some View {
+        let opts = f.options ?? []
+        let chosen = Set((values[f.id]?.arrayValue ?? []).compactMap(\.stringValue))
+        return VStack(alignment: .leading, spacing: 7) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 7)], spacing: 7) {
+                ForEach(opts, id: \.self) { opt in
+                    let isSel = chosen.contains(opt)
+                    Button {
+                        Haptics.selection()
+                        var arr = (values[f.id]?.arrayValue ?? []).compactMap(\.stringValue)
+                        if let idx = arr.firstIndex(of: opt) {
+                            arr.remove(at: idx)
+                        } else {
+                            arr.append(opt)
+                        }
+                        values[f.id] = .array(arr.map { .string($0) })
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isSel ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(isSel ? Theme.accent : Theme.tertiaryInk)
+                            Text(opt)
+                                .font(.system(size: 13.5, weight: isSel ? .semibold : .regular))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            isSel ? Theme.accentSoft : Theme.surfaceSubtle.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(isSel ? Theme.accent.opacity(0.6) : Theme.hairline, lineWidth: 0.8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if f.allowCustom ?? false {
+                    let isOther = customSelected.contains(f.id)
+                    Button {
+                        Haptics.selection()
+                        if isOther { customSelected.remove(f.id) } else { customSelected.insert(f.id) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isOther ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(isOther ? Theme.accent : Theme.tertiaryInk)
+                            Text("补充其他")
+                                .font(.system(size: 13.5, weight: isOther ? .semibold : .regular))
+                                .foregroundStyle(Theme.ink)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            isOther ? Theme.accentSoft : Theme.surfaceSubtle.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(isOther ? Theme.accent.opacity(0.6) : Theme.hairline, lineWidth: 0.8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if (f.allowCustom ?? false) && customSelected.contains(f.id) {
+                TextField(f.placeholder ?? "输入补充项…", text: Binding(
+                    get: { customText[f.id] ?? "" },
+                    set: { customText[f.id] = $0 }
+                ))
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.ink)
+                .tint(Theme.accent)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(Theme.surfaceSubtle.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+}
+
+// MARK: - 交互式 HTML & SVG 产物预览（内置 window.xuyu 双向状态桥接）
 
 struct HTMLPreviewSheet: View {
     let title: String
     let fileURL: URL
     var isSVG: Bool = false
+    var artifact: FileAttachment? = nil
+
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
+    @State private var syncBadge = false
 
     var body: some View {
         NavigationStack {
-            LocalWebContentView(fileURL: fileURL, inlineHTML: isSVG ? svgWrappedHTML() : nil)
-                .ignoresSafeArea(edges: .bottom)
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+            LocalWebContentView(
+                fileURL: fileURL,
+                inlineHTML: isSVG ? svgWrappedHTML() : nil,
+                artifact: isSVG ? nil : artifact,
+                onStateChange: { nextState in
+                    guard let art = artifact else { return }
+                    store.syncArtifactState(artifactID: art.id, state: nextState, config: settings.config)
+                    withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
+                },
+                onSubmit: { payload, summary in
+                    guard let art = artifact else { return }
+                    Haptics.send()
+                    store.submitArtifact(
+                        artifactID: art.id,
+                        title: art.displayTitle,
+                        state: payload,
+                        summary: summary ?? "",
+                        config: settings.config
+                    )
+                    dismiss()
+                }
+            )
+            .ignoresSafeArea(edges: .bottom)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    HStack(spacing: 8) {
                         ShareLink(item: fileURL) {
                             Image(systemName: "square.and.arrow.up")
                         }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { dismiss() }
+                        if syncBadge {
+                            Image(systemName: "checkmark.icloud")
+                                .font(.caption)
+                                .foregroundStyle(Theme.accent)
+                                .transition(.opacity)
+                        }
                     }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
     }
 
@@ -531,26 +1040,95 @@ struct InlineWebPreviewSheet: View {
 
     var body: some View {
         NavigationStack {
-            LocalWebContentView(fileURL: nil, inlineHTML: isSVG ? Self.wrapSVG(code) : code)
-                .ignoresSafeArea(edges: .bottom)
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { dismiss() }
-                    }
+            LocalWebContentView(
+                fileURL: nil,
+                inlineHTML: isSVG ? Self.wrapSVG(code) : code,
+                artifact: nil,
+                onStateChange: { _ in },
+                onSubmit: { _, _ in }
+            )
+            .ignoresSafeArea(edges: .bottom)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
                 }
+            }
         }
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
     }
 }
 
 private struct LocalWebContentView: UIViewRepresentable {
     let fileURL: URL?
     let inlineHTML: String?
+    let artifact: FileAttachment?
+    let onStateChange: ([String: JSONValue]) -> Void
+    let onSubmit: ([String: JSONValue], String?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onStateChange: onStateChange, onSubmit: onSubmit)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
+        let ucc = WKUserContentController()
+
+        if let art = artifact {
+            ucc.add(WeakScriptMessageHandler(target: context.coordinator), name: "xuyuBridge")
+            let initJSON = JSONValue.encodeDictToJSONString(art.state ?? [:])
+            let mode = art.mode ?? "synced"
+            let status = art.status ?? "open"
+            let js = """
+            (function() {
+              var initialState = \(initJSON);
+              window.xuyu = {
+                artifactId: \(Self.jsString(art.id)),
+                mode: \(Self.jsString(mode)),
+                status: \(Self.jsString(status)),
+                state: initialState,
+                _listeners: [],
+                setState: function(next) {
+                  if (!next || typeof next !== 'object' || Array.isArray(next)) return;
+                  this.state = next;
+                  try {
+                    window.webkit.messageHandlers.xuyuBridge.postMessage({ type: 'setState', state: next });
+                  } catch (e) {}
+                  for (var i = 0; i < this._listeners.length; i++) {
+                    try { this._listeners[i](next); } catch (e) {}
+                  }
+                },
+                submit: function(payload, summary) {
+                  var data = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload : this.state;
+                  this.state = data;
+                  this.status = 'submitted';
+                  try {
+                    window.webkit.messageHandlers.xuyuBridge.postMessage({
+                      type: 'submit',
+                      state: data,
+                      summary: (typeof summary === 'string') ? summary : ''
+                    });
+                  } catch (e) {}
+                },
+                onStateChange: function(fn) {
+                  if (typeof fn === 'function') this._listeners.push(fn);
+                }
+              };
+            })();
+            """
+            ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        cfg.userContentController = ucc
+
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
         web.backgroundColor = .clear
@@ -562,7 +1140,47 @@ private struct LocalWebContentView: UIViewRepresentable {
         return web
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onStateChange = onStateChange
+        context.coordinator.onSubmit = onSubmit
+    }
+
+    private static func jsString(_ s: String) -> String {
+        let escaped = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        return "\"\(escaped)\""
+    }
+
+    final class Coordinator: NSObject, WKScriptMessageHandler {
+        var onStateChange: ([String: JSONValue]) -> Void
+        var onSubmit: ([String: JSONValue], String?) -> Void
+
+        init(onStateChange: @escaping ([String: JSONValue]) -> Void,
+             onSubmit: @escaping ([String: JSONValue], String?) -> Void) {
+            self.onStateChange = onStateChange
+            self.onSubmit = onSubmit
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "xuyuBridge",
+                  let body = message.body as? [String: Any],
+                  let type = body["type"] as? String else { return }
+            let rawState = body["state"] as? [String: Any] ?? [:]
+            let mapped = rawState.mapValues { JSONValue.fromAny($0) }
+            if type == "setState" {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onStateChange(mapped)
+                }
+            } else if type == "submit" {
+                let summary = (body["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSubmit(mapped, (summary?.isEmpty ?? true) ? nil : summary)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - 全屏缩放图片查看器

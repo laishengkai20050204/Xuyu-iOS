@@ -1,5 +1,124 @@
 import Foundation
 
+// MARK: - 通用强类型 JSONValue（供双向 Artifact 状态同步与表单值安全编解码）
+
+enum JSONValue: Codable, Equatable, Hashable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? c.decode(Int.self) {
+            self = .number(Double(i))
+        } else if let d = try? c.decode(Double.self) {
+            self = .number(d)
+        } else if let s = try? c.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? c.decode([JSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? c.decode([String: JSONValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try c.encode(s)
+        case .number(let d):
+            if d.isFinite, d.rounded() == d, abs(d) < Double(Int.max) {
+                try c.encode(Int(d))
+            } else {
+                try c.encode(d)
+            }
+        case .bool(let b): try c.encode(b)
+        case .array(let a): try c.encode(a)
+        case .object(let o): try c.encode(o)
+        case .null: try c.encodeNil()
+        }
+    }
+
+    var stringValue: String? {
+        switch self {
+        case .string(let s): return s
+        case .number(let d):
+            return d.rounded() == d ? String(Int(d)) : String(d)
+        case .bool(let b): return b ? "true" : "false"
+        default: return nil
+        }
+    }
+
+    var doubleValue: Double? {
+        switch self {
+        case .number(let d): return d
+        case .string(let s): return Double(s)
+        default: return nil
+        }
+    }
+
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    var arrayValue: [JSONValue]? {
+        if case .array(let a) = self { return a }
+        return nil
+    }
+
+    var objectValue: [String: JSONValue]? {
+        if case .object(let o) = self { return o }
+        return nil
+    }
+
+    func toAny() -> Any {
+        switch self {
+        case .string(let s): return s
+        case .number(let d): return d.rounded() == d && abs(d) < Double(Int.max) ? Int(d) : d
+        case .bool(let b): return b
+        case .array(let a): return a.map { $0.toAny() }
+        case .object(let o): return o.mapValues { $0.toAny() }
+        case .null: return NSNull()
+        }
+    }
+
+    static func fromAny(_ raw: Any) -> JSONValue {
+        if raw is NSNull { return .null }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .bool(num.boolValue)
+            }
+            return .number(num.doubleValue)
+        }
+        if let s = raw as? String { return .string(s) }
+        if let arr = raw as? [Any] { return .array(arr.map { fromAny($0) }) }
+        if let dict = raw as? [String: Any] {
+            return .object(dict.mapValues { fromAny($0) })
+        }
+        return .string(String(describing: raw))
+    }
+
+    static func encodeDictToJSONString(_ dict: [String: JSONValue]) -> String {
+        let obj = dict.mapValues { $0.toAny() }
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+}
+
 // MARK: - 附件与多模态产物
 
 struct FileMeta: Codable, Equatable, Hashable {
@@ -16,13 +135,24 @@ struct FileMeta: Codable, Equatable, Hashable {
 
 struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
     var id: String
-    var kind: String            // image / html / pdf / audio / video / file
+    var kind: String            // image / svg / html / pdf / audio / video / file
     var title: String?
     var name: String
     var mime: String
     var size: Int
     var url: String
     var meta: FileMeta?
+    var mode: String?           // static / synced / prompt
+    var status: String?         // open / submitted
+    var state: [String: JSONValue]?
+    var stateRev: Int?
+    var submitLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, name, mime, size, url, meta, mode, status, state
+        case stateRev = "state_rev"
+        case submitLabel = "submit_label"
+    }
 
     var displayTitle: String {
         let t = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,6 +163,8 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
     var isImage: Bool { kind == "image" && !isSVG }
     var isHTML: Bool { kind == "html" }
     var isWebPreviewable: Bool { isHTML || isSVG }
+    var isInteractive: Bool { isHTML && (mode == "synced" || mode == "prompt" || mode == nil) }
+    var isSubmitted: Bool { status == "submitted" }
 
     var fileExtension: String {
         let ext = (name as NSString).pathExtension.uppercased()
@@ -65,7 +197,28 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
-// MARK: - 原生结构化卡片
+// MARK: - 原生结构化卡片与提问/确认表单
+
+struct FormField: Identifiable, Codable, Equatable {
+    var id: String
+    var type: String           // single_choice / multi_choice / text / toggle / slider
+    var label: String
+    var options: [String]?
+    var allowCustom: Bool?
+    var placeholder: String?
+    var min: Double?
+    var max: Double?
+    var step: Double?
+    var unit: String?
+    var defaultValue: JSONValue?
+    var required: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, label, options, placeholder, min, max, step, unit, required
+        case allowCustom = "allow_custom"
+        case defaultValue = "default"
+    }
+}
 
 struct CardItem: Identifiable, Codable, Equatable {
     var id: String { label + "|" + (value ?? "") + "|" + (detail ?? "") }
@@ -78,9 +231,63 @@ struct CardItem: Identifiable, Codable, Equatable {
 
 struct ArtifactCard: Identifiable, Codable, Equatable {
     var id: String
-    var type: String           // metrics / key_value / checklist
+    var type: String           // metrics / key_value / checklist / form
+    var mode: String?          // static / synced / prompt
+    var status: String?        // open / submitted
     var title: String
+    var description: String?
+    var submitLabel: String?
     var items: [CardItem]
+    var fields: [FormField]?
+    var state: [String: JSONValue]?
+    var stateRev: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, mode, status, title, description, items, fields, state
+        case submitLabel = "submit_label"
+        case stateRev = "state_rev"
+    }
+
+    init(id: String,
+         type: String,
+         mode: String? = nil,
+         status: String? = "open",
+         title: String,
+         description: String? = nil,
+         submitLabel: String? = nil,
+         items: [CardItem] = [],
+         fields: [FormField]? = nil,
+         state: [String: JSONValue]? = nil,
+         stateRev: Int? = 1) {
+        self.id = id
+        self.type = type
+        self.mode = mode
+        self.status = status
+        self.title = title
+        self.description = description
+        self.submitLabel = submitLabel
+        self.items = items
+        self.fields = fields
+        self.state = state
+        self.stateRev = stateRev
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "key_value"
+        mode = try? c.decodeIfPresent(String.self, forKey: .mode)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "卡片"
+        description = try? c.decodeIfPresent(String.self, forKey: .description)
+        submitLabel = try? c.decodeIfPresent(String.self, forKey: .submitLabel)
+        items = (try? c.decodeIfPresent([CardItem].self, forKey: .items)) ?? []
+        fields = try? c.decodeIfPresent([FormField].self, forKey: .fields)
+        state = try? c.decodeIfPresent([String: JSONValue].self, forKey: .state)
+        stateRev = try? c.decodeIfPresent(Int.self, forKey: .stateRev)
+    }
+
+    var isSubmitted: Bool { status == "submitted" }
 }
 
 // MARK: - 有序执行轨迹（thinking / step / note）与工具步骤
@@ -209,7 +416,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var clientID: String
     var role: Role
     var content: String
-    var status: String              // queued / running / done / stopped / error
+    var status: String
     var model: String?
     var runID: String?
     var date: Date
@@ -289,7 +496,6 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var stableID: String { clientID }
     var isActive: Bool { status == "running" || status == "queued" }
 
-    /// 优先使用有序交错 trace；兼容旧缓存或旧消息时自动回退拼装。
     var effectiveTrace: [TraceItem] {
         if !trace.isEmpty { return trace }
         var out: [TraceItem] = []

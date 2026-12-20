@@ -2,9 +2,9 @@
 
 后端与具体智能体引擎之间完全单向解耦：
 - 零回调、零 RunContext、零 SQLite/HTTP 依赖；
-- 输入只传纯数据 AgentInput（文本、本地文件路径、工作区目录、历史上下文）；
-- 输出只靠引擎维护内存快照 AgentSnapshot（含按时间顺序交错排列的 trace 数组：
-  thinking / step / note，以及 artifacts / cards / content / stats）；
+- 输入只传纯数据 AgentInput（文本、本地文件路径、工作区目录、历史上下文、
+  用户在交互式 Artifact 中的增量状态变更 artifact_updates 与全量只读快照 artifacts_state）；
+- 输出只靠引擎维护内存快照 AgentSnapshot（有序 trace + artifacts + cards + content + stats）；
 - 后端只需调用：
     1. task_id = await engine.submit(inp)
     2. snap = engine.query(task_id)
@@ -29,6 +29,9 @@ class ArtifactRef:
     path: str
     title: str = ""
     kind: str | None = None
+    mode: str = ""                 # static / synced / prompt（空则按类型默认：html->synced，其余->static）
+    submit_label: str = ""
+    initial_state: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -47,6 +50,8 @@ class AgentInput:
     memory_path: str = ""
     history: list[dict] = field(default_factory=list)
     prior_state: dict = field(default_factory=dict)
+    artifact_updates: list[dict] = field(default_factory=list)
+    artifacts_state: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass

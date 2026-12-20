@@ -1,11 +1,12 @@
-"""Claude Agent SDK 引擎实现（严格遵循 submit / query / stop 极简接口）。
+"""Claude Agent SDK 引擎实现（v2.4：submit / query / stop + 双向同步 Artifact + ask_user 提问表单）。
 
-特点：
-- 不直接接触 SQLite 或 HTTP，只在内存里维护线程安全的 AgentSnapshot；
-- 关闭逐字 token 流（include_partial_messages=False），按轮次把思考过程（thinking）
-  和工具调用（step：开始即标 running=True，返回结果即标 running=False）按真实发生顺序
-  写入 snapshot.trace，手机端可像 Claude App 一样实时展开查看过程；
-- 通过进程内 MCP 工具 emit_artifact / emit_card 输出任意文件产物与原生结构化卡片。
+MCP 工具（xuyu）：
+- list_tasks / task_detail：查看其他后台任务
+- emit_artifact：交付文件/图片/SVG/HTML 产物（HTML 默认支持 window.xuyu 双向状态同步与提交）
+- emit_card：交付原生卡片（metrics / key_value / checklist，checklist 默认双向状态同步）
+- ask_user：向用户发出原生交互式提问/确认表单（单选、多选、文本、开关、滑块），提交后自动续跑
+- read_artifact_state：读取本对话中交互式 Artifact 的最新状态
+- read_memory / update_memory：跨对话长期记忆 MEMORY.md
 """
 from __future__ import annotations
 
@@ -51,6 +52,8 @@ PRIMARY = {
     "Skill": "skill",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_card": "title",
+    "mcp__xuyu__ask_user": "title",
+    "mcp__xuyu__read_artifact_state": "artifact_id",
     "mcp__xuyu__update_memory": "summary",
 }
 
@@ -62,6 +65,8 @@ TOOL_LABELS = {
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
     "mcp__xuyu__emit_card": "生成卡片",
+    "mcp__xuyu__ask_user": "向你提问",
+    "mcp__xuyu__read_artifact_state": "读取交互状态",
     "mcp__xuyu__read_memory": "读取记忆",
     "mcp__xuyu__update_memory": "更新记忆",
 }
@@ -261,7 +266,6 @@ class ClaudeSDKAgent(AgentEngine):
             except BaseException:
                 pass
         elif runner and not runner.done():
-            # 还在排队没连上 SDK，直接取消
             runner.cancel()
 
     def release(self, task_id: str) -> None:
@@ -270,7 +274,7 @@ class ClaudeSDKAgent(AgentEngine):
             if rec and rec.snapshot.is_terminal:
                 self._tasks.pop(task_id, None)
 
-    # ---- 内部快照更新工具（线程安全） ----
+    # ---- 内部快照更新工具 ----
 
     def _mutate(self, rec: _TaskState, fn):
         with self._lock:
@@ -326,15 +330,6 @@ class ClaudeSDKAgent(AgentEngine):
                 r.snapshot.trace[idx]["running"] = False
         self._mutate(rec, _op)
 
-    def _add_note(self, rec: _TaskState, text: str):
-        t = (text or "").strip()
-        if not t:
-            return
-        def _op(r: _TaskState):
-            r.trace_seq += 1
-            r.snapshot.trace.append({"id": f"n{r.trace_seq}", "kind": "note", "text": t})
-        self._mutate(rec, _op)
-
     def _partial_text(self, rec: _TaskState) -> str:
         with self._lock:
             return "\n\n".join(t.strip() for t in rec.texts if t.strip()).strip()
@@ -388,15 +383,19 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "emit_artifact",
-            "向用户的 iPhone 手机端直接交付一个文件产物（图片、图表 PNG/JPG、Excel、PDF、Word、单文件交互式 HTML、音视频、压缩包等）。"
-            "当你生成了文件并希望用户直接在聊天里查看、预览或下载时，务必调用此工具。"
-            "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；kind 可留空自动识别（image/svg/html/pdf/audio/video/file）。",
-            {"file_path": str, "title": str, "kind": str},
+            "向用户的 iPhone 手机端直接交付一个文件产物（图片、图表 PNG/JPG、SVG、Excel、PDF、Word、单文件交互式 HTML、音视频、压缩包等）。"
+            "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；"
+            "kind 可留空自动识别（image/svg/html/pdf/audio/video/file）；"
+            "mode 可留空（html 默认 synced 双向状态同步；需要用户操作后点提交唤醒下一轮可填 prompt）。",
+            {"file_path": str, "title": str, "kind": str, "mode": str},
         )
         async def emit_artifact(args):
             raw_path = str(args.get("file_path") or "").strip()
             title = str(args.get("title") or "").strip()
             kind = str(args.get("kind") or "").strip().lower()
+            mode = str(args.get("mode") or "").strip().lower()
+            if mode not in ("static", "synced", "prompt"):
+                mode = ""
             if not raw_path:
                 return {"content": [{"type": "text", "text": "登记产物失败：file_path 不能为空"}], "is_error": True}
             candidates = [raw_path]
@@ -410,7 +409,12 @@ class ClaudeSDKAgent(AgentEngine):
             if not resolved:
                 return {"content": [{"type": "text", "text": f"登记产物失败：找不到文件 {raw_path}"}], "is_error": True}
             size = os.path.getsize(resolved)
-            ref = ArtifactRef(path=resolved, title=title or os.path.basename(resolved), kind=kind or None)
+            ref = ArtifactRef(
+                path=resolved,
+                title=title or os.path.basename(resolved),
+                kind=kind or None,
+                mode=mode,
+            )
             self._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
             return {
                 "content": [{
@@ -421,10 +425,10 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "emit_card",
-            "向用户的 iPhone 手机端交付一张原生结构化卡片（用于展示关键指标、键值摘要或可勾选清单）。"
+            "向用户的 iPhone 手机端交付一张原生结构化卡片（用于展示关键指标、键值摘要或可同步勾选的待办清单）。"
             "card_type 取值：metrics / key_value / checklist；title 为卡片标题；"
             "items_json 为 JSON 数组字符串，例如 metrics: [{\"label\":\"总支出\",\"value\":\"¥6420\",\"tone\":\"accent\"}]，"
-            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]。",
+            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]（checklist 用户勾选会自动同步到服务器）。",
             {"card_type": str, "title": str, "items_json": str},
         )
         async def emit_card(args):
@@ -438,21 +442,135 @@ class ClaudeSDKAgent(AgentEngine):
                 if not isinstance(items, list):
                     raise ValueError("items_json 必须是 JSON 数组")
                 norm = []
+                checked_init = {}
                 for it in items[:30]:
                     if not isinstance(it, dict):
                         continue
+                    lbl = str(it.get("label") or "")
+                    val = str(it.get("value")) if it.get("value") is not None else None
+                    det = str(it.get("detail")) if it.get("detail") is not None else None
+                    chk = bool(it.get("checked")) if "checked" in it else None
                     norm.append({
-                        "label": str(it.get("label") or ""),
-                        "value": str(it.get("value")) if it.get("value") is not None else None,
-                        "detail": str(it.get("detail")) if it.get("detail") is not None else None,
+                        "label": lbl,
+                        "value": val,
+                        "detail": det,
                         "tone": str(it.get("tone")) if it.get("tone") is not None else None,
-                        "checked": bool(it.get("checked")) if "checked" in it else None,
+                        "checked": chk,
                     })
-                card = {"id": "c_" + uuid.uuid4().hex[:10], "type": ctype, "title": title, "items": norm}
+                    if ctype == "checklist":
+                        item_key = lbl + "|" + (val or "") + "|" + (det or "")
+                        checked_init[item_key] = bool(chk)
+                mode = "synced" if ctype == "checklist" else "static"
+                init_state = {"checked": checked_init} if ctype == "checklist" else {}
+                card = {
+                    "id": "c_" + uuid.uuid4().hex[:10],
+                    "type": ctype,
+                    "mode": mode,
+                    "status": "open",
+                    "title": title,
+                    "items": norm,
+                    "state": init_state,
+                    "state_rev": 1,
+                }
                 self._mutate(rec, lambda r: r.snapshot.cards.append(card))
-                return {"content": [{"type": "text", "text": f"已添加卡片「{title}」（{len(norm)} 项）。"}]}
+                return {"content": [{"type": "text", "text": f"已添加卡片「{title}」（id={card['id']}，{len(norm)} 项）。"}]}
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"添加卡片失败：{e}"}], "is_error": True}
+
+        @tool(
+            "ask_user",
+            "向用户弹出一张原生交互式提问/确认表单卡片（合并提问与确认到 Artifact，代替纯文本追问）。"
+            "当你拿不准用户需求（需要选方案、填参数、定偏好）或执行敏感/耗时操作前征求确认时，优先调用此工具。"
+            "参数：title 卡片标题；description 简短说明（可为空）；submit_label 提交按钮文案（如「确认并继续」）；"
+            "fields_json 为字段数组 JSON 字符串，支持 5 种字段类型：\n"
+            "1) single_choice: {\"id\":\"fmt\",\"type\":\"single_choice\",\"label\":\"导出格式\",\"options\":[\"Excel\",\"PDF\"],\"allow_custom\":true,\"default\":\"Excel\",\"required\":true}\n"
+            "2) multi_choice: {\"id\":\"charts\",\"type\":\"multi_choice\",\"label\":\"需要哪些图表\",\"options\":[\"折线图\",\"柱状图\",\"饼图\"],\"allow_custom\":false}\n"
+            "3) text: {\"id\":\"note\",\"type\":\"text\",\"label\":\"补充要求\",\"placeholder\":\"选填\"}\n"
+            "4) toggle: {\"id\":\"overwrite\",\"type\":\"toggle\",\"label\":\"覆盖原文件\",\"default\":false}\n"
+            "5) slider: {\"id\":\"days\",\"type\":\"slider\",\"label\":\"统计天数\",\"min\":7,\"max\":90,\"step\":1,\"unit\":\"天\",\"default\":30}\n"
+            "调用成功后，请简短说明已提供选项卡片并立刻结束本轮回复，用户提交后系统会自动唤醒并接着本会话继续执行。",
+            {"title": str, "description": str, "fields_json": str, "submit_label": str},
+        )
+        async def ask_user(args):
+            title = str(args.get("title") or "请确认以下信息").strip() or "请确认以下信息"
+            desc = str(args.get("description") or "").strip()
+            submit_label = str(args.get("submit_label") or "提交并继续").strip() or "提交并继续"
+            raw = str(args.get("fields_json") or "[]").strip()
+            try:
+                fields = json.loads(raw)
+                if not isinstance(fields, list) or not fields:
+                    raise ValueError("fields_json 必须是非空 JSON 数组")
+                norm_fields = []
+                init_state = {}
+                for i, f in enumerate(fields[:15]):
+                    if not isinstance(f, dict):
+                        continue
+                    ftype = str(f.get("type") or "single_choice").strip().lower()
+                    if ftype not in ("single_choice", "multi_choice", "text", "toggle", "slider"):
+                        ftype = "text"
+                    fid = str(f.get("id") or f"f{i + 1}").strip() or f"f{i + 1}"
+                    label = str(f.get("label") or f"问题 {i + 1}").strip()
+                    opts = f.get("options")
+                    opts_clean = [str(o) for o in opts if str(o).strip()] if isinstance(opts, list) else []
+                    nf = {
+                        "id": fid,
+                        "type": ftype,
+                        "label": label,
+                        "options": opts_clean if opts_clean else None,
+                        "allow_custom": bool(f.get("allow_custom")) if "allow_custom" in f else False,
+                        "placeholder": str(f.get("placeholder")) if f.get("placeholder") is not None else None,
+                        "min": float(f["min"]) if f.get("min") is not None else None,
+                        "max": float(f["max"]) if f.get("max") is not None else None,
+                        "step": float(f["step"]) if f.get("step") is not None else None,
+                        "unit": str(f["unit"]) if f.get("unit") is not None else None,
+                        "default": f.get("default"),
+                        "required": bool(f.get("required")) if "required" in f else (ftype == "single_choice"),
+                    }
+                    norm_fields.append(nf)
+                    if f.get("default") is not None:
+                        init_state[fid] = f.get("default")
+                if not norm_fields:
+                    raise ValueError("没有解析到有效字段")
+                card = {
+                    "id": "c_" + uuid.uuid4().hex[:10],
+                    "type": "form",
+                    "mode": "prompt",
+                    "status": "open",
+                    "title": title,
+                    "description": desc,
+                    "submit_label": submit_label,
+                    "items": [],
+                    "fields": norm_fields,
+                    "state": init_state,
+                    "state_rev": 1,
+                }
+                self._mutate(rec, lambda r: r.snapshot.cards.append(card))
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": f"已向用户展示交互式提问卡片「{title}」（id={card['id']}，共 {len(norm_fields)} 项）。"
+                                "请立刻用一两句话简短收尾并结束本轮，等待用户点选提交后自动续跑。",
+                    }]
+                }
+            except Exception as e:
+                return {"content": [{"type": "text", "text": f"创建提问表单失败：{e}"}], "is_error": True}
+
+        @tool(
+            "read_artifact_state",
+            "读取本对话中交互式 Artifact（如待办清单、HTML 交互页、表单）当前的最新状态。"
+            "artifact_id 填具体 ID，或留空返回本对话所有有状态 Artifact 的当前状态。",
+            {"artifact_id": str},
+        )
+        async def read_artifact_state(args):
+            aid = str(args.get("artifact_id") or "").strip()
+            if not inp.artifacts_state:
+                return {"content": [{"type": "text", "text": "本对话当前还没有已同步的 Artifact 状态。"}]}
+            if aid:
+                st = inp.artifacts_state.get(aid)
+                if not st:
+                    return {"content": [{"type": "text", "text": f"未找到 artifact_id={aid} 的状态记录。"}]}
+                return {"content": [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]}
+            return {"content": [{"type": "text", "text": json.dumps(list(inp.artifacts_state.values()), ensure_ascii=False, indent=2)}]}
 
         @tool(
             "read_memory",
@@ -492,7 +610,19 @@ class ClaudeSDKAgent(AgentEngine):
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"写入记忆失败：{e}"}], "is_error": True}
 
-        return create_sdk_mcp_server("xuyu", tools=[list_tasks, task_detail, emit_artifact, emit_card, read_memory, update_memory])
+        return create_sdk_mcp_server(
+            "xuyu",
+            tools=[
+                list_tasks,
+                task_detail,
+                emit_artifact,
+                emit_card,
+                ask_user,
+                read_artifact_state,
+                read_memory,
+                update_memory,
+            ],
+        )
 
     def _append_prompt(self, rec: _TaskState) -> str:
         inp = rec.inp
@@ -503,9 +633,15 @@ class ClaudeSDKAgent(AgentEngine):
             f"本对话专属工作区目录：{inp.workspace_dir}",
             f"  - 用户上传的附件存放于：{inp.inbox_dir}",
             f"  - 你生成的交付文件请放到：{inp.outbox_dir}（临时脚本可放 {inp.scratch_dir}）",
-            "交付富媒体产物规范：",
-            "  - 当你需要交付图片、统计图表、Excel/CSV/PDF/Word、音频/视频，或交互式单文件 HTML（如可视化看板、小工具）时，先写到 outbox 目录，再调用 mcp__xuyu__emit_artifact 登记，手机端就会直接内嵌图片、弹窗交互或用 QuickLook 打开。",
-            "  - 遇到核心指标汇总或待办清单时，可调用 mcp__xuyu__emit_card 输出原生卡片。",
+            "双向 Artifact 与交互提问规范：",
+            "  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 mcp__xuyu__emit_artifact。",
+            "  - 编写交互式 HTML 页面时，App 会自动注入 window.xuyu 桥接对象：",
+            "      * window.xuyu.state：服务器上保存的最新状态对象（页面重开自动恢复）；",
+            "      * window.xuyu.setState(obj)：用户修改选项/滑块/笔记时调用，自动同步到服务器，下一轮你能直接看到；",
+            "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，立刻带着结果唤醒你继续执行。",
+            "  - 遇到核心指标或可勾选待办清单时，调用 mcp__xuyu__emit_card（checklist 的勾选状态会自动同步给你）。",
+            "  - 当需求不明确、有多种路线可选，或高危操作前需要用户拍板时，优先调用 mcp__xuyu__ask_user 弹出原生表单卡片，然后简短结束本轮，等待用户点选提交自动续跑。",
+            "  - 如需回查历史 Artifact 状态，可调用 mcp__xuyu__read_artifact_state。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ]
@@ -525,6 +661,18 @@ class ClaudeSDKAgent(AgentEngine):
 
     def _build_prompt(self, inp: AgentInput, has_session: bool) -> str:
         parts = []
+        if inp.artifact_updates:
+            lines = ["[用户在交互式 Artifact 中的最新操作（已同步到服务器）]"]
+            for u in inp.artifact_updates:
+                st_str = json.dumps(u.get("state") or {}, ensure_ascii=False)
+                if len(st_str) > 3000:
+                    st_str = st_str[:3000] + "…"
+                lines.append(
+                    f"- 「{u.get('title') or u.get('id')}」(id={u.get('id')}, kind={u.get('kind')}, "
+                    f"status={u.get('status')}, rev={u.get('state_rev')}): {st_str}"
+                )
+            parts.append("\n".join(lines))
+
         if inp.files:
             lines = ["[本轮用户附带的文件（均已保存在工作区 inbox）]"]
             for f in inp.files:
@@ -534,6 +682,7 @@ class ClaudeSDKAgent(AgentEngine):
                 lines.append(f"- {f.name} ({f.mime}, {fmt_size(f.size)}{dim}) -> 路径: {f.path}")
             lines.append("请根据文件类型自行决定用 Read 工具直接查看（图片/PDF/文本）或用 Bash(Python) 解析处理。")
             parts.append("\n".join(lines))
+
         text = inp.text.strip()
         if text:
             parts.append(text)

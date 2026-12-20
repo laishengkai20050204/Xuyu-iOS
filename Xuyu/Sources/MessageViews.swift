@@ -325,6 +325,9 @@ enum ToolStyle {
         let n = name.lowercased()
         if n == "mcp__xuyu__emit_artifact" { return "paperclip" }
         if n == "mcp__xuyu__emit_card" { return "rectangle.grid.1x2" }
+        if n == "mcp__xuyu__ask_user" { return "questionmark.bubble" }
+        if n == "mcp__xuyu__read_artifact_state" { return "arrow.triangle.2.circlepath" }
+        if n.contains("memory") { return "brain" }
         if n.hasPrefix("mcp__xuyu") { return "list.bullet.rectangle" }
         switch n {
         case "bash", "bashoutput", "killshell", "shell": return "terminal"
@@ -355,6 +358,10 @@ enum ToolStyle {
         case "mcp__xuyu__task_detail": return "任务详情"
         case "mcp__xuyu__emit_artifact": return "生成产物"
         case "mcp__xuyu__emit_card": return "生成卡片"
+        case "mcp__xuyu__ask_user": return "向你提问"
+        case "mcp__xuyu__read_artifact_state": return "读取交互状态"
+        case "mcp__xuyu__read_memory": return "读取记忆"
+        case "mcp__xuyu__update_memory": return "更新记忆"
         default:
             if name.hasPrefix("mcp__") {
                 return name.components(separatedBy: "__").last ?? name

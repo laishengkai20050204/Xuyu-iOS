@@ -15,6 +15,8 @@ final class ChatStore {
     var currentID: String?
     private(set) var syncError: String?
     private(set) var stopping: Set<String> = []
+    private(set) var submittingArtifacts: Set<String> = []
+    private(set) var syncedArtifacts: Set<String> = []
     private(set) var sendPulse: Int = 0
     private(set) var tracePulse: Int = 0
     private(set) var finishPulse: Int = 0
@@ -25,6 +27,7 @@ final class ChatStore {
     @ObservationIgnored private var active = true
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var demoTask: Task<Void, Never>?
+    @ObservationIgnored private var artifactSyncTasks: [String: Task<Void, Never>] = [:]
 
     @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -283,6 +286,121 @@ final class ChatStore {
         guard !Demo.isOn, let config else { return }
         let newTitle = conversations[i].title
         Task { try? await BackendAPI.rename(id, to: newTitle, config: config) }
+    }
+
+    // MARK: 双向同步 Artifact 状态与提问提交
+
+    private func patchLocalArtifact(id artifactID: String, state: [String: JSONValue]?, status: String?, rev: Int? = nil) {
+        for ci in conversations.indices {
+            for mi in conversations[ci].messages.indices {
+                if let ai = conversations[ci].messages[mi].artifacts.firstIndex(where: { $0.id == artifactID }) {
+                    if let state { conversations[ci].messages[mi].artifacts[ai].state = state }
+                    if let status { conversations[ci].messages[mi].artifacts[ai].status = status }
+                    if let rev { conversations[ci].messages[mi].artifacts[ai].stateRev = rev }
+                    return
+                }
+                if let ki = conversations[ci].messages[mi].cards.firstIndex(where: { $0.id == artifactID }) {
+                    if let state { conversations[ci].messages[mi].cards[ki].state = state }
+                    if let status { conversations[ci].messages[mi].cards[ki].status = status }
+                    if let rev { conversations[ci].messages[mi].cards[ki].stateRev = rev }
+                    return
+                }
+            }
+        }
+    }
+
+    /// 乐观更新本地状态并防抖 350ms 同步给服务器（下次发消息时智能体自动感知）
+    func syncArtifactState(artifactID: String, state: [String: JSONValue], config: APIConfig) {
+        patchLocalArtifact(id: artifactID, state: state, status: nil)
+        syncedArtifacts.remove(artifactID)
+        save()
+        guard !Demo.isOn, config.hasAccessCode else {
+            syncedArtifacts.insert(artifactID)
+            return
+        }
+        artifactSyncTasks[artifactID]?.cancel()
+        artifactSyncTasks[artifactID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            do {
+                let rev = try await BackendAPI.syncArtifactState(artifactID: artifactID, state: state, config: config)
+                self.patchLocalArtifact(id: artifactID, state: state, status: nil, rev: rev)
+                self.syncedArtifacts.insert(artifactID)
+                self.save()
+            } catch {
+                // 静默容错，下次编辑继续同步
+            }
+        }
+    }
+
+    /// 提交提问表单或交互式 HTML，锁定该产物并自动唤醒会话续跑
+    func submitArtifact(artifactID: String, title: String, state: [String: JSONValue], summary: String, config: APIConfig) {
+        guard !submittingArtifacts.contains(artifactID),
+              let convID = currentID,
+              let i = index(of: convID) else { return }
+        self.config = config
+        artifactSyncTasks[artifactID]?.cancel()
+        submittingArtifacts.insert(artifactID)
+        patchLocalArtifact(id: artifactID, state: state, status: "submitted")
+
+        let displayText = summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "【已提交 · \(title)】"
+            : summary.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let userClientID = "local-" + UUID().uuidString
+        let replyClientID = "local-" + UUID().uuidString
+        let queued = isBusy
+        let userTemp = ChatMessage(id: userClientID, clientID: userClientID, role: .user, content: displayText)
+        let replyTemp = ChatMessage(
+            id: replyClientID,
+            clientID: replyClientID,
+            role: .assistant,
+            content: "",
+            status: queued ? "queued" : "running",
+            model: config.model,
+            progress: RunProgress(label: queued ? "排队中…" : "正在继续处理…", stepCount: 0, elapsedMs: 0)
+        )
+        conversations[i].messages.append(userTemp)
+        conversations[i].messages.append(replyTemp)
+        conversations[i].updatedAt = Date()
+        conversations[i].running = true
+        conversations[i].preview = displayText
+        sendPulse &+= 1
+
+        if Demo.isOn {
+            submittingArtifacts.remove(artifactID)
+            runDemo(replyID: replyTemp.id, in: convID)
+            return
+        }
+
+        Task {
+            defer { submittingArtifacts.remove(artifactID) }
+            do {
+                let r = try await BackendAPI.submitArtifact(
+                    artifactID: artifactID,
+                    state: state,
+                    summary: summary.isEmpty ? nil : summary,
+                    config: config
+                )
+                guard let ci = index(of: convID) else { return }
+                var msgs = conversations[ci].messages
+                var serverUser = r.user
+                serverUser.clientID = userClientID
+                var serverReply = r.assistant
+                serverReply.clientID = replyClientID
+                if let a = msgs.firstIndex(where: { $0.id == userTemp.id }) { msgs[a] = serverUser }
+                if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = serverReply }
+                conversations[ci].messages = msgs
+                conversations[ci].model = r.conversation.model
+                if let run = r.assistant.runID {
+                    attach(run: run, message: r.assistant.id, in: convID)
+                }
+                save()
+            } catch {
+                patchLocalArtifact(id: artifactID, state: state, status: "open")
+                fail(replyTemp.id, in: convID, error.localizedDescription)
+            }
+        }
     }
 
     // MARK: 发送与停止
