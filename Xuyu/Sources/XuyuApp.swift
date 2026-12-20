@@ -11,7 +11,6 @@ struct XuyuApp: App {
                 .environment(settings)
                 .environment(store)
                 .tint(Theme.accent)
-                .preferredColorScheme(settings.appAppearance.colorScheme)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
     }

@@ -79,6 +79,7 @@ struct RootView: View {
                 .environment(settings)
                 .environment(store)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .task(id: settings.baseURL + "|" + settings.apiKey) {
             if Demo.isOn {

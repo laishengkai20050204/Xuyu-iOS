@@ -1052,6 +1052,7 @@ struct HTMLPreviewSheet: View {
                 }
             }
         }
+        .preferredColorScheme(settings.appearanceMode.colorScheme)
     }
 
     private func svgWrappedHTML() -> String? {
@@ -1065,6 +1066,7 @@ struct InlineWebPreviewSheet: View {
     let title: String
     let code: String
     let isSVG: Bool
+    @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
     static func wrapSVG(_ svg: String) -> String {
@@ -1118,6 +1120,7 @@ struct InlineWebPreviewSheet: View {
                 }
             }
         }
+        .preferredColorScheme(settings.appearanceMode.colorScheme)
     }
 }
 
