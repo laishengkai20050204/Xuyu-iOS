@@ -2,8 +2,8 @@
 
 后端与具体智能体引擎之间完全单向解耦：
 - 零回调、零 RunContext、零 SQLite/HTTP 依赖；
-- 输入只传纯数据 AgentInput（文本、本地文件路径、工作区目录、历史上下文、
-  用户在交互式 Artifact 中的增量状态变更 artifact_updates 与全量只读快照 artifacts_state）；
+- 输入只传纯数据 AgentInput（user_id、tools_mode、独立 cwd、文本、本地文件路径、
+  工作区目录、历史上下文、交互式 Artifact 增量状态变更与快照）；
 - 输出只靠引擎维护内存快照 AgentSnapshot（有序 trace + artifacts + cards + content + stats）；
 - 后端只需调用：
     1. task_id = await engine.submit(inp)
@@ -40,6 +40,9 @@ class AgentInput:
     title: str
     text: str
     model: str
+    user_id: str = "admin"
+    tools_mode: str = "full"       # full（完整宿主机能力）| safe（受限模式：仅联网/工作区/产物/表单/独立记忆）
+    cwd: str = ""
     files: list[InputFile] = field(default_factory=list)
     workspace_dir: str = ""
     inbox_dir: str = ""

@@ -1,17 +1,21 @@
-"""Claude Agent SDK 引擎实现（v2.4：submit / query / stop + 双向同步 Artifact + ask_user 提问表单）。
+"""Claude Agent SDK 引擎实现（v2.5：多账号独立 cwd + tools_mode 隔离 + resume 失效自动回退）。
 
-MCP 工具（xuyu）：
-- list_tasks / task_detail：查看其他后台任务
-- emit_artifact：交付文件/图片/SVG/HTML 产物（HTML 默认支持 window.xuyu 双向状态同步与提交）
-- emit_card：交付原生卡片（metrics / key_value / checklist，checklist 默认双向状态同步）
-- ask_user：向用户发出原生交互式提问/确认表单（单选、多选、文本、开关、滑块），提交后自动续跑
-- read_artifact_state：读取本对话中交互式 Artifact 的最新状态
-- read_memory / update_memory：跨对话长期记忆 MEMORY.md
+核心特性：
+- 严格遵循 submit / query / stop 极简内部接口，零回调、零 SQLite/HTTP 依赖；
+- 每个用户使用独立 cwd（/var/lib/xuyu/users/{uid}），Claude Code 会话 JSONL 按用户天然分目录隔离；
+- 支持 tools_mode 权限档位：
+    * full：完整宿主机能力（禁用失效内置 WebSearch，启用 Modelflare web_search + 全套工具）
+    * safe：严格禁用 Bash/宿主机读写/宿主机 MCP（cloud-ai）与宿主 settings，仅开放 WebFetch、
+            Modelflare web_search、工作区沙盒文件读写（read_workspace_file / write_outbox_file）、
+            产物与表单（emit_artifact / emit_card / ask_user）及用户专属 MEMORY.md；
+- 若旧 session_id 找不到（如迁移 cwd 或过期清理），自动降级用外层 history 重建新会话，无感续聊。
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import mimetypes
 import os
 import re
 import threading
@@ -47,12 +51,21 @@ SEARCH_MODEL = os.getenv("XUYU_SEARCH_MODEL", "gpt-6.2-sol")
 SEARCH_FALLBACK_MODEL = os.getenv("XUYU_SEARCH_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 HISTORY_CHARS = 60000
 
+SAFE_DISALLOWED_TOOLS = [
+    "WebSearch", "Bash", "BashOutput", "KillShell",
+    "Read", "Write", "Edit", "MultiEdit",
+    "NotebookRead", "NotebookEdit",
+    "Grep", "Glob", "Task", "Agent", "TodoWrite", "Skill",
+]
+
 PRIMARY = {
     "Bash": "command", "Read": "file_path", "Write": "file_path", "Edit": "file_path",
     "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern",
     "WebSearch": "query", "WebFetch": "url", "Task": "description", "Agent": "description",
     "Skill": "skill",
     "mcp__xuyu__web_search": "query",
+    "mcp__xuyu__read_workspace_file": "file_path",
+    "mcp__xuyu__write_outbox_file": "filename",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_card": "title",
     "mcp__xuyu__ask_user": "title",
@@ -65,6 +78,8 @@ TOOL_LABELS = {
     "websearch": "搜索网页", "webfetch": "打开网页", "grep": "查找", "glob": "查找文件",
     "todowrite": "待办清单", "task": "子任务", "agent": "子任务", "toolsearch": "找工具",
     "mcp__xuyu__web_search": "搜索网页",
+    "mcp__xuyu__read_workspace_file": "读工作区文件",
+    "mcp__xuyu__write_outbox_file": "写产物文件",
     "mcp__xuyu__list_tasks": "查看任务",
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
@@ -151,6 +166,14 @@ def fmt_size(n: int) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.1f} KB"
     return f"{n / (1024 * 1024):.1f} MB"
+
+
+def is_within_dir(path: str, base_dir: str) -> bool:
+    if not path or not base_dir:
+        return False
+    rp = os.path.realpath(path)
+    rb = os.path.realpath(base_dir)
+    return rp == rb or rp.startswith(rb + os.sep)
 
 
 def tool_detail(name, inp):
@@ -501,6 +524,7 @@ class ClaudeSDKAgent(AgentEngine):
     def _tools(self, rec: _TaskState):
         inspector = self.inspector
         inp = rec.inp
+        is_safe = (inp.tools_mode == "safe")
 
         @tool(
             "web_search",
@@ -518,23 +542,23 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "list_tasks",
-            "列出絮语里正在进行或排队的任务（包括别的对话里的），以及最近结束的几个。",
+            "列出你当前账号下正在进行或排队的任务（包括别的对话里的），以及最近结束的几个。",
             {},
         )
         async def list_tasks(args):
             if inspector is None:
                 return {"content": [{"type": "text", "text": "当前未接入任务查询。"}]}
-            return {"content": [{"type": "text", "text": inspector.describe_tasks(current_task=rec.task_id)}]}
+            return {"content": [{"type": "text", "text": inspector.describe_tasks(user_id=inp.user_id, current_task=rec.task_id)}]}
 
         @tool(
             "task_detail",
-            "查看某个对话最近一次任务的详细步骤和结果。conversation 填对话标题里的几个字或对话 ID。",
+            "查看你当前账号下某个对话最近一次任务的详细步骤和结果。conversation 填对话标题里的几个字或对话 ID。",
             {"conversation": str},
         )
         async def task_detail(args):
             if inspector is None:
                 return {"content": [{"type": "text", "text": "当前未接入任务查询。"}]}
-            return {"content": [{"type": "text", "text": inspector.task_detail(str(args.get("conversation", "")))}]}
+            return {"content": [{"type": "text", "text": inspector.task_detail(user_id=inp.user_id, key=str(args.get("conversation", "")))}]}
 
         @tool(
             "emit_artifact",
@@ -558,11 +582,14 @@ class ClaudeSDKAgent(AgentEngine):
                 candidates = [
                     os.path.join(inp.outbox_dir, raw_path),
                     os.path.join(inp.workspace_dir, raw_path),
-                    os.path.abspath(raw_path),
                 ]
+                if not is_safe:
+                    candidates.append(os.path.abspath(raw_path))
             resolved = next((p for p in candidates if os.path.isfile(p)), None)
             if not resolved:
                 return {"content": [{"type": "text", "text": f"登记产物失败：找不到文件 {raw_path}"}], "is_error": True}
+            if is_safe and not is_within_dir(resolved, inp.workspace_dir):
+                return {"content": [{"type": "text", "text": "登记产物失败：受限模式下只能交付当前对话工作区内的文件"}], "is_error": True}
             size = os.path.getsize(resolved)
             ref = ArtifactRef(
                 path=resolved,
@@ -729,7 +756,7 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "read_memory",
-            "读取跨对话长期记忆文件 MEMORY.md（记录用户偏好、常用路径与长期项目背景）。",
+            "读取当前用户专属的跨对话长期记忆文件 MEMORY.md（记录用户偏好、常用路径与长期项目背景）。",
             {},
         )
         async def read_memory(args):
@@ -744,7 +771,7 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "update_memory",
-            "更新跨对话长期记忆 MEMORY.md（全量写入精炼的 Markdown 笔记，建议控制在 6000 字以内）。"
+            "更新当前用户专属的跨对话长期记忆 MEMORY.md（全量写入精炼的 Markdown 笔记，建议控制在 6000 字以内）。"
             "当用户明确要求记住某事，或透露值得跨对话长期保留的偏好/项目路径时调用。summary 填一句简短更新说明。",
             {"content": str, "summary": str},
         )
@@ -765,30 +792,104 @@ class ClaudeSDKAgent(AgentEngine):
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"写入记忆失败：{e}"}], "is_error": True}
 
-        return create_sdk_mcp_server(
-            "xuyu",
-            tools=[
-                web_search,
-                list_tasks,
-                task_detail,
-                emit_artifact,
-                emit_card,
-                ask_user,
-                read_artifact_state,
-                read_memory,
-                update_memory,
-            ],
-        )
+        tool_list = [
+            web_search,
+            list_tasks,
+            task_detail,
+            emit_artifact,
+            emit_card,
+            ask_user,
+            read_artifact_state,
+            read_memory,
+            update_memory,
+        ]
+
+        if is_safe:
+            @tool(
+                "read_workspace_file",
+                "读取本对话工作区（inbox/outbox）内用户上传的文件（支持图片直接查看，文本/CSV/JSON/MD/代码直接读取）。"
+                "file_path 填文件绝对路径或相对于工作区的路径（如 inbox/xxx.txt）。严格限制在当前对话工作区内。",
+                {"file_path": str},
+            )
+            async def read_workspace_file(args):
+                raw_path = str(args.get("file_path") or "").strip()
+                if not raw_path:
+                    return {"content": [{"type": "text", "text": "file_path 不能为空"}], "is_error": True}
+                candidates = [raw_path] if os.path.isabs(raw_path) else [
+                    os.path.join(inp.inbox_dir, raw_path),
+                    os.path.join(inp.workspace_dir, raw_path),
+                    os.path.join(inp.outbox_dir, raw_path),
+                ]
+                resolved = next((p for p in candidates if os.path.isfile(p)), None)
+                if not resolved or not is_within_dir(resolved, inp.workspace_dir):
+                    return {"content": [{"type": "text", "text": f"拒绝读取或找不到工作区文件：{raw_path}"}], "is_error": True}
+                size = os.path.getsize(resolved)
+                mime = mimetypes.guess_type(resolved)[0] or "application/octet-stream"
+                if mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+                    if size > 10 * 1024 * 1024:
+                        return {"content": [{"type": "text", "text": f"图片过大（{fmt_size(size)}），超过 10 MB 预览限制"}], "is_error": True}
+                    with open(resolved, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode("ascii")
+                    return {"content": [{"type": "image", "data": b64, "mimeType": mime}]}
+                try:
+                    with open(resolved, "rb") as f:
+                        raw = f.read(120000)
+                    txt = raw.decode("utf-8", errors="replace")
+                    note = f"\n\n…（文件共 {fmt_size(size)}，仅截取前 120 KB）" if size > 120000 else ""
+                    return {"content": [{"type": "text", "text": txt + note}]}
+                except Exception as e:
+                    return {"content": [{"type": "text", "text": f"读取文件失败：{e}"}], "is_error": True}
+
+            @tool(
+                "write_outbox_file",
+                "在本对话 outbox 目录生成一个文本类交付文件（如单文件交互式 HTML、SVG 矢量图、CSV、Markdown、JSON、代码等）。"
+                "写完后再调用 mcp__xuyu__emit_artifact 登记，手机端即可直接预览或下载。filename 填文件名（不含路径）。",
+                {"filename": str, "content": str},
+            )
+            async def write_outbox_file(args):
+                raw_name = os.path.basename(str(args.get("filename") or "").replace("\\", "/")).strip()
+                raw_name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", raw_name).strip(". ")
+                if not raw_name:
+                    return {"content": [{"type": "text", "text": "filename 不能为空"}], "is_error": True}
+                content = str(args.get("content") or "")
+                if len(content.encode("utf-8")) > 5 * 1024 * 1024:
+                    return {"content": [{"type": "text", "text": "单文件写入不能超过 5 MB"}], "is_error": True}
+                os.makedirs(inp.outbox_dir, exist_ok=True)
+                target = os.path.join(inp.outbox_dir, raw_name)
+                if not is_within_dir(target, inp.outbox_dir):
+                    return {"content": [{"type": "text", "text": "非法文件名"}], "is_error": True}
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(content)
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": f"已写入 outbox/{raw_name}（{fmt_size(os.path.getsize(target))}），路径：{target}。请调用 mcp__xuyu__emit_artifact 交付给用户。",
+                    }]
+                }
+
+            tool_list.extend([read_workspace_file, write_outbox_file])
+
+        return create_sdk_mcp_server("xuyu", tools=tool_list)
 
     def _append_prompt(self, rec: _TaskState) -> str:
         inp = rec.inp
-        others = self.inspector.describe_tasks(current_task=rec.task_id, brief=True) if self.inspector else ""
+        is_safe = (inp.tools_mode == "safe")
+        others = self.inspector.describe_tasks(user_id=inp.user_id, current_task=rec.task_id, brief=True) if self.inspector else ""
         lines = [
             "你在「絮语」里和用户对话。絮语是用户自己的 iPhone App，回复会整包渲染在手机上：用清晰的 Markdown（支持标题、表格、代码块），直奔重点。",
             f"这是对话「{inp.title}」。",
             f"本对话专属工作区目录：{inp.workspace_dir}",
             f"  - 用户上传的附件存放于：{inp.inbox_dir}",
-            f"  - 你生成的交付文件请放到：{inp.outbox_dir}（临时脚本可放 {inp.scratch_dir}）",
+            f"  - 你生成的交付文件请放到：{inp.outbox_dir}",
+        ]
+        if is_safe:
+            lines.append(
+                "当前账号处于安全工作区模式：不能执行宿主机命令或访问工作区以外的系统文件。"
+                "读取用户上传的文件请用 mcp__xuyu__read_workspace_file；生成 HTML/SVG/CSV/MD/代码等交付文件请用 mcp__xuyu__write_outbox_file，再用 mcp__xuyu__emit_artifact 交付给用户。"
+            )
+        else:
+            lines.append(f"  - 临时脚本可放 {inp.scratch_dir}")
+        lines.extend([
             "双向 Artifact 与交互提问规范：",
             "  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 mcp__xuyu__emit_artifact。",
             "  - 编写交互式 HTML 页面时，App 会自动注入 window.xuyu 桥接对象：",
@@ -801,7 +902,7 @@ class ClaudeSDKAgent(AgentEngine):
             "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
-        ]
+        ])
         if inp.memory_path and os.path.isfile(inp.memory_path):
             try:
                 mem = open(inp.memory_path, encoding="utf-8").read().strip()
@@ -837,7 +938,10 @@ class ClaudeSDKAgent(AgentEngine):
                 if f.meta.get("width") and f.meta.get("height"):
                     dim = f", {f.meta['width']}x{f.meta['height']}"
                 lines.append(f"- {f.name} ({f.mime}, {fmt_size(f.size)}{dim}) -> 路径: {f.path}")
-            lines.append("请根据文件类型自行决定用 Read 工具直接查看（图片/PDF/文本）或用 Bash(Python) 解析处理。")
+            if inp.tools_mode == "safe":
+                lines.append("请使用 mcp__xuyu__read_workspace_file 读取上述文件并处理。")
+            else:
+                lines.append("请根据文件类型自行决定用 Read 工具直接查看（图片/PDF/文本）或用 Bash(Python) 解析处理。")
             parts.append("\n".join(lines))
 
         text = inp.text.strip()
@@ -862,28 +966,35 @@ class ClaudeSDKAgent(AgentEngine):
             + body
         )
 
-    # ---- 执行主循环 ----
+    def _build_options(self, rec: _TaskState, sid: str | None, env: dict, err_tail: list[str]) -> ClaudeAgentOptions:
+        inp = rec.inp
+        is_safe = (inp.tools_mode == "safe")
+        cwd = inp.cwd or WORKDIR
+        os.makedirs(cwd, exist_ok=True)
+        kwargs = dict(
+            cwd=cwd,
+            permission_mode="bypassPermissions",
+            disallowed_tools=SAFE_DISALLOWED_TOOLS if is_safe else ["WebSearch"],
+            include_partial_messages=False,
+            resume=sid,
+            system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
+            mcp_servers={"xuyu": self._tools(rec)},
+            setting_sources=[] if is_safe else ["user", "project", "local"],
+            strict_mcp_config=is_safe,
+            env=env,
+            stderr=lambda line: (err_tail.append(line), len(err_tail) > 30 and err_tail.pop(0)),
+        )
+        if is_safe:
+            kwargs["tools"] = ["WebFetch"]
+        return ClaudeAgentOptions(**kwargs)
+
+    # ---- 执行主循环（含 resume 失效自动降级重建会话） ----
 
     async def _run(self, rec: _TaskState):
         assert self.sem is not None
         inp = rec.inp
         sid = inp.prior_state.get("session_id")
-        prompt = self._build_prompt(inp, has_session=bool(sid))
         env, model = self._env(inp.model, inp.effort)
-        err_tail: list[str] = []
-
-        options = ClaudeAgentOptions(
-            cwd=WORKDIR,
-            permission_mode="bypassPermissions",
-            disallowed_tools=["WebSearch"],
-            include_partial_messages=False,
-            resume=sid,
-            system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
-            mcp_servers={"xuyu": self._tools(rec)},
-            setting_sources=["user", "project", "local"],
-            env=env,
-            stderr=lambda line: (err_tail.append(line), len(err_tail) > 30 and err_tail.pop(0)),
-        )
 
         try:
             async with self.sem:
@@ -896,34 +1007,69 @@ class ClaudeSDKAgent(AgentEngine):
                     r.snapshot.started_at = time.time()
                 self._mutate(rec, _mark_start)
 
-                client = ClaudeSDKClient(options)
-                with self._lock:
-                    rec.client = client
-                try:
-                    await client.connect()
-                    await client.query(prompt)
-                    await asyncio.wait_for(self._consume(rec, client, model), MAX_RUNTIME)
-                finally:
+                attempts = [sid, None] if sid else [None]
+                for attempt_idx, cur_sid in enumerate(attempts):
+                    err_tail: list[str] = []
+                    prompt = self._build_prompt(inp, has_session=bool(cur_sid))
+                    options = self._build_options(rec, cur_sid, env, err_tail)
+                    client = ClaudeSDKClient(options)
                     with self._lock:
-                        rec.client = None
+                        rec.client = client
                     try:
-                        await asyncio.wait_for(client.disconnect(), 10)
-                    except BaseException:
-                        pass
+                        await client.connect()
+                        await client.query(prompt)
+                        retry_fresh = await asyncio.wait_for(
+                            self._consume(rec, client, model, can_fallback=(cur_sid is not None and attempt_idx == 0)),
+                            MAX_RUNTIME,
+                        )
+                        if retry_fresh and not rec.stop_requested:
+                            print(f"[claude-sdk] session {cur_sid} 无法续接，自动基于历史上下文重建会话", flush=True)
+                            self._reset_for_retry(rec)
+                            continue
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except asyncio.TimeoutError:
+                        raise
+                    except Exception as e:
+                        # 如果是旧 session_id 丢失导致的首次失败，且尚未产生内容，自动降级重建
+                        if cur_sid is not None and attempt_idx == 0 and not rec.stop_requested and not rec.snapshot.trace and not rec.texts:
+                            print(f"[claude-sdk] resume {cur_sid} 异常（{type(e).__name__}: {short(str(e), 120)}），自动降级新建会话", flush=True)
+                            self._reset_for_retry(rec)
+                            continue
+                        print(traceback.format_exc(), flush=True)
+                        tail = " ".join(err_tail[-3:]).strip()
+                        msg = (str(e) or type(e).__name__) + (f"（{short(tail, 300)}）" if tail else "")
+                        if rec.stop_requested:
+                            self._finalize(rec, "stopped", self._partial_text(rec), None, {})
+                        else:
+                            self._finalize(rec, "error", self._partial_text(rec), msg, {})
+                        return
+                    finally:
+                        with self._lock:
+                            rec.client = None
+                        try:
+                            await asyncio.wait_for(client.disconnect(), 10)
+                        except BaseException:
+                            pass
         except asyncio.CancelledError:
             self._finalize(rec, "stopped", self._partial_text(rec), None, {})
         except asyncio.TimeoutError:
             self._finalize(rec, "error", self._partial_text(rec), f"超过最长运行时间 {MAX_RUNTIME // 60} 分钟", {})
-        except Exception as e:
-            print(traceback.format_exc(), flush=True)
-            tail = " ".join(err_tail[-3:]).strip()
-            msg = (str(e) or type(e).__name__) + (f"（{short(tail, 300)}）" if tail else "")
-            if rec.stop_requested:
-                self._finalize(rec, "stopped", self._partial_text(rec), None, {})
-            else:
-                self._finalize(rec, "error", self._partial_text(rec), msg, {})
 
-    async def _consume(self, rec: _TaskState, client: ClaudeSDKClient, model: str | None):
+    def _reset_for_retry(self, rec: _TaskState):
+        def _op(r: _TaskState):
+            r.snapshot.trace.clear()
+            r.snapshot.artifacts.clear()
+            r.snapshot.cards.clear()
+            r.snapshot.progress = "正在重建会话上下文…"
+            r.texts.clear()
+            r.step_index.clear()
+            r.trace_seq = 0
+        self._mutate(rec, _op)
+
+    async def _consume(self, rec: _TaskState, client: ClaudeSDKClient, model: str | None, can_fallback: bool = False) -> bool:
+        """返回 True 表示需要自动降级去掉 resume 重试。"""
         result = None
         async for msg in client.receive_response():
             if isinstance(msg, SystemMessage):
@@ -969,10 +1115,12 @@ class ClaudeSDKAgent(AgentEngine):
                 result = msg
 
         if result is None:
+            if can_fallback and not rec.stop_requested and not rec.snapshot.trace and not rec.texts:
+                return True
             status = "stopped" if rec.stop_requested else "error"
             err = None if rec.stop_requested else "智能体没有返回结果就结束了"
             self._finalize(rec, status, self._partial_text(rec), err, {})
-            return
+            return False
 
         stats = {
             "duration_ms": int(result.duration_ms or 0),
@@ -983,13 +1131,21 @@ class ClaudeSDKAgent(AgentEngine):
         aborted = rec.stop_requested or (result.terminal_reason or "").startswith("aborted")
         if aborted:
             self._finalize(rec, "stopped", self._partial_text(rec), None, stats)
-            return
+            return False
         if result.is_error:
             err = result.result or "；".join(result.errors or []) or f"出错了（{result.subtype}）"
+            if (
+                can_fallback
+                and int(result.num_turns or 0) == 0
+                and not rec.texts
+                and re.search(r"no conversation|session|not found|resume", err, re.I)
+            ):
+                return True
             self._finalize(rec, "error", self._partial_text(rec), short(err, 500), stats)
-            return
+            return False
         final_text = (result.result or self._partial_text(rec)).strip()
         self._finalize(rec, "done", final_text, None, stats)
+        return False
 
     def _finalize(self, rec: _TaskState, status: str, content: str, error: str | None, stats: dict):
         def _op(r: _TaskState):
