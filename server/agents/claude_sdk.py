@@ -51,6 +51,7 @@ PRIMARY = {
     "Skill": "skill",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_card": "title",
+    "mcp__xuyu__update_memory": "summary",
 }
 
 TOOL_LABELS = {
@@ -61,6 +62,8 @@ TOOL_LABELS = {
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
     "mcp__xuyu__emit_card": "生成卡片",
+    "mcp__xuyu__read_memory": "读取记忆",
+    "mcp__xuyu__update_memory": "更新记忆",
 }
 
 
@@ -338,7 +341,7 @@ class ClaudeSDKAgent(AgentEngine):
 
     # ---- Claude SDK 环境与 MCP 工具 ----
 
-    def _env(self, app_model: str):
+    def _env(self, app_model: str, effort_override: str = ""):
         env = {}
         model = self.upstream_model(app_model or "")
         if model:
@@ -347,13 +350,16 @@ class ClaudeSDKAgent(AgentEngine):
                 CLAUDE_CODE_SUBAGENT_MODEL=model,
                 ANTHROPIC_DEFAULT_HAIKU_MODEL=model,
             )
-        if EFFORT in ("none", "off"):
+        eff = (effort_override or "").strip().lower()
+        if eff not in ("none", "off", "low", "medium", "high", "xhigh", "max"):
+            eff = EFFORT
+        if eff in ("none", "off"):
             env.update(CLAUDE_CODE_DISABLE_THINKING="1", MAX_THINKING_TOKENS="0")
         else:
-            env["CLAUDE_CODE_EFFORT_LEVEL"] = EFFORT
+            env["CLAUDE_CODE_EFFORT_LEVEL"] = eff
             env["MAX_THINKING_TOKENS"] = {
                 "low": "2000", "medium": "8000", "high": "16000", "xhigh": "24000", "max": "31999",
-            }.get(EFFORT, "16000")
+            }.get(eff, "16000")
         return env, model
 
     def _tools(self, rec: _TaskState):
@@ -384,7 +390,7 @@ class ClaudeSDKAgent(AgentEngine):
             "emit_artifact",
             "向用户的 iPhone 手机端直接交付一个文件产物（图片、图表 PNG/JPG、Excel、PDF、Word、单文件交互式 HTML、音视频、压缩包等）。"
             "当你生成了文件并希望用户直接在聊天里查看、预览或下载时，务必调用此工具。"
-            "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；kind 可留空自动识别（image/html/pdf/audio/video/file）。",
+            "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；kind 可留空自动识别（image/svg/html/pdf/audio/video/file）。",
             {"file_path": str, "title": str, "kind": str},
         )
         async def emit_artifact(args):
@@ -448,7 +454,45 @@ class ClaudeSDKAgent(AgentEngine):
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"添加卡片失败：{e}"}], "is_error": True}
 
-        return create_sdk_mcp_server("xuyu", tools=[list_tasks, task_detail, emit_artifact, emit_card])
+        @tool(
+            "read_memory",
+            "读取跨对话长期记忆文件 MEMORY.md（记录用户偏好、常用路径与长期项目背景）。",
+            {},
+        )
+        async def read_memory(args):
+            mp = inp.memory_path
+            if not mp or not os.path.isfile(mp):
+                return {"content": [{"type": "text", "text": "（当前还没有长期记忆内容）"}]}
+            try:
+                txt = open(mp, encoding="utf-8").read().strip()
+                return {"content": [{"type": "text", "text": txt or "（记忆为空）"}]}
+            except Exception as e:
+                return {"content": [{"type": "text", "text": f"读取记忆失败：{e}"}], "is_error": True}
+
+        @tool(
+            "update_memory",
+            "更新跨对话长期记忆 MEMORY.md（全量写入精炼的 Markdown 笔记，建议控制在 6000 字以内）。"
+            "当用户明确要求记住某事，或透露值得跨对话长期保留的偏好/项目路径时调用。summary 填一句简短更新说明。",
+            {"content": str, "summary": str},
+        )
+        async def update_memory(args):
+            mp = inp.memory_path
+            if not mp:
+                return {"content": [{"type": "text", "text": "未配置记忆文件路径"}], "is_error": True}
+            body = str(args.get("content") or "").strip()
+            if len(body) > 20000:
+                body = body[:20000]
+            try:
+                os.makedirs(os.path.dirname(mp), exist_ok=True)
+                tmp = mp + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(body + ("\n" if body else ""))
+                os.replace(tmp, mp)
+                return {"content": [{"type": "text", "text": f"已更新长期记忆（{len(body)} 字符）。"}]}
+            except Exception as e:
+                return {"content": [{"type": "text", "text": f"写入记忆失败：{e}"}], "is_error": True}
+
+        return create_sdk_mcp_server("xuyu", tools=[list_tasks, task_detail, emit_artifact, emit_card, read_memory, update_memory])
 
     def _append_prompt(self, rec: _TaskState) -> str:
         inp = rec.inp
@@ -465,6 +509,14 @@ class ClaudeSDKAgent(AgentEngine):
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ]
+        if inp.memory_path and os.path.isfile(inp.memory_path):
+            try:
+                mem = open(inp.memory_path, encoding="utf-8").read().strip()
+                if mem:
+                    lines.append("【跨对话长期记忆（MEMORY.md）】\n" + mem[:8000])
+            except Exception:
+                pass
+        lines.append("长期记忆规范：如用户明确让你记住偏好、约定或长期背景，调用 mcp__xuyu__update_memory 维护 MEMORY.md。")
         if others:
             lines.append("当前其他后台任务：\n" + others)
         if inp.system_prompt:
@@ -511,7 +563,7 @@ class ClaudeSDKAgent(AgentEngine):
         inp = rec.inp
         sid = inp.prior_state.get("session_id")
         prompt = self._build_prompt(inp, has_session=bool(sid))
-        env, model = self._env(inp.model)
+        env, model = self._env(inp.model, inp.effort)
         err_tail: list[str] = []
 
         options = ClaudeAgentOptions(

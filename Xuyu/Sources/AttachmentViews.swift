@@ -25,7 +25,8 @@ struct UserAttachmentsView: View {
     let attachments: [FileAttachment]
     @Environment(SettingsStore.self) private var settings
 
-    @State private var previewURL: URL?
+    @State private var quickLookURL: URL?
+    @State private var webPreview: (title: String, url: URL, isSVG: Bool)?
     @State private var fullImage: (UIImage, URL)?
     @State private var loadingID: String?
 
@@ -78,10 +79,10 @@ struct UserAttachmentsView: View {
                 .buttonStyle(PressableStyle(scale: 0.97))
             }
         }
-        .sheet(isPresented: Binding(get: { previewURL != nil }, set: { if !$0 { previewURL = nil } })) {
-            if let url = previewURL {
-                QuickLookSheet(url: url)
-                    .ignoresSafeArea()
+        .quickLookPreview($quickLookURL)
+        .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
+            if let item = webPreview {
+                HTMLPreviewSheet(title: item.title, fileURL: item.url, isSVG: item.isSVG)
             }
         }
         .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
@@ -97,20 +98,24 @@ struct UserAttachmentsView: View {
         Task {
             defer { loadingID = nil }
             if let url = try? await BackendAPI.downloadFile(file, config: settings.config) {
-                previewURL = url
+                if file.isWebPreviewable {
+                    webPreview = (file.displayTitle, url, file.isSVG)
+                } else {
+                    quickLookURL = url
+                }
             }
         }
     }
 }
 
-// MARK: - 智能体产物列表（内嵌图片 / HTML 交互预览卡 / QuickLook 文件卡）
+// MARK: - 智能体产物列表（内嵌位图 / HTML & SVG 交互预览卡 / 原生 QuickLook 文件卡）
 
 struct ArtifactsListView: View {
     let artifacts: [FileAttachment]
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
-    @State private var htmlPreview: (title: String, url: URL)?
+    @State private var webPreview: (title: String, url: URL, isSVG: Bool)?
     @State private var fullImage: (UIImage, URL)?
     @State private var loadingID: String?
     @State private var errorTip: String?
@@ -127,15 +132,10 @@ struct ArtifactsListView: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
-            if let url = quickLookURL {
-                QuickLookSheet(url: url)
-                    .ignoresSafeArea()
-            }
-        }
-        .sheet(isPresented: Binding(get: { htmlPreview != nil }, set: { if !$0 { htmlPreview = nil } })) {
-            if let item = htmlPreview {
-                HTMLPreviewSheet(title: item.title, fileURL: item.url)
+        .quickLookPreview($quickLookURL)
+        .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
+            if let item = webPreview {
+                HTMLPreviewSheet(title: item.title, fileURL: item.url, isSVG: item.isSVG)
             }
         }
         .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
@@ -157,11 +157,11 @@ struct ArtifactsListView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(item.isHTML ? Theme.accentSoft : Theme.surfaceSubtle)
+                        .fill(item.isWebPreviewable ? Theme.accentSoft : Theme.surfaceSubtle)
                         .frame(width: 40, height: 40)
                     Image(systemName: item.iconName)
                         .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(item.isHTML ? Theme.accent : Theme.ink)
+                        .foregroundStyle(item.isWebPreviewable ? Theme.accent : Theme.ink)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -169,9 +169,7 @@ struct ArtifactsListView: View {
                         .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
-                    Text(item.isHTML
-                         ? "交互式预览 · \(item.formattedSize)"
-                         : "\(item.fileExtension) · \(item.formattedSize)")
+                    Text(subtitle(for: item))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.secondaryInk)
                 }
@@ -181,7 +179,7 @@ struct ArtifactsListView: View {
                 if loadingID == item.id {
                     ProgressView().controlSize(.small).tint(Theme.accent)
                 } else {
-                    Text(item.isHTML ? "打开" : "预览")
+                    Text(item.isWebPreviewable ? "打开" : "预览")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                         .padding(.horizontal, 10)
@@ -200,6 +198,12 @@ struct ArtifactsListView: View {
         .buttonStyle(PressableStyle(scale: 0.98))
     }
 
+    private func subtitle(for item: FileAttachment) -> String {
+        if item.isSVG { return "矢量图预览 · \(item.formattedSize)" }
+        if item.isHTML { return "交互式预览 · \(item.formattedSize)" }
+        return "\(item.fileExtension) · \(item.formattedSize)"
+    }
+
     private func openArtifact(_ item: FileAttachment) {
         Haptics.tap()
         loadingID = item.id
@@ -207,8 +211,8 @@ struct ArtifactsListView: View {
             defer { loadingID = nil }
             do {
                 let localURL = try await BackendAPI.downloadFile(item, config: settings.config)
-                if item.isHTML {
-                    htmlPreview = (item.displayTitle, localURL)
+                if item.isWebPreviewable {
+                    webPreview = (item.displayTitle, localURL, item.isSVG)
                 } else {
                     quickLookURL = localURL
                 }
@@ -462,42 +466,17 @@ struct NativeCardView: View {
     }
 }
 
-// MARK: - 苹果原生 QuickLook 预览（PDF / Office / 音频 / 视频 / 任意文件）
-
-struct QuickLookSheet: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
-
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let ql = QLPreviewController()
-        ql.dataSource = context.coordinator
-        let nav = UINavigationController(rootViewController: ql)
-        return nav
-    }
-
-    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
-
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let url: URL
-        init(url: URL) { self.url = url }
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
-        }
-    }
-}
-
-// MARK: - 交互式 HTML 产物预览（类 Claude Artifacts）
+// MARK: - 交互式 HTML & SVG 产物预览（类 Claude Artifacts）
 
 struct HTMLPreviewSheet: View {
     let title: String
     let fileURL: URL
+    var isSVG: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            LocalHTMLWebView(fileURL: fileURL)
+            LocalWebContentView(fileURL: fileURL, inlineHTML: isSVG ? svgWrappedHTML() : nil)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -513,10 +492,61 @@ struct HTMLPreviewSheet: View {
                 }
         }
     }
+
+    private func svgWrappedHTML() -> String? {
+        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { return nil }
+        return InlineWebPreviewSheet.wrapSVG(raw)
+    }
 }
 
-private struct LocalHTMLWebView: UIViewRepresentable {
-    let fileURL: URL
+/// 代码块内 HTML / SVG 一键交互预览 Sheet
+struct InlineWebPreviewSheet: View {
+    let title: String
+    let code: String
+    let isSVG: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    static func wrapSVG(_ svg: String) -> String {
+        """
+        <!doctype html>
+        <html>
+        <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
+        <style>
+          html, body {
+            margin: 0; padding: 16px; min-height: 100vh; box-sizing: border-box;
+            display: flex; align-items: center; justify-content: center;
+            background: #FAF9F5;
+          }
+          @media (prefers-color-scheme: dark) {
+            html, body { background: #262624; }
+          }
+          svg { max-width: 100%; height: auto; display: block; }
+        </style>
+        </head>
+        <body>\(svg)</body>
+        </html>
+        """
+    }
+
+    var body: some View {
+        NavigationStack {
+            LocalWebContentView(fileURL: nil, inlineHTML: isSVG ? Self.wrapSVG(code) : code)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+private struct LocalWebContentView: UIViewRepresentable {
+    let fileURL: URL?
+    let inlineHTML: String?
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
@@ -524,7 +554,11 @@ private struct LocalHTMLWebView: UIViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
         web.backgroundColor = .clear
-        web.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
+        if let html = inlineHTML {
+            web.loadHTMLString(html, baseURL: fileURL?.deletingLastPathComponent())
+        } else if let url = fileURL {
+            web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        }
         return web
     }
 

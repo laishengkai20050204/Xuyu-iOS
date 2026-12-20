@@ -51,6 +51,7 @@ os.environ.pop("ATOMIC_SERVE_KEY", None)
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
 DB_PATH = os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db")
 WORKSPACES_ROOT = os.getenv("XUYU_WORKSPACES", os.path.join(os.path.dirname(DB_PATH), "workspaces"))
+MEMORY_PATH = os.getenv("XUYU_MEMORY", os.path.join(os.path.dirname(DB_PATH), "MEMORY.md"))
 MAX_JSON_BODY = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = int(os.getenv("XUYU_MAX_UPLOAD", str(100 * 1024 * 1024)))
 WATCH_INTERVAL = 0.5
@@ -79,6 +80,8 @@ def safe_filename(name: str) -> str:
 def infer_kind(mime: str, name: str) -> str:
     m = (mime or "").lower().split(";")[0].strip()
     ext = os.path.splitext(name or "")[1].lower()
+    if m == "image/svg+xml" or ext == ".svg":
+        return "svg"
     if m.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"):
         return "image"
     if m == "text/html" or ext in (".html", ".htm"):
@@ -228,6 +231,7 @@ def db_init():
         ("progress_text", "TEXT DEFAULT ''"),
         ("step_count", "INTEGER DEFAULT 0"),
         ("rev", "INTEGER DEFAULT 1"),
+        ("effort", "TEXT DEFAULT ''"),
     ):
         if col not in run_cols:
             db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
@@ -388,7 +392,7 @@ def ingest_artifact_ref(conv_id: str, asst_msg_id: str, ref: ArtifactRef) -> dic
     sha = h.hexdigest()
 
     mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
-    kind = ref.kind if ref.kind in ("image", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
+    kind = ref.kind if ref.kind in ("image", "svg", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
     meta = probe_image_size(dst_abs) if kind == "image" else {}
     if ref.title:
         meta["title"] = ref.title
@@ -453,6 +457,8 @@ async def dispatch_run(run_id: str):
         outbox_dir=outbox,
         scratch_dir=scratch,
         system_prompt=run["system"] or "",
+        effort=run.get("effort") or "",
+        memory_path=MEMORY_PATH,
         history=history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
         prior_state=prior_state,
     )
@@ -746,7 +752,7 @@ def bind_attachments(conv_id: str, msg_id: str, file_ids: list) -> list[dict]:
             shutil.move(abs_cur, abs_target)
             rel = os.path.relpath(abs_target, WORKSPACES_ROOT)
         with db_lock:
-            db.execute("UPDATE files SET conv_id=?, msg_id=?, rel_path=? WHERE id=?", (conv_id, msg_id, rel, fid))
+            db.execute("UPDATE files SET conv_id=?, msg_id=COALESCE(msg_id, ?), rel_path=? WHERE id=?", (conv_id, msg_id, rel, fid))
             fresh = dict(db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
         bound.append(file_dto(fresh))
     return bound
@@ -756,6 +762,7 @@ def create_message(conv_id: str, body: dict):
     text = str(body.get("text") or "").strip()
     model = str(body.get("model") or "").strip()
     system = str(body.get("system") or "").strip()
+    effort = str(body.get("effort") or "").strip().lower()
     att_ids = body.get("attachments") or []
     if not isinstance(att_ids, list):
         att_ids = []
@@ -797,8 +804,8 @@ def create_message(conv_id: str, body: dict):
         )
         db.execute(
             "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-            "user_text, system, attachments_json, progress_text, step_count, rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1)",
-            (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init),
+            "user_text, system, attachments_json, progress_text, step_count, rev, effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?)",
+            (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort),
         )
         conv = q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         user_m = q1("SELECT * FROM messages WHERE id=?", (user_id,))
@@ -880,7 +887,7 @@ ROUTES = [
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "xuyu-backend/2.2"
+    server_version = "xuyu-backend/2.3"
 
     def log_message(self, fmt, *args):
         pass
@@ -917,7 +924,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         if path == "/health":
-            return self._send(200, {"ok": True, "version": "2.2"})
+            return self._send(200, {"ok": True, "version": "2.3"})
         if path.startswith("/v1/"):
             return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in ROUTES:

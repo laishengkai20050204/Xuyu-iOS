@@ -378,6 +378,15 @@ final class ChatStore {
         }
     }
 
+    /// 重新生成某条 AI 回复：沿用其上一条用户消息的文本与附件再发一轮
+    func retry(assistantMessageID: String, config: APIConfig) {
+        guard !isBusy, let conv = current,
+              let idx = conv.messages.firstIndex(where: { $0.id == assistantMessageID }) else { return }
+        guard let userMsg = conv.messages[..<idx].last(where: { $0.role == .user }) else { return }
+        Haptics.send()
+        send(userMsg.content, attachments: userMsg.attachments, config: config)
+    }
+
     func stop() {
         guard let c = current else { return }
         Haptics.tap()

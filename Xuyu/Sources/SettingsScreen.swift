@@ -99,6 +99,13 @@ struct SettingsScreen: View {
                 }
 
                 Section {
+                    Picker("默认思考强度", selection: $settings.effort) {
+                        ForEach(ThinkingEffort.allCases) { level in
+                            Text(level.label).tag(level.rawValue)
+                        }
+                    }
+                    .listRowBackground(Theme.surface)
+
                     TextField("系统提示词（可留空）", text: $settings.systemPrompt, axis: .vertical)
                         .lineLimit(2...6)
                         .listRowBackground(Theme.surface)

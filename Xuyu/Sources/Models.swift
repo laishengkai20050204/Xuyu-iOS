@@ -29,8 +29,10 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
         return t.isEmpty ? name : t
     }
 
-    var isImage: Bool { kind == "image" }
+    var isSVG: Bool { kind == "svg" || (name as NSString).pathExtension.lowercased() == "svg" }
+    var isImage: Bool { kind == "image" && !isSVG }
     var isHTML: Bool { kind == "html" }
+    var isWebPreviewable: Bool { isHTML || isSVG }
 
     var fileExtension: String {
         let ext = (name as NSString).pathExtension.uppercased()
@@ -45,6 +47,7 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
         switch kind {
         case "image": return "photo"
         case "html": return "sparkles.rectangle.stack"
+        case "svg": return "scribble.variable"
         case "pdf": return "doc.richtext"
         case "audio": return "waveform"
         case "video": return "play.rectangle"

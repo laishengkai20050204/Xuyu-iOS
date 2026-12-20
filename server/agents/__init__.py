@@ -43,6 +43,8 @@ class AgentInput:
     outbox_dir: str = ""
     scratch_dir: str = ""
     system_prompt: str = ""
+    effort: str = ""
+    memory_path: str = ""
     history: list[dict] = field(default_factory=list)
     prior_state: dict = field(default_factory=dict)
 

@@ -4,12 +4,46 @@ import SwiftUI
 
 /// 连接絮语后端所需的设置。
 /// 模型接口的地址和密钥都在服务器上配置，App 只需要后端地址和访问密码。
+/// 智能体思考强度档位（对应后端 Claude Agent SDK effort）
+enum ThinkingEffort: String, CaseIterable, Identifiable {
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .low: return "快速"
+        case .medium: return "标准"
+        case .high: return "深度"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .low: return "轻思考，简单问答响应最快"
+        case .medium: return "平衡速度与推理深度"
+        case .high: return "深度推理，适合复杂分析与编程"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .low: return "bolt"
+        case .medium: return "sparkles"
+        case .high: return "brain"
+        }
+    }
+}
+
 struct APIConfig {
     var baseURL: String
     var apiKey: String          // 访问密码
     var model: String
     var systemPrompt: String
     var temperature: Double
+    var effort: String
 
     var hasAccessCode: Bool { !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -52,6 +86,7 @@ final class SettingsStore {
         static let systemPrompt = "settings.systemPrompt"
         static let temperature = "settings.temperature"
         static let models = "settings.modelInfos"
+        static let effort = "settings.effort"
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -61,6 +96,7 @@ final class SettingsStore {
     var model: String { didSet { defaults.set(model, forKey: Key.model) } }
     var systemPrompt: String { didSet { defaults.set(systemPrompt, forKey: Key.systemPrompt) } }
     var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
+    var effort: String { didSet { defaults.set(effort, forKey: Key.effort) } }
     var models: [ModelInfo] {
         didSet {
             if !Demo.isOn, let data = try? JSONEncoder().encode(models) { defaults.set(data, forKey: Key.models) }
@@ -92,6 +128,7 @@ final class SettingsStore {
         model = defaults.string(forKey: Key.model) ?? ""
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
+        effort = defaults.string(forKey: Key.effort) ?? ThinkingEffort.high.rawValue
         if let data = defaults.data(forKey: Key.models),
            let list = try? JSONDecoder().decode([ModelInfo].self, from: data) {
             models = list
@@ -108,10 +145,14 @@ final class SettingsStore {
 
     var config: APIConfig {
         APIConfig(baseURL: baseURL, apiKey: apiKey, model: model,
-                  systemPrompt: systemPrompt, temperature: temperature)
+                  systemPrompt: systemPrompt, temperature: temperature, effort: effort)
     }
 
     var isConfigured: Bool { config.isComplete }
+    var thinkingEffort: ThinkingEffort {
+        get { ThinkingEffort(rawValue: effort) ?? .high }
+        set { effort = newValue.rawValue }
+    }
 
     /// 从后端读取模型列表；当前模型不在列表里时自动选第一个。
     @discardableResult

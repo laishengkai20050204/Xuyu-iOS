@@ -51,7 +51,10 @@ struct ChatScreen: View {
                                     MessageRow(
                                         message: m,
                                         isLast: m.stableID == messages.last?.stableID,
-                                        isStopping: store.stopping.contains(m.id)
+                                        isStopping: store.stopping.contains(m.id),
+                                        onRetry: store.isBusy ? nil : {
+                                            store.retry(assistantMessageID: m.id, config: settings.config)
+                                        }
                                     )
                                     .equatable()
                                     .id(m.stableID)

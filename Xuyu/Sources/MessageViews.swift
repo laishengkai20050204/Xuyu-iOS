@@ -4,6 +4,7 @@ struct MessageRow: View, Equatable {
     let message: ChatMessage
     let isLast: Bool
     let isStopping: Bool
+    var onRetry: (() -> Void)? = nil
 
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message &&
@@ -40,9 +41,13 @@ struct MessageRow: View, Equatable {
                         if !copyText.isEmpty { copyButton(copyText) }
                     }
 
-                if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty) {
-                    MessageActions(text: copyText, meta: isLast ? message.stats?.summary : nil)
-                        .transition(.opacity)
+                if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty || message.status == "error" || message.status == "stopped") {
+                    MessageActions(
+                        text: copyText,
+                        meta: isLast ? message.stats?.summary : nil,
+                        onRetry: isLast ? onRetry : nil
+                    )
+                    .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -65,6 +70,7 @@ struct MessageRow: View, Equatable {
 struct MessageActions: View {
     let text: String
     var meta: String? = nil
+    var onRetry: (() -> Void)? = nil
     @State private var copied = false
 
     var body: some View {
@@ -94,6 +100,21 @@ struct MessageActions: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("复制")
+                .buttonStyle(PressableStyle(scale: 0.9))
+            }
+
+            if let onRetry {
+                Button {
+                    onRetry()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("重新生成")
                 .buttonStyle(PressableStyle(scale: 0.9))
             }
 
@@ -881,14 +902,33 @@ struct CodeBlock: View {
     let language: String
     let code: String
     @State private var copied = false
+    @State private var previewing = false
+
+    private var normalizedLang: String { language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    private var canPreview: Bool { normalizedLang == "html" || normalizedLang == "htm" || normalizedLang == "svg" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.isEmpty ? "代码" : language.lowercased())
+            HStack(spacing: 12) {
+                Text(normalizedLang.isEmpty ? "代码" : normalizedLang)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(Theme.secondaryInk)
                 Spacer()
+                if canPreview {
+                    Button {
+                        Haptics.tap()
+                        previewing = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("预览")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     UIPasteboard.general.string = code.hiddenStripped
                     Haptics.success()
@@ -930,6 +970,13 @@ struct CodeBlock: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
+        .sheet(isPresented: $previewing) {
+            InlineWebPreviewSheet(
+                title: normalizedLang == "svg" ? "SVG 预览" : "HTML 交互预览",
+                code: code,
+                isSVG: normalizedLang == "svg"
+            )
         }
     }
 }

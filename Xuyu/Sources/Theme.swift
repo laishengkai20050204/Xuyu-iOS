@@ -69,6 +69,23 @@ enum Theme {
 
 // MARK: - iOS 26 原生液态玻璃（Liquid Glass）容器与按钮样式
 
+/// iOS 26+ 原生 GlassEffectContainer：用于平级分体式液态玻璃控件（如左+ / 中输入槽 / 右发送钮），
+/// 严格平级组合、绝不嵌套，既保留流体质感又 100% 保证系统原生点击灵敏度。
+struct AdaptiveGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 8
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
 extension View {
     /// 液态玻璃圆角容器（用于底部输入栏、抽屉设置入口等；非交互表面，绝不拦截子控件点击）
     @ViewBuilder

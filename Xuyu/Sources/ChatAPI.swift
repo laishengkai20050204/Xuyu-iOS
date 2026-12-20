@@ -125,6 +125,7 @@ private struct SendBody: Encodable {
     let model: String
     let system: String
     let attachments: [String]
+    let effort: String
 }
 
 private struct RenameBody: Encodable { let title: String }
@@ -214,7 +215,8 @@ enum BackendAPI {
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachments: attachments))
+            attachments: attachments,
+            effort: config.effort))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)

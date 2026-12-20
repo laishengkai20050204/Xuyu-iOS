@@ -1,9 +1,11 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
-/// Claude 风格 + iOS 26 原生液态玻璃输入卡片：
-/// 外层为单层原生 Liquid Glass 悬浮卡片，内部按钮采用清晰实心/柔底控件，杜绝玻璃叠玻璃导致的手势拦截。
+/// iOS 26 原生分体式液态玻璃输入栏：
+/// 外层 GlassEffectContainer 包裹三个平级兄弟（左 + 玻璃圆钮 | 中单层液态玻璃输入槽 | 右发送/语音玻璃圆钮），
+/// 彻底杜绝玻璃叠玻璃导致的手势拦截，同时支持剪贴板粘贴图片、任意文件上传、模型与思考档位快速切换。
 struct InputBar: View {
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
@@ -39,135 +41,52 @@ struct InputBar: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // 待发送附件预览条
-            if !uploads.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(uploads) { item in
-                            pendingChip(item)
+        AdaptiveGlassContainer(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
+                // 1. 左侧：独立 iOS 26 液态玻璃「＋」圆钮
+                plusMenuButton
+
+                // 2. 中间：单层非交互液态玻璃输入槽（附件条 + 多行输入 + 模型与思考档位）
+                VStack(alignment: .leading, spacing: 4) {
+                    if !uploads.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(uploads) { item in
+                                    pendingChip(item)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
                         }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 11)
+
+                    TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息…", text: $text, axis: .vertical)
+                        .font(.system(size: 16))
+                        .foregroundStyle(Theme.ink)
+                        .tint(Theme.accent)
+                        .lineLimit(1...6)
+                        .focused(focused)
+                        .padding(.horizontal, 14)
+                        .padding(.top, uploads.isEmpty ? 11 : 5)
+                        .padding(.bottom, 2)
+                        .submitLabel(.return)
+
+                    HStack(spacing: 6) {
+                        modelPickerChip
+                        effortPickerChip
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .frame(maxWidth: .infinity)
+                .liquidGlassCard(cornerRadius: 24, focused: focused.wrappedValue)
+
+                // 3. 右侧：独立 iOS 26 液态玻璃语音 / 发送 / 停止圆钮
+                rightActionButton
             }
-
-            TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息或文件…", text: $text, axis: .vertical)
-                .font(.system(size: 16))
-                .foregroundStyle(Theme.ink)
-                .tint(Theme.accent)
-                .lineLimit(1...6)
-                .focused(focused)
-                .padding(.horizontal, 16)
-                .padding(.top, uploads.isEmpty ? 13 : 6)
-                .padding(.bottom, 2)
-                .submitLabel(.return)
-
-            HStack(spacing: 6) {
-                // 左侧：「+」多模态输入菜单 + 模型切换胶囊
-                Menu {
-                    Button {
-                        focused.wrappedValue = false
-                        showPhotoPicker = true
-                    } label: { Label("选择照片或视频", systemImage: "photo.on.rectangle.angled") }
-
-                    Button {
-                        focused.wrappedValue = false
-                        showFilePicker = true
-                    } label: { Label("选择任意文件", systemImage: "doc") }
-
-                    Divider()
-
-                    Button {
-                        if let s = UIPasteboard.general.string { text += s }
-                    } label: { Label("粘贴文字", systemImage: "doc.on.clipboard") }
-
-                    Button {
-                        Haptics.selection()
-                        store.startNewConversation()
-                        text = ""
-                        uploads.removeAll()
-                    } label: { Label("新建对话", systemImage: "square.and.pencil") }
-
-                    if !text.isEmpty || !uploads.isEmpty {
-                        Divider()
-                        Button(role: .destructive) {
-                            text = ""
-                            uploads.removeAll()
-                        } label: {
-                            Label("清空输入", systemImage: "xmark.circle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Theme.secondaryInk)
-                        .frame(width: 34, height: 34)
-                        .background(Theme.surfaceSubtle.opacity(0.75), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-
-                modelPickerMenu
-
-                Spacer(minLength: 4)
-
-                // 右侧：语音输入按钮
-                if !canSend || speech.isRecording {
-                    Button {
-                        Haptics.tap()
-                        if speech.isRecording {
-                            speech.stop()
-                        } else {
-                            textBeforeSpeech = text
-                            speech.start()
-                        }
-                    } label: {
-                        Image(systemName: speech.isRecording ? "waveform" : "mic")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(speech.isRecording ? Color.white : Theme.secondaryInk)
-                            .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
-                            .frame(width: 36, height: 36)
-                            .background(
-                                speech.isRecording ? Theme.accent : Theme.surfaceSubtle.opacity(0.75),
-                                in: Circle()
-                            )
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(PressableStyle(scale: 0.92))
-                    .transition(.scale(scale: 0.76).combined(with: .opacity))
-                    .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
-                }
-
-                // 右侧：陶土橘发送 / 停止主按钮（纯原生 Button + 实心圆，无嵌套玻璃拦截）
-                Button {
-                    triggerPrimaryAction()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(sendFill)
-                        if hasUploading {
-                            ProgressView().controlSize(.mini).tint(Theme.secondaryInk)
-                        } else {
-                            Image(systemName: showStop ? "stop.fill" : "arrow.up")
-                                .font(.system(size: showStop ? 12 : 15, weight: .bold))
-                                .foregroundStyle(sendForeground)
-                                .contentTransition(.symbolEffect(.replace))
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
-                }
-                .buttonStyle(PressableStyle(scale: 0.9))
-                .disabled(!showStop && !canSend)
-                .accessibilityLabel(showStop ? "停止" : "发送")
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 10)
         }
-        .liquidGlassCard(cornerRadius: 26, focused: focused.wrappedValue)
         .animation(.snappy(duration: 0.24), value: canSend)
         .animation(.snappy(duration: 0.24), value: showStop)
         .animation(.snappy(duration: 0.24), value: uploads.count)
@@ -207,11 +126,200 @@ struct InputBar: View {
         }
     }
 
-    private func triggerPrimaryAction() {
-        if showStop {
-            store.stop()
-            return
+    // MARK: 左侧液态玻璃「＋」菜单
+
+    private var plusMenuButton: some View {
+        Menu {
+            if UIPasteboard.general.hasImages {
+                Button {
+                    pasteClipboardImage()
+                } label: { Label("粘贴剪贴板图片", systemImage: "photo.badge.plus") }
+                Divider()
+            }
+
+            Button {
+                focused.wrappedValue = false
+                showPhotoPicker = true
+            } label: { Label("选择照片或视频", systemImage: "photo.on.rectangle.angled") }
+
+            Button {
+                focused.wrappedValue = false
+                showFilePicker = true
+            } label: { Label("选择任意文件", systemImage: "doc") }
+
+            Divider()
+
+            Button {
+                if UIPasteboard.general.hasImages {
+                    pasteClipboardImage()
+                } else if let s = UIPasteboard.general.string {
+                    text += s
+                }
+            } label: { Label("粘贴剪贴板", systemImage: "doc.on.clipboard") }
+
+            Button {
+                Haptics.selection()
+                store.startNewConversation()
+                text = ""
+                uploads.removeAll()
+            } label: { Label("新建对话", systemImage: "square.and.pencil") }
+
+            if !text.isEmpty || !uploads.isEmpty {
+                Divider()
+                Button(role: .destructive) {
+                    text = ""
+                    uploads.removeAll()
+                } label: {
+                    Label("清空输入", systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Theme.ink)
+                .frame(width: 24, height: 24)
         }
+        .liquidGlassButton(prominent: false, circle: true)
+        .accessibilityLabel("添加文件或快捷操作")
+    }
+
+    // MARK: 右侧独立液态玻璃主按钮（语音 ↔ 陶土橘发送 ↔ 停止）
+
+    @ViewBuilder
+    private var rightActionButton: some View {
+        if hasUploading {
+            Button {} label: {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.accent)
+                    .frame(width: 24, height: 24)
+            }
+            .liquidGlassButton(prominent: false, circle: true)
+            .disabled(true)
+        } else if canSend {
+            Button {
+                triggerSend()
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+            }
+            .liquidGlassButton(prominent: true, circle: true)
+            .accessibilityLabel("发送")
+        } else if showStop {
+            Button {
+                store.stop()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: 24, height: 24)
+            }
+            .liquidGlassButton(prominent: false, circle: true)
+            .accessibilityLabel("停止")
+        } else {
+            Button {
+                Haptics.tap()
+                if speech.isRecording {
+                    speech.stop()
+                } else {
+                    textBeforeSpeech = text
+                    speech.start()
+                }
+            } label: {
+                Image(systemName: speech.isRecording ? "waveform" : "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(speech.isRecording ? .white : Theme.ink)
+                    .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
+                    .frame(width: 24, height: 24)
+            }
+            .liquidGlassButton(prominent: speech.isRecording, circle: true)
+            .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
+        }
+    }
+
+    // MARK: 输入槽内轻量模型与思考档位胶囊
+
+    private var modelPickerChip: some View {
+        Menu {
+            if settings.knownModels.isEmpty {
+                Text("到设置里填访问密码后自动读取")
+            }
+            ForEach(settings.modelGroups, id: \.0) { group, items in
+                Section(group) {
+                    ForEach(Array(items.prefix(8))) { m in
+                        Button {
+                            Haptics.selection()
+                            settings.model = m.id
+                        } label: {
+                            if m.id == settings.model {
+                                Label(m.label, systemImage: "checkmark")
+                            } else {
+                                Text(m.label)
+                            }
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
+        } label: {
+            HStack(spacing: 3) {
+                Text(modelShortName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Theme.surfaceSubtle.opacity(0.75), in: Capsule())
+            .frame(maxWidth: 145, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var effortPickerChip: some View {
+        let cur = settings.thinkingEffort
+        return Menu {
+            ForEach(ThinkingEffort.allCases) { level in
+                Button {
+                    Haptics.selection()
+                    settings.thinkingEffort = level
+                } label: {
+                    if level == cur {
+                        Label("\(level.label) · \(level.subtitle)", systemImage: "checkmark")
+                    } else {
+                        Label(level.label, systemImage: level.icon)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: cur.icon)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(cur == .high ? Theme.accent : Theme.secondaryInk)
+                Text(cur.label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(cur == .high ? Theme.accent : Theme.secondaryInk)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                (cur == .high ? Theme.accentSoft : Theme.surfaceSubtle).opacity(0.8),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("思考强度：\(cur.label)")
+    }
+
+    // MARK: 发送与上传处理
+
+    private func triggerSend() {
         guard canSend else { return }
         if speech.isRecording { speech.stop() }
         Haptics.send()
@@ -224,16 +332,17 @@ struct InputBar: View {
         store.send(payloadText, attachments: payloadAtts, config: settings.config)
     }
 
-    private var sendForeground: Color {
-        if canSend { return .white }
-        if showStop { return Theme.background }
-        return Theme.tertiaryInk
-    }
-
-    private var sendFill: Color {
-        if canSend { return Theme.accent }
-        if showStop { return Theme.ink }
-        return Theme.surfaceSubtle.opacity(0.85)
+    private func pasteClipboardImage() {
+        guard let img = UIPasteboard.general.image else { return }
+        let data = img.jpegData(compressionQuality: 0.88) ?? img.pngData()
+        guard let data else { return }
+        let isPNG = img.jpegData(compressionQuality: 0.88) == nil
+        let name = "Paste_\(Int(Date().timeIntervalSince1970) % 100000).\(isPNG ? "png" : "jpg")"
+        let mime = isPNG ? "image/png" : "image/jpeg"
+        Haptics.tap()
+        Task {
+            await enqueueUpload(data: data, filename: name, mime: mime, isImage: true)
+        }
     }
 
     private func pendingChip(_ item: PendingUpload) -> some View {
@@ -242,34 +351,34 @@ struct InputBar: View {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
                 Image(systemName: "doc.fill")
-                    .font(.system(size: 14))
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.accent)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
                     .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.filename)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
-                    .frame(maxWidth: 110, alignment: .leading)
+                    .frame(maxWidth: 100, alignment: .leading)
                 switch item.state {
                 case .uploading:
                     Text("上传中…")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(Theme.accent)
                 case .ready(let att):
                     Text(att.formattedSize)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(Theme.secondaryInk)
                 case .failed:
                     Text("上传失败")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(.red)
                 }
             }
@@ -283,16 +392,16 @@ struct InputBar: View {
                 uploads.removeAll { $0.id == item.id }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 15))
+                    .font(.system(size: 14))
                     .foregroundStyle(Theme.tertiaryInk)
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.vertical, 5)
+        .background(Theme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.7)
         }
     }
@@ -322,7 +431,7 @@ struct InputBar: View {
                 let filename = url.lastPathComponent
                 let ut = UTType(filenameExtension: url.pathExtension)
                 let mime = ut?.preferredMIMEType ?? "application/octet-stream"
-                let isImage = ut?.conforms(to: .image) ?? false
+                let isImage = (ut?.conforms(to: .image) ?? false) && url.pathExtension.lowercased() != "svg"
                 await enqueueUpload(data: data, filename: filename, mime: mime, isImage: isImage)
             } catch {
                 uploadAlert = "读取文件失败：\(error.localizedDescription)"
@@ -355,47 +464,5 @@ struct InputBar: View {
             }
             uploadAlert = "上传「\(filename)」失败：\(error.localizedDescription)"
         }
-    }
-
-    private var modelPickerMenu: some View {
-        Menu {
-            if settings.knownModels.isEmpty {
-                Text("到设置里填访问密码后自动读取")
-            }
-            ForEach(settings.modelGroups, id: \.0) { group, items in
-                Section(group) {
-                    ForEach(Array(items.prefix(8))) { m in
-                        Button {
-                            Haptics.selection()
-                            settings.model = m.id
-                        } label: {
-                            if m.id == settings.model {
-                                Label(m.label, systemImage: "checkmark")
-                            } else {
-                                Text(m.label)
-                            }
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
-        } label: {
-            HStack(spacing: 4) {
-                Text(modelShortName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.secondaryInk)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.tertiaryInk)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Theme.surfaceSubtle.opacity(0.75), in: Capsule())
-            .contentShape(Capsule())
-            .frame(maxWidth: 175, alignment: .leading)
-        }
-        .buttonStyle(.plain)
     }
 }
