@@ -8,6 +8,7 @@ struct HistoryDrawer: View {
 
     let onSelect: (String) -> Void
     let onNewChat: () -> Void
+    let onOpenAccountArtifacts: () -> Void
     let onOpenSettings: () -> Void
 
     @State private var query = ""
@@ -86,6 +87,40 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
+            // 常驻账号工件工作台入口（单行极简液态玻璃入口）
+            Button {
+                Haptics.tap()
+                onOpenAccountArtifacts()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                    Text("我的工件")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    if !store.accountArtifacts.isEmpty {
+                        Text("\(store.accountArtifacts.count)")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.accentSoft, in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .liquidGlassCard(cornerRadius: 15)
+                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            }
+            .buttonStyle(PressableStyle(scale: 0.98))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+
             // 原生 List 历史对话列表
             if store.conversations.isEmpty {
                 Spacer()
@@ -151,7 +186,10 @@ struct HistoryDrawer: View {
                 .scrollContentBackground(.hidden)
                 .softScrollEdge([.top, .bottom])
                 .scrollDismissesKeyboard(.interactively)
-                .refreshable { await store.refreshList() }
+                .refreshable {
+                    await store.refreshList()
+                    await store.refreshAccountArtifacts()
+                }
             }
 
             // 底部液态玻璃账号与设置入口卡片
@@ -229,51 +267,27 @@ struct HistoryDrawer: View {
         return modelText
     }
 
-    private func previewText(_ c: Conversation) -> String {
-        let last = c.messages.last(where: { !$0.content.isEmpty })?.content ?? c.preview
-        var t = last.hiddenStripped
-        for mark in ["```", "**", "`", "#"] { t = t.replacingOccurrences(of: mark, with: "") }
-        t = t.replacingOccurrences(of: #"(?m)^\s*[-*+]\s+"#, with: "", options: .regularExpression)
-        return t.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }.joined(separator: " ")
-    }
-
     private func drawerRow(_ c: Conversation) -> some View {
         let selected = c.id == store.currentID
         return Button {
             Haptics.selection()
             onSelect(c.id)
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    if c.running {
-                        Circle()
-                            .fill(Theme.accent)
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(c.title)
-                        .font(.system(size: 14.5, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                }
+            HStack(spacing: 8) {
                 if c.running {
-                    Text("正在回复…")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.accent)
-                        .lineLimit(1)
-                } else {
-                    let p = previewText(c)
-                    if !p.isEmpty {
-                        Text(p)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Theme.secondaryInk)
-                            .lineLimit(1)
-                    }
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 6, height: 6)
+                        .shimmer(true)
                 }
+                Text(c.title)
+                    .font(.system(size: 14.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 selected ? Theme.sidebarActive : Color.clear,

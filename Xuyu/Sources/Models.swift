@@ -142,15 +142,19 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
     var size: Int
     var url: String
     var meta: FileMeta?
+    var scope: String?          // session / account
     var mode: String?           // static / synced / prompt
     var status: String?         // open / submitted
     var state: [String: JSONValue]?
     var stateRev: Int?
+    var contentRev: Int?
+    var description: String?
     var submitLabel: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, name, mime, size, url, meta, mode, status, state
+        case id, kind, title, name, mime, size, url, meta, scope, mode, status, state, description
         case stateRev = "state_rev"
+        case contentRev = "content_rev"
         case submitLabel = "submit_label"
     }
 
@@ -165,6 +169,7 @@ struct FileAttachment: Identifiable, Codable, Equatable, Hashable {
     var isWebPreviewable: Bool { isHTML || isSVG }
     var isInteractive: Bool { isHTML && (mode == "synced" || mode == "prompt" || mode == nil) }
     var isSubmitted: Bool { status == "submitted" }
+    var isAccountScoped: Bool { scope == "account" }
 
     var fileExtension: String {
         let ext = (name as NSString).pathExtension.uppercased()
@@ -232,6 +237,7 @@ struct CardItem: Identifiable, Codable, Equatable {
 struct ArtifactCard: Identifiable, Codable, Equatable {
     var id: String
     var type: String           // metrics / key_value / checklist / form
+    var scope: String?         // session / account
     var mode: String?          // static / synced / prompt
     var status: String?        // open / submitted
     var title: String
@@ -241,15 +247,18 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
     var fields: [FormField]?
     var state: [String: JSONValue]?
     var stateRev: Int?
+    var contentRev: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id, type, mode, status, title, description, items, fields, state
+        case id, type, scope, mode, status, title, description, items, fields, state
         case submitLabel = "submit_label"
         case stateRev = "state_rev"
+        case contentRev = "content_rev"
     }
 
     init(id: String,
          type: String,
+         scope: String? = nil,
          mode: String? = nil,
          status: String? = "open",
          title: String,
@@ -258,9 +267,11 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
          items: [CardItem] = [],
          fields: [FormField]? = nil,
          state: [String: JSONValue]? = nil,
-         stateRev: Int? = 1) {
+         stateRev: Int? = 1,
+         contentRev: Int? = 1) {
         self.id = id
         self.type = type
+        self.scope = scope
         self.mode = mode
         self.status = status
         self.title = title
@@ -270,12 +281,14 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         self.fields = fields
         self.state = state
         self.stateRev = stateRev
+        self.contentRev = contentRev
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
         type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "key_value"
+        scope = try? c.decodeIfPresent(String.self, forKey: .scope)
         mode = try? c.decodeIfPresent(String.self, forKey: .mode)
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "卡片"
@@ -285,9 +298,108 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         fields = try? c.decodeIfPresent([FormField].self, forKey: .fields)
         state = try? c.decodeIfPresent([String: JSONValue].self, forKey: .state)
         stateRev = try? c.decodeIfPresent(Int.self, forKey: .stateRev)
+        contentRev = try? c.decodeIfPresent(Int.self, forKey: .contentRev)
     }
 
     var isSubmitted: Bool { status == "submitted" }
+    var isAccountScoped: Bool { scope == "account" }
+}
+
+// MARK: - 账号常驻工作台工件（脱离会话独立存在、删对话不丢、支持原地升级保留状态）
+
+struct AccountArtifact: Identifiable, Codable, Equatable {
+    var id: String
+    var scope: String
+    var kind: String
+    var mode: String
+    var title: String
+    var description: String
+    var icon: String
+    var status: String
+    var state: [String: JSONValue]
+    var stateRev: Int
+    var contentRev: Int
+    var convID: String
+    var createdAt: Date
+    var updatedAt: Date
+    var file: FileAttachment?
+    var card: ArtifactCard?
+
+    enum CodingKeys: String, CodingKey {
+        case id, scope, kind, mode, title, description, icon, status, state, file, card
+        case stateRev = "state_rev"
+        case contentRev = "content_rev"
+        case convID = "conv_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        scope = (try? c.decodeIfPresent(String.self, forKey: .scope)) ?? "account"
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "html"
+        mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? "synced"
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "未命名工件"
+        description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        icon = (try? c.decodeIfPresent(String.self, forKey: .icon)) ?? ""
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "open"
+        state = (try? c.decodeIfPresent([String: JSONValue].self, forKey: .state)) ?? [:]
+        stateRev = (try? c.decodeIfPresent(Int.self, forKey: .stateRev)) ?? 1
+        contentRev = (try? c.decodeIfPresent(Int.self, forKey: .contentRev)) ?? 1
+        convID = (try? c.decodeIfPresent(String.self, forKey: .convID)) ?? ""
+        let ct = (try? c.decodeIfPresent(Double.self, forKey: .createdAt)) ?? Date().timeIntervalSince1970
+        let ut = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? ct
+        createdAt = Date(timeIntervalSince1970: ct)
+        updatedAt = Date(timeIntervalSince1970: ut)
+        file = try? c.decodeIfPresent(FileAttachment.self, forKey: .file)
+        card = try? c.decodeIfPresent(ArtifactCard.self, forKey: .card)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(scope, forKey: .scope)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(mode, forKey: .mode)
+        try c.encode(title, forKey: .title)
+        try c.encode(description, forKey: .description)
+        try c.encode(icon, forKey: .icon)
+        try c.encode(status, forKey: .status)
+        try c.encode(state, forKey: .state)
+        try c.encode(stateRev, forKey: .stateRev)
+        try c.encode(contentRev, forKey: .contentRev)
+        try c.encode(convID, forKey: .convID)
+        try c.encode(createdAt.timeIntervalSince1970, forKey: .createdAt)
+        try c.encode(updatedAt.timeIntervalSince1970, forKey: .updatedAt)
+        try c.encodeIfPresent(file, forKey: .file)
+        try c.encodeIfPresent(card, forKey: .card)
+    }
+
+    var iconName: String {
+        if !icon.isEmpty { return icon }
+        if let f = file { return f.iconName }
+        switch kind {
+        case "html": return "sparkles.rectangle.stack"
+        case "svg": return "scribble.variable"
+        case "checklist": return "checklist"
+        case "metrics": return "chart.bar.xaxis"
+        case "key_value": return "list.bullet.rectangle"
+        default: return "square.stack.3d.up"
+        }
+    }
+
+    var kindLabel: String {
+        switch kind {
+        case "html": return "交互微应用"
+        case "svg": return "矢量图表"
+        case "checklist": return "待办清单"
+        case "metrics": return "指标卡片"
+        case "key_value": return "信息卡片"
+        case "pdf": return "PDF 文档"
+        default: return "常驻工件"
+        }
+    }
 }
 
 // MARK: - 有序执行轨迹（thinking / step / note）与工具步骤

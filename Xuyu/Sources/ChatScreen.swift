@@ -41,10 +41,20 @@ struct ChatScreen: View {
                                        pick: { prompt in
                                            guard !store.isBusy else { return }
                                            Haptics.send()
-                                           store.send(prompt, config: settings.config)
+                                           inputFocused.wrappedValue = false
+                                           withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                                               store.send(prompt, config: settings.config)
+                                           }
                                        })
                                 .frame(maxWidth: .infinity)
-                                .containerRelativeFrame(.vertical)
+                                .padding(.top, 52)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if inputFocused.wrappedValue {
+                                        inputFocused.wrappedValue = false
+                                    }
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.97)))
                         } else {
                             LazyVStack(spacing: 22) {
                                 ForEach(messages, id: \.stableID) { m in
@@ -52,8 +62,13 @@ struct ChatScreen: View {
                                         message: m,
                                         isLast: m.stableID == messages.last?.stableID,
                                         isStopping: store.stopping.contains(m.id),
+                                        animateLaunch: m.role == .user && m.clientID == store.lastSentUserClientID,
                                         onRetry: store.isBusy ? nil : {
                                             store.retry(assistantMessageID: m.id, config: settings.config)
+                                        },
+                                        onEditUserMessage: { content in
+                                            draft = content
+                                            inputFocused.wrappedValue = true
                                         }
                                     )
                                     .equatable()
@@ -64,8 +79,10 @@ struct ChatScreen: View {
                             }
                             .padding(.horizontal, 20)
                             .padding(.top, 10)
+                            .transition(.opacity)
                         }
                     }
+                    .animation(.spring(response: 0.36, dampingFraction: 0.86), value: messages.isEmpty)
                     .softScrollEdge([.top, .bottom])
                     .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
                     .overlay(alignment: .bottom) {
@@ -90,14 +107,16 @@ struct ChatScreen: View {
                     }
                     .animation(.snappy(duration: 0.22), value: atBottom)
                     .scrollDismissesKeyboard(.interactively)
-                    .defaultScrollAnchor(.bottom)
                     .refreshable {
                         if let id = store.currentID { await store.reload(id) }
                     }
                     .onChange(of: store.sendPulse) { _, _ in
                         autoScroll = true
-                        withAnimation(.snappy(duration: 0.32)) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 25_000_000)
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
                     }
                     .onChange(of: store.tracePulse) { _, _ in
@@ -114,9 +133,13 @@ struct ChatScreen: View {
                             }
                         }
                     }
-                    .onChange(of: store.currentID) { _, _ in
+                    .onChange(of: "\(store.currentID ?? "")|\(store.current?.loaded ?? false)") { _, _ in
                         autoScroll = true
-                        proxy.scrollTo("bottom", anchor: .bottom)
+                        guard !messages.isEmpty else { return }
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 20_000_000)
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
                     }
                 }
             }
@@ -332,7 +355,7 @@ struct EmptyState: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 40)
+        .padding(.bottom, 24)
     }
 }
 

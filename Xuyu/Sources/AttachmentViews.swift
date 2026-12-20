@@ -116,6 +116,7 @@ struct UserAttachmentsView: View {
 
 struct ArtifactsListView: View {
     let artifacts: [FileAttachment]
+    @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
@@ -174,10 +175,17 @@ struct ArtifactsListView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.displayTitle)
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(item.displayTitle)
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        if item.isAccountScoped {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.accent)
+                        }
+                    }
                     Text(subtitle(for: item))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.secondaryInk)
@@ -208,6 +216,19 @@ struct ArtifactsListView: View {
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(PressableStyle(scale: 0.98))
+        .contextMenu {
+            if item.isAccountScoped {
+                Label("已固定在「我的工件」", systemImage: "pin.fill")
+            } else {
+                Button {
+                    Task {
+                        _ = await store.promoteArtifact(id: item.id, title: item.displayTitle, config: settings.config)
+                    }
+                } label: {
+                    Label("固定到「我的工件」", systemImage: "pin")
+                }
+            }
+        }
     }
 
     private func subtitle(for item: FileAttachment) -> String {
@@ -419,6 +440,30 @@ struct NativeCardView: View {
                     Label("已同步", systemImage: "checkmark.icloud")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.tertiaryInk)
+                }
+                if card.isAccountScoped {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.accent)
+                } else {
+                    Button {
+                        Haptics.tap()
+                        Task {
+                            _ = await store.promoteArtifact(id: card.id, title: card.title, config: settings.config)
+                        }
+                    } label: {
+                        if store.promotingArtifacts.contains(card.id) {
+                            ProgressView().controlSize(.mini).tint(Theme.accent)
+                        } else {
+                            Image(systemName: "pin")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .padding(4)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("固定到我的工件")
                 }
             }
 
@@ -999,11 +1044,29 @@ struct HTMLPreviewSheet: View {
     let fileURL: URL
     var isSVG: Bool = false
     var artifact: FileAttachment? = nil
+    var accountArtifact: AccountArtifact? = nil
+    var onChatWithArtifact: ((AccountArtifact) -> Void)? = nil
 
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
     @State private var syncBadge = false
+    @State private var promotedItem: AccountArtifact?
+
+    private var activeAccountArtifact: AccountArtifact? {
+        if let p = promotedItem { return p }
+        if let a = accountArtifact {
+            return store.accountArtifacts.first(where: { $0.id == a.id }) ?? a
+        }
+        if let aid = artifact?.id {
+            return store.accountArtifacts.first(where: { $0.id == aid })
+        }
+        return nil
+    }
+
+    private var isPinned: Bool {
+        activeAccountArtifact != nil || (artifact?.isAccountScoped ?? false)
+    }
 
     var body: some View {
         NavigationStack {
@@ -1035,9 +1098,42 @@ struct HTMLPreviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 12) {
                         ShareLink(item: fileURL) {
                             Image(systemName: "square.and.arrow.up")
+                        }
+                        if let artID = accountArtifact?.id ?? artifact?.id {
+                            if isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Theme.accent)
+                                    .accessibilityLabel("已固定到我的工件")
+                            } else {
+                                Button {
+                                    Haptics.tap()
+                                    Task {
+                                        if let p = await store.promoteArtifact(id: artID, title: title, config: settings.config) {
+                                            promotedItem = p
+                                        }
+                                    }
+                                } label: {
+                                    if store.promotingArtifacts.contains(artID) {
+                                        ProgressView().controlSize(.mini).tint(Theme.accent)
+                                    } else {
+                                        Image(systemName: "pin")
+                                    }
+                                }
+                                .accessibilityLabel("固定到我的工件")
+                            }
+                        }
+                        if let acc = activeAccountArtifact, let onChat = onChatWithArtifact {
+                            Button {
+                                Haptics.selection()
+                                onChat(acc)
+                            } label: {
+                                Image(systemName: "bubble.left.and.sparkles")
+                            }
+                            .accessibilityLabel("带入对话或升级")
                         }
                         if syncBadge {
                             Image(systemName: "checkmark.icloud")

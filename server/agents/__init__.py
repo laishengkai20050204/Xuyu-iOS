@@ -30,6 +30,10 @@ class ArtifactRef:
     title: str = ""
     kind: str | None = None
     mode: str = ""                 # static / synced / prompt（空则按类型默认：html->synced，其余->static）
+    scope: str = "session"         # session（随对话存在）| account（常驻账号工作台，删对话不丢）
+    artifact_id: str = ""          # 选填：填已有账号工件 ID 时原地升级文件并保留全部 state
+    description: str = ""
+    icon: str = ""
     submit_label: str = ""
     initial_state: dict = field(default_factory=dict)
 
@@ -48,6 +52,7 @@ class AgentInput:
     inbox_dir: str = ""
     outbox_dir: str = ""
     scratch_dir: str = ""
+    account_artifacts_dir: str = ""
     system_prompt: str = ""
     effort: str = ""
     memory_path: str = ""
@@ -55,6 +60,7 @@ class AgentInput:
     prior_state: dict = field(default_factory=dict)
     artifact_updates: list[dict] = field(default_factory=list)
     artifacts_state: dict[str, dict] = field(default_factory=dict)
+    account_artifacts_catalog: list[dict] = field(default_factory=list)
 
 
 @dataclass

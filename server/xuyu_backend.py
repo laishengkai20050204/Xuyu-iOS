@@ -243,7 +243,7 @@ def file_dto(row: dict, art_row: dict | None = None) -> dict:
     out = {
         "id": row["id"],
         "kind": row["kind"],
-        "title": meta.get("title") or row["name"],
+        "title": (art_row["title"] if art_row and art_row.get("title") else None) or meta.get("title") or row["name"],
         "name": row["name"],
         "mime": row["mime"],
         "size": row["size"],
@@ -251,10 +251,14 @@ def file_dto(row: dict, art_row: dict | None = None) -> dict:
         "meta": meta,
     }
     if art_row is not None:
+        out["scope"] = art_row.get("scope") or "session"
         out["mode"] = art_row["mode"]
         out["status"] = art_row["status"]
         out["state"] = _loads_json(art_row.get("state_json"), {})
         out["state_rev"] = int(art_row.get("state_rev") or 1)
+        out["content_rev"] = int(art_row.get("content_rev") or 1)
+        if art_row.get("description"):
+            out["description"] = art_row["description"]
         if art_row.get("submit_label"):
             out["submit_label"] = art_row["submit_label"]
     return out
@@ -572,6 +576,7 @@ class UserStore:
         self.root_dir = os.path.join(USERS_DIR, user_id)
         self.db_path = os.path.join(self.root_dir, "xuyu.db")
         self.workspaces_root = os.path.join(self.root_dir, "workspaces")
+        self.account_artifacts_root = os.path.join(self.root_dir, "account_artifacts")
         self.memory_path = os.path.join(self.root_dir, "MEMORY.md")
         self.lock = threading.RLock()
         self.live_runs: dict[str, dict] = {}
@@ -580,6 +585,7 @@ class UserStore:
     def _init_db(self):
         os.makedirs(self.root_dir, exist_ok=True)
         os.makedirs(os.path.join(self.workspaces_root, "_staging"), exist_ok=True)
+        os.makedirs(self.account_artifacts_root, exist_ok=True)
         self.db = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -626,9 +632,21 @@ class UserStore:
             ("step_count", "INTEGER DEFAULT 0"),
             ("rev", "INTEGER DEFAULT 1"),
             ("effort", "TEXT DEFAULT ''"),
+            ("referenced_artifacts_json", "TEXT DEFAULT '[]'"),
         ):
             if col not in run_cols:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
+
+        art_cols = {r[1] for r in self.db.execute("PRAGMA table_info(artifacts)")}
+        for col, typ in (
+            ("scope", "TEXT NOT NULL DEFAULT 'session'"),
+            ("icon", "TEXT DEFAULT ''"),
+            ("description", "TEXT DEFAULT ''"),
+            ("content_rev", "INTEGER DEFAULT 1"),
+        ):
+            if col not in art_cols:
+                self.db.execute(f"ALTER TABLE artifacts ADD COLUMN {col} {typ}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(scope, updated_at DESC)")
 
         msg_cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
         for col, typ in (
@@ -656,6 +674,12 @@ class UserStore:
         with self.lock:
             self.db.execute(sql, args)
 
+    def resolve_file_path(self, rel_path: str) -> str:
+        rel = (rel_path or "").lstrip("/")
+        if rel.startswith("account_artifacts/"):
+            return os.path.join(self.root_dir, rel)
+        return os.path.join(self.workspaces_root, rel)
+
     def ensure_workspace(self, conv_id: str) -> tuple[str, str, str, str]:
         ws = os.path.join(self.workspaces_root, conv_id)
         inbox = os.path.join(ws, "inbox")
@@ -672,7 +696,7 @@ class UserStore:
             (cutoff,),
         )
         for f in stale:
-            abs_p = os.path.join(self.workspaces_root, f["rel_path"])
+            abs_p = self.resolve_file_path(f["rel_path"])
             try:
                 if os.path.exists(abs_p):
                     os.remove(abs_p)
@@ -680,7 +704,7 @@ class UserStore:
                 pass
             self.x("DELETE FROM files WHERE id=?", (f["id"],))
 
-    # ---- Artifact 状态表 ----
+    # ---- Artifact 状态表（会话工件 session / 账号工件 account 解耦） ----
 
     def register_stateful_artifact(
         self,
@@ -694,40 +718,259 @@ class UserStore:
         spec: dict | None = None,
         initial_state: dict | None = None,
         submit_label: str = "",
+        scope: str = "session",
+        icon: str = "",
+        description: str = "",
     ) -> dict:
         now = time.time()
+        sc = "account" if scope == "account" else "session"
         with self.lock:
             self.db.execute(
                 """INSERT OR IGNORE INTO artifacts(
                        id, conv_id, msg_id, kind, mode, title, file_id,
-                       spec_json, state_json, state_rev, seen_rev, status, submit_label, created_at, updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,1,1,'open',?,?,?)""",
+                       spec_json, state_json, state_rev, seen_rev, status, submit_label,
+                       scope, icon, description, content_rev, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,1,1,'open',?,?,?,?,1,?,?)""",
                 (
                     aid, conv_id, msg_id, kind, mode, title, file_id,
                     json.dumps(spec or {}, ensure_ascii=False),
                     json.dumps(initial_state or {}, ensure_ascii=False),
                     submit_label or "",
+                    sc, icon or "", description or "",
                     now, now,
                 ),
             )
             row = dict(self.db.execute("SELECT * FROM artifacts WHERE id=?", (aid,)).fetchone())
         return row
 
+    def artifact_dto(self, row: dict) -> dict:
+        spec = _loads_json(row.get("spec_json"), {})
+        state = _loads_json(row.get("state_json"), {})
+        sc = row.get("scope") or "session"
+        out = {
+            "id": row["id"],
+            "scope": sc,
+            "kind": row["kind"],
+            "mode": row["mode"],
+            "title": row["title"],
+            "description": row.get("description") or "",
+            "icon": row.get("icon") or "",
+            "status": row["status"],
+            "state": state,
+            "state_rev": int(row.get("state_rev") or 1),
+            "content_rev": int(row.get("content_rev") or 1),
+            "conv_id": row.get("conv_id") or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if row.get("file_id"):
+            frow = self.q1("SELECT * FROM files WHERE id=?", (row["file_id"],))
+            if frow:
+                out["file"] = file_dto(frow, row)
+        if row["kind"] in ("metrics", "key_value", "checklist", "form"):
+            out["card"] = {
+                "id": row["id"],
+                "type": row["kind"],
+                "mode": row["mode"],
+                "scope": sc,
+                "status": row["status"],
+                "title": row["title"],
+                "description": (row.get("description") or None),
+                "submit_label": (row.get("submit_label") or None),
+                "items": spec.get("items") or [],
+                "fields": spec.get("fields") or None,
+                "state": state,
+                "state_rev": int(row.get("state_rev") or 1),
+                "content_rev": int(row.get("content_rev") or 1),
+            }
+        return out
+
+    def list_account_artifacts(self) -> list[dict]:
+        rows = self.q("SELECT * FROM artifacts WHERE scope='account' ORDER BY updated_at DESC LIMIT 200")
+        return [self.artifact_dto(r) for r in rows]
+
+    def get_account_artifact(self, aid: str) -> dict | None:
+        row = self.q1("SELECT * FROM artifacts WHERE id=? AND scope='account'", (aid,))
+        return self.artifact_dto(row) if row else None
+
+    def update_account_artifact(self, aid: str, body: dict) -> tuple[int, dict]:
+        row = self.q1("SELECT * FROM artifacts WHERE id=? AND scope='account'", (aid,))
+        if not row:
+            return 404, {"error": {"message": "没有这个账号工件。"}}
+        title = str(body.get("title")).strip()[:80] if body.get("title") is not None else row["title"]
+        if not title:
+            title = row["title"]
+        desc = str(body.get("description")).strip()[:160] if body.get("description") is not None else (row.get("description") or "")
+        icon = str(body.get("icon")).strip()[:40] if body.get("icon") is not None else (row.get("icon") or "")
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "UPDATE artifacts SET title=?, description=?, icon=?, updated_at=? WHERE id=?",
+                (title, desc, icon, now, aid),
+            )
+            if row.get("file_id"):
+                frow = self.q1("SELECT meta_json FROM files WHERE id=?", (row["file_id"],))
+                if frow:
+                    meta = _loads_json(frow.get("meta_json"), {})
+                    meta["title"] = title
+                    self.db.execute("UPDATE files SET meta_json=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), row["file_id"]))
+            fresh = dict(self.db.execute("SELECT * FROM artifacts WHERE id=?", (aid,)).fetchone())
+        return 200, {"artifact": self.artifact_dto(fresh)}
+
+    def delete_account_artifact(self, aid: str) -> tuple[int, dict]:
+        row = self.q1("SELECT * FROM artifacts WHERE id=? AND scope='account'", (aid,))
+        if not row:
+            return 404, {"error": {"message": "没有这个账号工件。"}}
+        fid = row.get("file_id")
+        with self.lock:
+            self.db.execute("DELETE FROM artifacts WHERE id=?", (aid,))
+            if fid:
+                frow = self.q1("SELECT rel_path FROM files WHERE id=?", (fid,))
+                if frow and (frow.get("rel_path") or "").startswith("account_artifacts/"):
+                    self.db.execute("DELETE FROM files WHERE id=?", (fid,))
+        art_dir = os.path.join(self.account_artifacts_root, aid)
+        if os.path.isdir(art_dir):
+            shutil.rmtree(art_dir, ignore_errors=True)
+        return 200, {"ok": True}
+
+    def promote_artifact(self, aid: str, title: str = "", description: str = "", icon: str = "") -> tuple[int, dict]:
+        """将会话工件（HTML/SVG/文件或原生卡片）一键固定为账号常驻工件，迁移到独立目录，删对话不丢。"""
+        now = time.time()
+        row = self.q1("SELECT * FROM artifacts WHERE id=?", (aid,))
+        if row:
+            if row.get("scope") == "account":
+                if title or description or icon:
+                    return self.update_account_artifact(aid, {
+                        "title": title or row["title"],
+                        "description": description if description else row.get("description") or "",
+                        "icon": icon if icon else row.get("icon") or "",
+                    })
+                return 200, {"artifact": self.artifact_dto(row)}
+            if row["kind"] == "form" and row["mode"] == "prompt":
+                return 400, {"error": {"message": "一次性提问表单不支持固定为账号工件。"}}
+
+            fid = row.get("file_id")
+            if fid:
+                frow = self.q1("SELECT * FROM files WHERE id=?", (fid,))
+                if frow:
+                    src_abs = self.resolve_file_path(frow["rel_path"])
+                    if os.path.isfile(src_abs):
+                        dest_dir = os.path.join(self.account_artifacts_root, aid)
+                        os.makedirs(dest_dir, exist_ok=True)
+                        orig_name = safe_filename(frow["name"])
+                        dst_abs = os.path.join(dest_dir, orig_name)
+                        if os.path.abspath(src_abs) != os.path.abspath(dst_abs):
+                            shutil.copy2(src_abs, dst_abs)
+                        new_rel = os.path.relpath(dst_abs, self.root_dir)
+                        meta = _loads_json(frow.get("meta_json"), {})
+                        if title:
+                            meta["title"] = title[:80]
+                        with self.lock:
+                            self.db.execute(
+                                "UPDATE files SET conv_id=NULL, rel_path=?, meta_json=? WHERE id=?",
+                                (new_rel, json.dumps(meta, ensure_ascii=False), fid),
+                            )
+
+            new_title = title[:80] if title else row["title"]
+            new_desc = description[:160] if description else (row.get("description") or "")
+            new_icon = icon[:40] if icon else (row.get("icon") or "")
+            with self.lock:
+                self.db.execute(
+                    "UPDATE artifacts SET scope='account', title=?, description=?, icon=?, updated_at=? WHERE id=?",
+                    (new_title, new_desc, new_icon, now, aid),
+                )
+                fresh = dict(self.db.execute("SELECT * FROM artifacts WHERE id=?", (aid,)).fetchone())
+            return 200, {"artifact": self.artifact_dto(fresh)}
+
+        # 回退 1：旧版未入 artifacts 表的静态文件（如 SVG/PDF/文档）
+        frow = self.q1("SELECT * FROM files WHERE id=?", (aid,))
+        if frow:
+            src_abs = self.resolve_file_path(frow["rel_path"])
+            if not os.path.isfile(src_abs):
+                return 404, {"error": {"message": "源文件已不存在，无法固定。"}}
+            dest_dir = os.path.join(self.account_artifacts_root, aid)
+            os.makedirs(dest_dir, exist_ok=True)
+            orig_name = safe_filename(frow["name"])
+            dst_abs = os.path.join(dest_dir, orig_name)
+            if os.path.abspath(src_abs) != os.path.abspath(dst_abs):
+                shutil.copy2(src_abs, dst_abs)
+            new_rel = os.path.relpath(dst_abs, self.root_dir)
+            meta = _loads_json(frow.get("meta_json"), {})
+            new_title = title[:80] if title else (meta.get("title") or frow["name"])
+            meta["title"] = new_title
+            mode = "synced" if frow["kind"] == "html" else "static"
+            with self.lock:
+                self.db.execute(
+                    "UPDATE files SET conv_id=NULL, rel_path=?, meta_json=? WHERE id=?",
+                    (new_rel, json.dumps(meta, ensure_ascii=False), aid),
+                )
+            fresh = self.register_stateful_artifact(
+                aid=aid,
+                conv_id=frow.get("conv_id") or "",
+                msg_id=frow.get("msg_id") or "",
+                kind=frow["kind"],
+                mode=mode,
+                title=new_title,
+                file_id=aid,
+                spec={"name": orig_name, "mime": frow["mime"]},
+                scope="account",
+                icon=icon[:40],
+                description=description[:160],
+            )
+            return 200, {"artifact": self.artifact_dto(fresh)}
+
+        # 回退 2：静态卡片（metrics / key_value）
+        msgs = self.q("SELECT id, conv_id, cards_json FROM messages WHERE cards_json LIKE ? ORDER BY created_at DESC LIMIT 10", (f"%{aid}%",))
+        for m in msgs:
+            for c in _loads_json(m.get("cards_json"), []):
+                if isinstance(c, dict) and c.get("id") == aid:
+                    ctype = c.get("type") or "key_value"
+                    if ctype == "form":
+                        return 400, {"error": {"message": "一次性提问表单不支持固定为账号工件。"}}
+                    fresh = self.register_stateful_artifact(
+                        aid=aid,
+                        conv_id=m["conv_id"],
+                        msg_id=m["id"],
+                        kind=ctype,
+                        mode="synced" if ctype == "checklist" else "static",
+                        title=title[:80] if title else (c.get("title") or "卡片"),
+                        spec={"items": c.get("items") or []},
+                        initial_state=c.get("state") or {},
+                        scope="account",
+                        icon=icon[:40],
+                        description=description[:160],
+                    )
+                    return 200, {"artifact": self.artifact_dto(fresh)}
+
+        return 404, {"error": {"message": "找不到该工件，无法固定。"}}
+
     def merge_artifact_states(self, msg_id: str, artifacts: list[dict], cards: list[dict]) -> tuple[list[dict], list[dict]]:
+        ids = [a.get("id") for a in artifacts if isinstance(a, dict) and a.get("id")]
+        ids += [c.get("id") for c in cards if isinstance(c, dict) and c.get("id")]
         rows = self.q("SELECT * FROM artifacts WHERE msg_id=?", (msg_id,))
-        if not rows:
-            return artifacts, cards
         by_id = {r["id"]: r for r in rows}
+        missing = [i for i in set(ids) if i not in by_id]
+        if missing:
+            ph = ",".join("?" for _ in missing)
+            for r in self.q(f"SELECT * FROM artifacts WHERE id IN ({ph})", tuple(missing)):
+                by_id[r["id"]] = r
+        if not by_id:
+            return artifacts, cards
 
         merged_arts = []
         for a in artifacts:
             a2 = dict(a)
             r = by_id.get(a2.get("id"))
             if r:
+                a2["scope"] = r.get("scope") or "session"
                 a2["mode"] = r["mode"]
                 a2["status"] = r["status"]
+                a2["title"] = r["title"] or a2.get("title")
                 a2["state"] = _loads_json(r.get("state_json"), {})
                 a2["state_rev"] = int(r.get("state_rev") or 1)
+                a2["content_rev"] = int(r.get("content_rev") or 1)
+                if r.get("description"):
+                    a2["description"] = r["description"]
                 if r.get("submit_label"):
                     a2["submit_label"] = r["submit_label"]
             merged_arts.append(a2)
@@ -737,10 +980,13 @@ class UserStore:
             c2 = dict(c)
             r = by_id.get(c2.get("id"))
             if r:
+                c2["scope"] = r.get("scope") or "session"
                 c2["mode"] = r["mode"]
                 c2["status"] = r["status"]
+                c2["title"] = r["title"] or c2.get("title")
                 c2["state"] = _loads_json(r.get("state_json"), {})
                 c2["state_rev"] = int(r.get("state_rev") or 1)
+                c2["content_rev"] = int(r.get("content_rev") or 1)
                 if r.get("submit_label"):
                     c2["submit_label"] = r["submit_label"]
             merged_cards.append(c2)
@@ -754,11 +1000,79 @@ class UserStore:
         size = os.path.getsize(src)
         if size > MAX_UPLOAD_BYTES:
             return None
-        _, _, outbox_dir, _ = self.ensure_workspace(conv_id)
+
         orig_name = safe_filename(os.path.basename(src))
-        fid = "f_" + uuid.uuid4().hex[:16]
-        dst_abs = os.path.join(outbox_dir, f"{fid}_{orig_name}")
-        shutil.copy2(src, dst_abs)
+        mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+        kind = ref.kind if ref.kind in ("image", "svg", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
+        now = time.time()
+
+        # 1) 原地升级已有账号工件（更新文件并递增 content_rev，100% 保留用户已有 state 数据）
+        target_aid = (ref.artifact_id or "").strip()
+        if target_aid:
+            existing = self.q1("SELECT * FROM artifacts WHERE id=? AND scope='account'", (target_aid,))
+            if existing:
+                dest_dir = os.path.join(self.account_artifacts_root, target_aid)
+                os.makedirs(dest_dir, exist_ok=True)
+                dst_abs = os.path.join(dest_dir, orig_name)
+                if os.path.abspath(src) != os.path.abspath(dst_abs):
+                    shutil.copy2(src, dst_abs)
+                h = hashlib.sha256()
+                with open(dst_abs, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                sha = h.hexdigest()
+                meta = probe_image_size(dst_abs) if kind == "image" else {}
+                new_title = ref.title or existing["title"]
+                meta["title"] = new_title
+                rel_path = os.path.relpath(dst_abs, self.root_dir)
+                fid = existing.get("file_id") or target_aid
+                with self.lock:
+                    frow = self.q1("SELECT id FROM files WHERE id=?", (fid,))
+                    if frow:
+                        self.db.execute(
+                            "UPDATE files SET conv_id=NULL, kind=?, name=?, mime=?, size=?, sha256=?, rel_path=?, meta_json=? WHERE id=?",
+                            (kind, orig_name, mime, size, sha, rel_path, json.dumps(meta, ensure_ascii=False), fid),
+                        )
+                    else:
+                        self.db.execute(
+                            "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
+                            "VALUES(?,NULL,?,'output',?,?,?,?,?,?,?,?)",
+                            (fid, asst_msg_id, kind, orig_name, mime, size, sha, rel_path, json.dumps(meta, ensure_ascii=False), now),
+                        )
+                    new_desc = ref.description or existing.get("description") or ""
+                    new_icon = ref.icon or existing.get("icon") or ""
+                    self.db.execute(
+                        """UPDATE artifacts
+                           SET kind=?, title=?, file_id=?, spec_json=?, description=?, icon=?,
+                               content_rev=COALESCE(content_rev,1)+1, updated_at=?
+                           WHERE id=?""",
+                        (kind, new_title, fid, json.dumps({"name": orig_name, "mime": mime}, ensure_ascii=False),
+                         new_desc, new_icon, now, target_aid),
+                    )
+                    file_row = dict(self.db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
+                    art_row = dict(self.db.execute("SELECT * FROM artifacts WHERE id=?", (target_aid,)).fetchone())
+                return file_dto(file_row, art_row)
+
+        # 2) 新建常驻账号工件（直接存入 account_artifacts/{aid}/，与会话生命周期解耦）
+        is_account = (ref.scope == "account")
+        if is_account:
+            fid = "a_" + uuid.uuid4().hex[:14]
+            dest_dir = os.path.join(self.account_artifacts_root, fid)
+            os.makedirs(dest_dir, exist_ok=True)
+            dst_abs = os.path.join(dest_dir, orig_name)
+            shutil.copy2(src, dst_abs)
+            rel_path = os.path.relpath(dst_abs, self.root_dir)
+            file_conv_id = None
+        else:
+            _, _, outbox_dir, _ = self.ensure_workspace(conv_id)
+            fid = "f_" + uuid.uuid4().hex[:16]
+            dst_abs = os.path.join(outbox_dir, f"{fid}_{orig_name}")
+            shutil.copy2(src, dst_abs)
+            rel_path = os.path.relpath(dst_abs, self.workspaces_root)
+            file_conv_id = conv_id
 
         h = hashlib.sha256()
         with open(dst_abs, "rb") as f:
@@ -769,25 +1083,21 @@ class UserStore:
                 h.update(chunk)
         sha = h.hexdigest()
 
-        mime = mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
-        kind = ref.kind if ref.kind in ("image", "svg", "html", "pdf", "audio", "video", "file") else infer_kind(mime, orig_name)
         meta = probe_image_size(dst_abs) if kind == "image" else {}
         if ref.title:
             meta["title"] = ref.title
-        rel_path = os.path.relpath(dst_abs, self.workspaces_root)
-        now = time.time()
         with self.lock:
             self.db.execute(
                 "INSERT INTO files(id, conv_id, msg_id, direction, kind, name, mime, size, sha256, rel_path, meta_json, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (fid, conv_id, asst_msg_id, "output", kind, orig_name, mime, size, sha, rel_path,
+                (fid, file_conv_id, asst_msg_id, "output", kind, orig_name, mime, size, sha, rel_path,
                  json.dumps(meta, ensure_ascii=False), now),
             )
             row = dict(self.db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
 
         mode = ref.mode if ref.mode in ("static", "synced", "prompt") else ("synced" if kind == "html" else "static")
         art_row = None
-        if mode in ("synced", "prompt") or kind == "html":
+        if is_account or mode in ("synced", "prompt") or kind in ("html", "svg"):
             art_row = self.register_stateful_artifact(
                 aid=fid,
                 conv_id=conv_id,
@@ -799,6 +1109,9 @@ class UserStore:
                 spec={"name": orig_name, "mime": mime},
                 initial_state=ref.initial_state,
                 submit_label=ref.submit_label,
+                scope="account" if is_account else "session",
+                icon=ref.icon,
+                description=ref.description,
             )
         return file_dto(row, art_row)
 
@@ -832,7 +1145,7 @@ class UserStore:
         for fid in att_ids:
             row = self.q1("SELECT * FROM files WHERE id=?", (fid,))
             if row:
-                abs_p = os.path.join(self.workspaces_root, row["rel_path"])
+                abs_p = self.resolve_file_path(row["rel_path"])
                 if os.path.isfile(abs_p):
                     input_files.append(InputFile(
                         name=row["name"],
@@ -845,25 +1158,75 @@ class UserStore:
         st_row = self.q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (run["conv_id"], engine.id))
         prior_state = _loads_json(st_row["state"], {}) if st_row else {}
 
-        art_rows = self.q("SELECT * FROM artifacts WHERE conv_id=? ORDER BY updated_at ASC", (run["conv_id"],))
+        ref_ids = set(_loads_json(run.get("referenced_artifacts_json"), []) or [])
+        session_art_rows = self.q(
+            "SELECT * FROM artifacts WHERE conv_id=? AND COALESCE(scope,'session')!='account' ORDER BY updated_at ASC",
+            (run["conv_id"],),
+        )
+        account_art_rows = self.q(
+            "SELECT * FROM artifacts WHERE scope='account' ORDER BY updated_at DESC LIMIT 100"
+        )
+
         artifacts_state: dict[str, dict] = {}
         artifact_updates: list[dict] = []
+        account_artifacts_catalog: list[dict] = []
         updated_ids: list[tuple[int, str]] = []
-        for ar in art_rows:
+        seen_in_updates: set[str] = set()
+
+        def _entry_for(ar: dict) -> dict:
             st_obj = _loads_json(ar.get("state_json"), {})
-            entry = {
+            file_path = ""
+            if ar.get("file_id"):
+                frow = self.q1("SELECT rel_path FROM files WHERE id=?", (ar["file_id"],))
+                if frow:
+                    fp = self.resolve_file_path(frow["rel_path"])
+                    if os.path.isfile(fp):
+                        file_path = fp
+            e = {
                 "id": ar["id"],
+                "scope": ar.get("scope") or "session",
                 "kind": ar["kind"],
                 "mode": ar["mode"],
                 "title": ar["title"],
                 "status": ar["status"],
                 "state_rev": int(ar.get("state_rev") or 1),
+                "content_rev": int(ar.get("content_rev") or 1),
                 "state": st_obj,
             }
+            if file_path:
+                e["file_path"] = file_path
+            return e
+
+        for ar in session_art_rows:
+            entry = _entry_for(ar)
             artifacts_state[ar["id"]] = entry
-            if int(ar.get("state_rev") or 1) > int(ar.get("seen_rev") or 1):
-                artifact_updates.append(entry)
+            if int(ar.get("state_rev") or 1) > int(ar.get("seen_rev") or 1) or ar["id"] in ref_ids:
+                if ar["id"] not in seen_in_updates:
+                    artifact_updates.append(entry)
+                    seen_in_updates.add(ar["id"])
                 updated_ids.append((int(ar.get("state_rev") or 1), ar["id"]))
+
+        for ar in account_art_rows:
+            entry = _entry_for(ar)
+            artifacts_state[ar["id"]] = entry
+            account_artifacts_catalog.append({
+                "id": ar["id"],
+                "title": ar["title"],
+                "kind": ar["kind"],
+                "description": ar.get("description") or "",
+                "content_rev": int(ar.get("content_rev") or 1),
+                "state_rev": int(ar.get("state_rev") or 1),
+            })
+            dirty_same_conv = (
+                ar.get("conv_id") == run["conv_id"]
+                and int(ar.get("state_rev") or 1) > int(ar.get("seen_rev") or 1)
+            )
+            if ar["id"] in ref_ids or dirty_same_conv:
+                if ar["id"] not in seen_in_updates:
+                    artifact_updates.append(entry)
+                    seen_in_updates.add(ar["id"])
+                updated_ids.append((int(ar.get("state_rev") or 1), ar["id"]))
+
         if updated_ids:
             with self.lock:
                 for rev_val, aid in updated_ids:
@@ -882,6 +1245,7 @@ class UserStore:
             inbox_dir=inbox,
             outbox_dir=outbox,
             scratch_dir=scratch,
+            account_artifacts_dir=self.account_artifacts_root,
             system_prompt=run["system"] or "",
             effort=run.get("effort") or "",
             memory_path=self.memory_path,
@@ -889,6 +1253,7 @@ class UserStore:
             prior_state=prior_state,
             artifact_updates=artifact_updates,
             artifacts_state=artifacts_state,
+            account_artifacts_catalog=account_artifacts_catalog,
         )
 
         now = time.time()
@@ -948,18 +1313,29 @@ class UserStore:
                     continue
                 ctype = c.get("type") or "key_value"
                 cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype == "checklist" else "static"))
-                if cmode in ("synced", "prompt"):
-                    self.register_stateful_artifact(
-                        aid=cid,
-                        conv_id=meta["conv_id"],
-                        msg_id=meta["asst_msg_id"],
-                        kind=ctype,
-                        mode=cmode,
-                        title=c.get("title") or "卡片",
-                        spec={"fields": c.get("fields") or [], "items": c.get("items") or []},
-                        initial_state=c.get("state") or {},
-                        submit_label=c.get("submit_label") or "",
-                    )
+                cscope = "account" if c.get("scope") == "account" else "session"
+                if cscope == "account" or cmode in ("synced", "prompt"):
+                    existing = self.q1("SELECT * FROM artifacts WHERE id=?", (cid,))
+                    if existing and existing.get("scope") == "account":
+                        self.db.execute(
+                            "UPDATE artifacts SET kind=?, title=?, spec_json=?, content_rev=COALESCE(content_rev,1)+1, updated_at=? WHERE id=?",
+                            (ctype, c.get("title") or existing["title"],
+                             json.dumps({"fields": c.get("fields") or [], "items": c.get("items") or []}, ensure_ascii=False),
+                             time.time(), cid),
+                        )
+                    else:
+                        self.register_stateful_artifact(
+                            aid=cid,
+                            conv_id=meta["conv_id"],
+                            msg_id=meta["asst_msg_id"],
+                            kind=ctype,
+                            mode=cmode,
+                            title=c.get("title") or "卡片",
+                            spec={"fields": c.get("fields") or [], "items": c.get("items") or []},
+                            initial_state=c.get("state") or {},
+                            submit_label=c.get("submit_label") or "",
+                            scope=cscope,
+                        )
                 reg_cards.add(cid)
 
             artifacts_copy = list(meta["artifacts"])
@@ -1200,6 +1576,10 @@ class UserStore:
         att_ids = body.get("attachments") or []
         if not isinstance(att_ids, list):
             att_ids = []
+        ref_art_ids = body.get("referenced_artifacts") or []
+        if not isinstance(ref_art_ids, list):
+            ref_art_ids = []
+        ref_art_ids = [str(x).strip() for x in ref_art_ids if isinstance(x, str) and str(x).strip()][:12]
         if not text and not att_ids:
             return 400, {"error": {"message": "消息和附件不能同时为空。"}}
         if not model:
@@ -1226,6 +1606,7 @@ class UserStore:
             n = self.q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,))["n"]
             att_json = json.dumps(attachments, ensure_ascii=False)
             att_id_json = json.dumps([a["id"] for a in attachments], ensure_ascii=False)
+            ref_art_json = json.dumps(ref_art_ids, ensure_ascii=False)
             self.db.execute(
                 "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at, attachments_json) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1238,8 +1619,9 @@ class UserStore:
             )
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             user_m = self.q1("SELECT * FROM messages WHERE id=?", (user_id_msg,))
@@ -1271,8 +1653,15 @@ class UserStore:
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             if not conv:
-                return 404, {"error": {"message": "对话不存在。"}}
-            self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+                if (art_row.get("scope") or "session") == "account":
+                    self.db.execute(
+                        "INSERT INTO conversations(id, title, model, created_at, updated_at) VALUES(?,?,?,?,?)",
+                        (conv_id, title[:24] or "工作台对话", model, now, now),
+                    )
+                else:
+                    return 404, {"error": {"message": "对话不存在。"}}
+            else:
+                self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
             busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
             status = "queued" if busy else "running"
             progress_init = "排队中，等待上一条完成…" if busy else "正在继续处理…"
@@ -1288,10 +1677,12 @@ class UserStore:
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now),
             )
+            ref_art_json = json.dumps([art_row["id"]], ensure_ascii=False)
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, system, "[]", progress_init, effort),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, system, "[]", progress_init, effort, ref_art_json),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             asst_m = self.q1("SELECT * FROM messages WHERE id=?", (asst_id,))
@@ -1335,8 +1726,13 @@ class UserStore:
                 self.db.execute("DELETE FROM events WHERE run_id=?", (r["id"],))
             self.db.execute("DELETE FROM runs WHERE conv_id=?", (conv_id,))
             self.db.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
-            self.db.execute("DELETE FROM files WHERE conv_id=?", (conv_id,))
-            self.db.execute("DELETE FROM artifacts WHERE conv_id=?", (conv_id,))
+            # 保留账号常驻工件及其文件，仅清理会话级工件与工作区文件
+            self.db.execute("UPDATE artifacts SET conv_id='', msg_id='' WHERE conv_id=? AND scope='account'", (conv_id,))
+            self.db.execute("DELETE FROM artifacts WHERE conv_id=? AND COALESCE(scope,'session')!='account'", (conv_id,))
+            self.db.execute(
+                "DELETE FROM files WHERE conv_id=? AND id NOT IN (SELECT file_id FROM artifacts WHERE scope='account' AND file_id IS NOT NULL)",
+                (conv_id,),
+            )
             self.db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
             self.db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
         ws = os.path.join(self.workspaces_root, conv_id)
@@ -1506,6 +1902,11 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
+    ("GET", re.compile(r"^/v2/account-artifacts$"), "list_account_artifacts"),
+    ("GET", re.compile(rf"^/v2/account-artifacts/{ID_RE}$"), "get_account_artifact"),
+    ("PATCH", re.compile(rf"^/v2/account-artifacts/{ID_RE}$"), "update_account_artifact"),
+    ("DELETE", re.compile(rf"^/v2/account-artifacts/{ID_RE}$"), "delete_account_artifact"),
+    ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/promote$"), "promote_artifact"),
     ("PATCH", re.compile(rf"^/v2/artifacts/{ID_RE}/state$"), "artifact_state"),
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/submit$"), "artifact_submit"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
@@ -1521,7 +1922,7 @@ ROUTES = [
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "xuyu-backend/2.6"
+    server_version = "xuyu-backend/2.7"
 
     def log_message(self, fmt, *args):
         pass
@@ -1562,7 +1963,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         if path == "/health":
-            return self._send(200, {"ok": True, "version": "2.6", "multi_user": True})
+            return self._send(200, {"ok": True, "version": "2.7", "multi_user": True})
         if path.startswith("/v1/"):
             return self._err(410, "这个版本的絮语太旧了，请在 SideStore 里更新。")
         for m, rx, name in PUBLIC_ROUTES:
@@ -1651,6 +2052,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
 
+    def r_list_account_artifacts(self, query):
+        self._send(200, {"data": self.store.list_account_artifacts()})
+
+    def r_get_account_artifact(self, artifact_id, query):
+        item = self.store.get_account_artifact(artifact_id)
+        if not item:
+            return self._err(404, "没有这个账号工件。")
+        self._send(200, {"artifact": item})
+
+    def r_update_account_artifact(self, artifact_id, query):
+        code, resp = self.store.update_account_artifact(artifact_id, self._body())
+        self._send(code, resp)
+
+    def r_delete_account_artifact(self, artifact_id, query):
+        code, resp = self.store.delete_account_artifact(artifact_id)
+        self._send(code, resp)
+
+    def r_promote_artifact(self, artifact_id, query):
+        body = self._body()
+        code, resp = self.store.promote_artifact(
+            artifact_id,
+            title=str(body.get("title") or "").strip(),
+            description=str(body.get("description") or "").strip(),
+            icon=str(body.get("icon") or "").strip(),
+        )
+        self._send(code, resp)
+
     def r_artifact_state(self, artifact_id, query):
         st = self.store
         row = st.q1("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
@@ -1692,7 +2120,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "state 必须是 JSON 对象。")
         summary = str(body.get("summary") or "").strip()
 
-        conv = st.q1("SELECT * FROM conversations WHERE id=?", (row["conv_id"],))
+        target_conv_id = str(body.get("conv_id") or "").strip()
+        if target_conv_id and not re.match(rf"^{ID_RE}$", target_conv_id):
+            target_conv_id = ""
+        if not target_conv_id:
+            target_conv_id = (row.get("conv_id") or "").strip()
+        conv = st.q1("SELECT * FROM conversations WHERE id=?", (target_conv_id,)) if target_conv_id else None
+        if not conv and (row.get("scope") or "session") == "account":
+            target_conv_id = target_conv_id or str(uuid.uuid4())
         model = str(body.get("model") or (conv["model"] if conv else "") or "").strip()
         if not model:
             choices = AGENTS[0].model_choices() if AGENTS else []
@@ -1712,7 +2147,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         code, resp = st.create_artifact_resume(
-            conv_id=row["conv_id"],
+            conv_id=target_conv_id,
             art_row=row,
             state=state,
             summary=summary,
@@ -1792,7 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
         row = st.q1("SELECT * FROM files WHERE id=?", (file_id,))
         if not row:
             return self._err(404, "文件不存在。")
-        abs_path = os.path.join(st.workspaces_root, row["rel_path"])
+        abs_path = st.resolve_file_path(row["rel_path"])
         if not os.path.isfile(abs_path):
             return self._err(404, "磁盘上的文件已被清理。")
 
@@ -2002,7 +2437,7 @@ if __name__ == "__main__":
     migrate_legacy_to_admin()
     AGENTS.extend(build_agents(inspector=MultiUserInspector()))
     users = REGISTRY.all_users()
-    log(f"智能体引擎 v2.6（多账号密码登录 + 一户一目录一库）：{'、'.join(a.id for a in AGENTS)} | 已注册账号：{len(users)} 个")
+    log(f"智能体引擎 v2.7（会话/账号工件解耦 + 多账号隔离）：{'、'.join(a.id for a in AGENTS)} | 已注册账号：{len(users)} 个")
     threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
     submit_coro(watch_active_runs())
     for u in users:

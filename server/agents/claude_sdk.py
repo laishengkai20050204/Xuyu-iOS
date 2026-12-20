@@ -573,16 +573,26 @@ class ClaudeSDKAgent(AgentEngine):
             "注意：HTML 与 SVG 工件必须同时完整支持浅色与深色双主题（跟随软件外观自动切换，禁止写死纯白背景或单主题文字色）。"
             "file_path 填文件绝对路径或工作区相对路径；title 填简短中文标题；"
             "kind 可留空自动识别（image/svg/html/pdf/audio/video/file）；"
-            "mode 可留空（html 默认 synced 双向状态同步；需要用户操作后点提交唤醒下一轮可填 prompt）。",
-            {"file_path": str, "title": str, "kind": str, "mode": str},
+            "mode 可留空（html 默认 synced 双向状态同步；需要用户操作后点提交唤醒下一轮可填 prompt）；"
+            "scope 填 session（默认，随当前对话存在）或 account（常驻账号工作台，脱离会话独立存在、删对话不丢，适合长期工具/追踪面板/常驻计算器）；"
+            "artifact_id 可留空；若要原地升级已有账号工件的界面并保留其历史 state 数据，填该账号工件的 ID；"
+            "description 选填，工作台卡片的一句话简介。",
+            {"file_path": str, "title": str, "kind": str, "mode": str, "scope": str, "artifact_id": str, "description": str},
         )
         async def emit_artifact(args):
             raw_path = str(args.get("file_path") or "").strip()
             title = str(args.get("title") or "").strip()
             kind = str(args.get("kind") or "").strip().lower()
             mode = str(args.get("mode") or "").strip().lower()
+            scope = str(args.get("scope") or "session").strip().lower()
+            target_aid = str(args.get("artifact_id") or "").strip()
+            description = str(args.get("description") or "").strip()[:120]
             if mode not in ("static", "synced", "prompt"):
                 mode = ""
+            if scope not in ("session", "account"):
+                scope = "account" if target_aid else "session"
+            if target_aid:
+                scope = "account"
             if not raw_path:
                 return {"content": [{"type": "text", "text": "登记产物失败：file_path 不能为空"}], "is_error": True}
             candidates = [raw_path]
@@ -604,12 +614,16 @@ class ClaudeSDKAgent(AgentEngine):
                 title=title or os.path.basename(resolved),
                 kind=kind or None,
                 mode=mode,
+                scope=scope,
+                artifact_id=target_aid,
+                description=description,
             )
             self._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
+            scope_note = "已原地升级账号工作台工件（历史状态已保留）" if target_aid else ("已发布到账号工作台（常驻独立保存）" if scope == "account" else "已登记会话产物")
             return {
                 "content": [{
                     "type": "text",
-                    "text": f"已登记产物：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。手机端将在回复中直接展示。",
+                    "text": f"{scope_note}：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。手机端将在回复中直接展示。",
                 }]
             }
 
@@ -618,14 +632,22 @@ class ClaudeSDKAgent(AgentEngine):
             "向用户的 iPhone 手机端交付一张原生结构化卡片（用于展示关键指标、键值摘要或可同步勾选的待办清单）。"
             "card_type 取值：metrics / key_value / checklist；title 为卡片标题；"
             "items_json 为 JSON 数组字符串，例如 metrics: [{\"label\":\"总支出\",\"value\":\"¥6420\",\"tone\":\"accent\"}]，"
-            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]（checklist 用户勾选会自动同步到服务器）。",
-            {"card_type": str, "title": str, "items_json": str},
+            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]（checklist 用户勾选会自动同步到服务器）；"
+            "scope 选填 session（默认）或 account（常驻账号工作台，如长期待办清单）；"
+            "artifact_id 选填，填已有账号卡片 ID 时原地更新内容。",
+            {"card_type": str, "title": str, "items_json": str, "scope": str, "artifact_id": str},
         )
         async def emit_card(args):
             ctype = str(args.get("card_type") or "key_value").strip().lower()
             if ctype not in ("metrics", "key_value", "checklist"):
                 ctype = "key_value"
             title = str(args.get("title") or "摘要").strip() or "摘要"
+            scope = str(args.get("scope") or "session").strip().lower()
+            target_aid = str(args.get("artifact_id") or "").strip()
+            if scope not in ("session", "account"):
+                scope = "account" if target_aid else "session"
+            if target_aid:
+                scope = "account"
             raw = str(args.get("items_json") or "[]").strip()
             try:
                 items = json.loads(raw)
@@ -653,9 +675,10 @@ class ClaudeSDKAgent(AgentEngine):
                 mode = "synced" if ctype == "checklist" else "static"
                 init_state = {"checked": checked_init} if ctype == "checklist" else {}
                 card = {
-                    "id": "c_" + uuid.uuid4().hex[:10],
+                    "id": target_aid or ("c_" + uuid.uuid4().hex[:10]),
                     "type": ctype,
                     "mode": mode,
+                    "scope": scope,
                     "status": "open",
                     "title": title,
                     "items": norm,
@@ -663,7 +686,8 @@ class ClaudeSDKAgent(AgentEngine):
                     "state_rev": 1,
                 }
                 self._mutate(rec, lambda r: r.snapshot.cards.append(card))
-                return {"content": [{"type": "text", "text": f"已添加卡片「{title}」（id={card['id']}，{len(norm)} 项）。"}]}
+                note = "已更新账号工作台卡片" if target_aid else ("已发布到账号工作台卡片" if scope == "account" else "已添加卡片")
+                return {"content": [{"type": "text", "text": f"{note}「{title}」（id={card['id']}，{len(norm)} 项）。"}]}
             except Exception as e:
                 return {"content": [{"type": "text", "text": f"添加卡片失败：{e}"}], "is_error": True}
 
@@ -747,14 +771,14 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "read_artifact_state",
-            "读取本对话中交互式 Artifact（如待办清单、HTML 交互页、表单）当前的最新状态。"
-            "artifact_id 填具体 ID，或留空返回本对话所有有状态 Artifact 的当前状态。",
+            "读取本对话或当前账号常驻工作台中交互式 Artifact（如待办清单、HTML 交互页、表单）当前的最新状态与文件路径。"
+            "artifact_id 填具体 ID，或留空返回当前可用有状态 Artifact 的状态摘要。",
             {"artifact_id": str},
         )
         async def read_artifact_state(args):
             aid = str(args.get("artifact_id") or "").strip()
             if not inp.artifacts_state:
-                return {"content": [{"type": "text", "text": "本对话当前还没有已同步的 Artifact 状态。"}]}
+                return {"content": [{"type": "text", "text": "当前还没有已同步的 Artifact 状态。"}]}
             if aid:
                 st = inp.artifacts_state.get(aid)
                 if not st:
@@ -815,8 +839,8 @@ class ClaudeSDKAgent(AgentEngine):
         if is_safe:
             @tool(
                 "read_workspace_file",
-                "读取本对话工作区（inbox/outbox）内用户上传的文件（支持图片直接查看，文本/CSV/JSON/MD/代码直接读取）。"
-                "file_path 填文件绝对路径或相对于工作区的路径（如 inbox/xxx.txt）。严格限制在当前对话工作区内。",
+                "读取本对话工作区（inbox/outbox）或当前账号常驻工件目录内的文件（支持图片直接查看，文本/HTML/SVG/CSV/JSON/MD/代码直接读取）。"
+                "file_path 填文件绝对路径或相对于工作区的路径（如 inbox/xxx.txt）。严格限制在当前用户授权的工作区或账号工件目录内。",
                 {"file_path": str},
             )
             async def read_workspace_file(args):
@@ -828,8 +852,14 @@ class ClaudeSDKAgent(AgentEngine):
                     os.path.join(inp.workspace_dir, raw_path),
                     os.path.join(inp.outbox_dir, raw_path),
                 ]
+                if not os.path.isabs(raw_path) and inp.account_artifacts_dir:
+                    candidates.append(os.path.join(inp.account_artifacts_dir, raw_path))
                 resolved = next((p for p in candidates if os.path.isfile(p)), None)
-                if not resolved or not is_within_dir(resolved, inp.workspace_dir):
+                allowed = bool(resolved) and (
+                    is_within_dir(resolved, inp.workspace_dir)
+                    or (inp.account_artifacts_dir and is_within_dir(resolved, inp.account_artifacts_dir))
+                )
+                if not allowed:
                     return {"content": [{"type": "text", "text": f"拒绝读取或找不到工作区文件：{raw_path}"}], "is_error": True}
                 size = os.path.getsize(resolved)
                 mime = mimetypes.guess_type(resolved)[0] or "application/octet-stream"
@@ -910,11 +940,23 @@ class ClaudeSDKAgent(AgentEngine):
             "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，静默落库并立刻带着最新状态唤醒你继续执行（聊天界面不产生多余气泡）。",
             "  - 遇到核心指标或可勾选待办清单时，调用 mcp__xuyu__emit_card（checklist 的勾选状态会自动实时同步给你）。",
             "  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 mcp__xuyu__ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑；用户点选提交后你会直接收到最新状态并无缝接话，不要向用户复述原始 JSON。",
-            "  - 如需回查历史 Artifact 状态，可调用 mcp__xuyu__read_artifact_state。",
+            "  - 会话工件 vs 账号工件（scope 解耦）：",
+            "      * 默认 scope=\"session\"（随本对话存在、删对话即清理），适合临时分析图表、提问表单（ask_user）、一次性报告；",
+            "      * 若用户明确想要一个可反复使用的长期微应用/追踪面板/常驻待办清单，或要求保存到「我的工件」，请设 scope=\"account\"；",
+            "      * 若用户要修改/升级某个已有账号工件的界面或功能，请先读取其源码与最新 state，把新版文件写到 outbox 后调用 emit_artifact(..., scope=\"account\", artifact_id=\"原ID\")，系统会自动原地升级界面并 100% 保留用户已保存的状态数据！",
+            "  - 如需回查会话工件或账号工件的最新状态与源码路径，可调用 mcp__xuyu__read_artifact_state。",
             "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ])
+        if inp.account_artifacts_catalog:
+            cat_lines = ["【当前账号的常驻工作台工件目录（按需用 read_artifact_state 读取最新状态或源码路径）】"]
+            for a in inp.account_artifacts_catalog[:40]:
+                desc = f" — {a['description']}" if a.get("description") else ""
+                cat_lines.append(
+                    f"- 「{a.get('title') or a.get('id')}」 id={a['id']} ({a.get('kind')}, v{a.get('content_rev', 1)}, state_rev={a.get('state_rev', 1)}){desc}"
+                )
+            lines.append("\n".join(cat_lines))
         if inp.memory_path and os.path.isfile(inp.memory_path):
             try:
                 mem = open(inp.memory_path, encoding="utf-8").read().strip()
@@ -932,14 +974,16 @@ class ClaudeSDKAgent(AgentEngine):
     def _build_prompt(self, inp: AgentInput, has_session: bool) -> str:
         parts = []
         if inp.artifact_updates:
-            lines = ["[用户在交互式 Artifact 中的最新操作（已同步到服务器）]"]
+            lines = ["[交互式 Artifact 的最新状态（已同步到服务器）]"]
             for u in inp.artifact_updates:
                 st_str = json.dumps(u.get("state") or {}, ensure_ascii=False)
                 if len(st_str) > 3000:
                     st_str = st_str[:3000] + "…"
+                fp = f", file={u['file_path']}" if u.get("file_path") else ""
+                sc = u.get("scope") or "session"
                 lines.append(
-                    f"- 「{u.get('title') or u.get('id')}」(id={u.get('id')}, kind={u.get('kind')}, "
-                    f"status={u.get('status')}, rev={u.get('state_rev')}): {st_str}"
+                    f"- 「{u.get('title') or u.get('id')}」(id={u.get('id')}, scope={sc}, kind={u.get('kind')}, "
+                    f"status={u.get('status')}, rev={u.get('state_rev')}{fp}): {st_str}"
                 )
             parts.append("\n".join(lines))
 

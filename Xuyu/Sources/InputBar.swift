@@ -40,12 +40,19 @@ struct InputBar: View {
         settings.model.isEmpty ? "选择模型" : settings.label(settings.model)
     }
 
+    private var hasTopBarChips: Bool {
+        !uploads.isEmpty || !store.referencedArtifacts.isEmpty
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1. 待上传附件横滑条（仅在有附件时显示）
-            if !uploads.isEmpty {
+            // 1. 待上传附件与关联账号工件横滑条（仅在有内容时显示）
+            if hasTopBarChips {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        ForEach(store.referencedArtifacts) { art in
+                            referencedArtifactChip(art)
+                        }
                         ForEach(uploads) { item in
                             pendingChip(item)
                         }
@@ -65,7 +72,7 @@ struct InputBar: View {
                 .lineLimit(1...6)
                 .focused(focused)
                 .padding(.horizontal, 16)
-                .padding(.top, uploads.isEmpty ? 13 : 6)
+                .padding(.top, hasTopBarChips ? 6 : 13)
                 .padding(.bottom, 6)
                 .submitLabel(.return)
 
@@ -85,6 +92,7 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: canSend)
         .animation(.snappy(duration: 0.24), value: showStop)
         .animation(.snappy(duration: 0.24), value: uploads.count)
+        .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
         .animation(.easeOut(duration: 0.2), value: speech.isRecording)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .sheet(isPresented: $showPhotoPicker) {
@@ -349,13 +357,46 @@ struct InputBar: View {
         guard canSend else { return }
         if speech.isRecording { speech.stop() }
         Haptics.send()
+        // 发送消息后自动收起键盘
+        focused.wrappedValue = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+
         let payloadText = text
         let payloadAtts = readyAttachments
-        withAnimation(.snappy(duration: 0.22)) {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
             text = ""
             uploads.removeAll()
+            store.send(payloadText, attachments: payloadAtts, config: settings.config)
         }
-        store.send(payloadText, attachments: payloadAtts, config: settings.config)
+    }
+
+    private func referencedArtifactChip(_ art: AccountArtifact) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: art.iconName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.accent)
+            Text(art.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+                .frame(maxWidth: 130, alignment: .leading)
+            Button {
+                Haptics.tap()
+                store.removeReferencedArtifact(art.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.accentSoft.opacity(0.85), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Theme.accent.opacity(0.32), lineWidth: 0.7)
+        }
     }
 
     private func pasteClipboardImage() {

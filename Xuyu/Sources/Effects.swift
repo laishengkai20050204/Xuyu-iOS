@@ -78,12 +78,44 @@ struct PressableStyle: ButtonStyle {
     }
 }
 
+// MARK: - 发送消息从输入框飞入对话流的丝滑弹簧动画
+
+struct MessageLaunchModifier: ViewModifier {
+    let active: Bool
+    @State private var settled: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(active: Bool) {
+        self.active = active
+        _settled = State(initialValue: !active)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(settled || reduceMotion ? 1 : 0.18)
+            .scaleEffect(settled || reduceMotion ? 1 : 0.86, anchor: .bottomTrailing)
+            .offset(y: settled || reduceMotion ? 0 : 62)
+            .onAppear {
+                guard active, !settled else { return }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.80)) {
+                    settled = true
+                }
+            }
+    }
+}
+
+extension View {
+    func launchFromInput(_ active: Bool) -> some View {
+        modifier(MessageLaunchModifier(active: active))
+    }
+}
+
 // MARK: - 新消息进场方式（平滑柔和，无重播闪烁）
 
 extension AnyTransition {
     static var messageIn: AnyTransition {
         .asymmetric(
-            insertion: .offset(y: 12).combined(with: .opacity),
+            insertion: .offset(y: 14).combined(with: .opacity),
             removal: .opacity
         )
     }

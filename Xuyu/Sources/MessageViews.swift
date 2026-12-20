@@ -4,12 +4,15 @@ struct MessageRow: View, Equatable {
     let message: ChatMessage
     let isLast: Bool
     let isStopping: Bool
+    var animateLaunch: Bool = false
     var onRetry: (() -> Void)? = nil
+    var onEditUserMessage: ((String) -> Void)? = nil
 
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message &&
         lhs.isLast == rhs.isLast &&
-        lhs.isStopping == rhs.isStopping
+        lhs.isStopping == rhs.isStopping &&
+        lhs.animateLaunch == rhs.animateLaunch
     }
 
     var body: some View {
@@ -29,11 +32,22 @@ struct MessageRow: View, Equatable {
                             .padding(.horizontal, 15)
                             .padding(.vertical, 10)
                             .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            .contextMenu { copyButton(message.content) }
+                            .contextMenu {
+                                copyButton(message.content)
+                                if let onEditUserMessage {
+                                    Button {
+                                        Haptics.tap()
+                                        onEditUserMessage(message.content)
+                                    } label: {
+                                        Label("重新编辑", systemImage: "pencil")
+                                    }
+                                }
+                            }
                     }
                 }
             }
             .padding(.top, 4)
+            .launchFromInput(animateLaunch)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 AssistantBody(message: message, stopping: isStopping)

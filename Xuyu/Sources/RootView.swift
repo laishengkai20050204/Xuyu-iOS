@@ -7,10 +7,26 @@ struct RootView: View {
 
     @State private var drawerOpen = false
     @State private var showSettings = false
+    @State private var showAccountArtifacts = false
     @State private var dragTranslation: CGFloat = 0
     @State private var crossedThreshold = false
-    @State private var draft = ""
+    @State private var drafts: [String: String] = [:]
     @FocusState private var inputFocused: Bool
+
+    private var activeDraftKey: String { store.currentID ?? "__new__" }
+
+    private var activeDraft: Binding<String> {
+        Binding(
+            get: { drafts[activeDraftKey] ?? "" },
+            set: { newValue in
+                if newValue.isEmpty {
+                    drafts.removeValue(forKey: activeDraftKey)
+                } else {
+                    drafts[activeDraftKey] = newValue
+                }
+            }
+        )
+    }
 
     var body: some View {
         Group {
@@ -33,26 +49,7 @@ struct RootView: View {
             let progress = drawerWidth > 0 ? clampedOffset / drawerWidth : 0
 
             ZStack(alignment: .leading) {
-                // 主对话界面（内含原生 NavigationStack、液态玻璃顶栏与底部输入栏）
-                ChatScreen(
-                    draft: $draft,
-                    inputFocused: $inputFocused,
-                    openDrawer: { setDrawer(true) },
-                    openSettings: { openSettingsSheet() },
-                    onNewChat: { startFreshChat() }
-                )
-                .offset(x: clampedOffset * 0.28)
-                .allowsHitTesting(!drawerOpen)
-
-                // 抽屉展开时的暗色遮罩
-                if progress > 0.001 {
-                    Color.black
-                        .opacity(0.32 * progress)
-                        .ignoresSafeArea()
-                        .onTapGesture { setDrawer(false) }
-                }
-
-                // 左侧滑出历史抽屉
+                // 左侧滑出历史抽屉（与主对话画布 1:1 联滑）
                 HistoryDrawer(
                     onSelect: { id in
                         store.select(id)
@@ -62,6 +59,10 @@ struct RootView: View {
                         startFreshChat()
                         setDrawer(false)
                     },
+                    onOpenAccountArtifacts: {
+                        setDrawer(false)
+                        showAccountArtifacts = true
+                    },
                     onOpenSettings: {
                         setDrawer(false)
                         showSettings = true
@@ -69,8 +70,28 @@ struct RootView: View {
                 )
                 .frame(width: drawerWidth)
                 .offset(x: clampedOffset - drawerWidth)
-                .shadow(color: .black.opacity(0.16 * progress), radius: 18, x: 4)
                 .allowsHitTesting(progress > 0.01)
+
+                // 主对话界面：向右滑动时整个会话栏 1:1 跟着一起右滑
+                ChatScreen(
+                    draft: activeDraft,
+                    inputFocused: $inputFocused,
+                    openDrawer: { setDrawer(true) },
+                    openSettings: { openSettingsSheet() },
+                    onNewChat: { startFreshChat() }
+                )
+                .offset(x: clampedOffset)
+                .shadow(color: .black.opacity(0.14 * progress), radius: 16, x: -4)
+                .allowsHitTesting(!drawerOpen)
+
+                // 抽屉展开时覆盖在右移对话上的轻暗遮罩（随会话一起右移，轻点即收回）
+                if progress > 0.001 {
+                    Color.black
+                        .opacity(0.24 * progress)
+                        .ignoresSafeArea()
+                        .offset(x: clampedOffset)
+                        .onTapGesture { setDrawer(false) }
+                }
             }
             .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenHeight: geo.size.height))
         }
@@ -80,6 +101,19 @@ struct RootView: View {
                 .environment(store)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
+        .sheet(isPresented: $showAccountArtifacts) {
+            AccountArtifactsScreen { artifact in
+                store.attachReferencedArtifact(artifact)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    inputFocused = true
+                }
+            }
+            .environment(settings)
+            .environment(store)
+            .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .task(id: settings.baseURL + "|" + settings.apiKey) {
             if Demo.isOn {
@@ -113,7 +147,10 @@ struct RootView: View {
     private func setDrawer(_ open: Bool) {
         if open {
             inputFocused = false
-            Task { await store.refreshList() }
+            Task {
+                await store.refreshList()
+                await store.refreshAccountArtifacts()
+            }
         }
         crossedThreshold = false
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
@@ -130,27 +167,31 @@ struct RootView: View {
     private func startFreshChat() {
         store.startNewConversation()
         withAnimation(.snappy(duration: 0.22)) {
-            draft = ""
+            drafts.removeValue(forKey: "__new__")
         }
     }
 
     private func drawerGesture(drawerWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 18, coordinateSpace: .global)
+        DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.25 else { return }
+                guard abs(dx) > abs(dy) * 1.45 else { return }
                 if !drawerOpen {
-                    guard value.startLocation.x < 28, value.startLocation.y < screenHeight - 130, dx > 0 else { return }
+                    // 会话画布任意位置向右滑动即可 1:1 拖出左侧抽屉（避开底部输入栏区域）
+                    guard value.startLocation.y < screenHeight - 115, dx > 0 else { return }
                     if inputFocused { inputFocused = false }
                     dragTranslation = dx
-                    if dx > drawerWidth * 0.28 && !crossedThreshold {
+                    if dx > drawerWidth * 0.26 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
                 } else if dx < 0 {
+                    // 展开时从右侧露出的会话区或较长左滑收回抽屉（避免与列表行左滑删除冲突）
+                    let onChatPeek = value.startLocation.x >= drawerWidth - 28
+                    guard onChatPeek || dx < -24 else { return }
                     dragTranslation = dx
-                    if dx < -drawerWidth * 0.25 && !crossedThreshold {
+                    if dx < -drawerWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
@@ -158,15 +199,18 @@ struct RootView: View {
             }
             .onEnded { value in
                 let dx = value.translation.width
+                let dy = value.translation.height
                 let velocity = value.predictedEndTranslation.width
+                let horizontal = abs(dx) > abs(dy) * 1.2
                 if !drawerOpen {
-                    if value.startLocation.x < 28 && value.startLocation.y < screenHeight - 130 && (dx > drawerWidth * 0.28 || velocity > 220) {
+                    if horizontal && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
                         setDrawer(true)
                     } else {
                         setDrawer(false)
                     }
                 } else {
-                    if dx < -drawerWidth * 0.25 || velocity < -220 {
+                    let onChatPeek = value.startLocation.x >= drawerWidth - 28
+                    if horizontal && (onChatPeek || dx < -24) && (dx < -drawerWidth * 0.24 || velocity < -220) {
                         setDrawer(false)
                     } else {
                         setDrawer(true)
@@ -181,12 +225,12 @@ struct RootView: View {
         showSettings = false
         await wait(4)
         for ch in Demo.question {
-            draft.append(ch)
+            drafts[activeDraftKey, default: ""].append(ch)
             await wait(0.07)
         }
         await wait(0.8)
-        store.send(draft, config: settings.config)
-        draft = ""
+        store.send(drafts[activeDraftKey] ?? "", config: settings.config)
+        drafts.removeValue(forKey: activeDraftKey)
         await wait(12)
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
             drawerOpen = true

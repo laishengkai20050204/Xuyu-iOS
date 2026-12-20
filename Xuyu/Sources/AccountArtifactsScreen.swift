@@ -1,0 +1,330 @@
+import QuickLook
+import SwiftUI
+
+/// 账号常驻工件工作台（脱离单条会话独立存在，删对话不丢，支持随时打开交互、原地升级与带入对话）
+struct AccountArtifactsScreen: View {
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let onChatWithArtifact: (AccountArtifact) -> Void
+
+    @State private var query = ""
+    @State private var loadingID: String?
+    @State private var webPreview: (artifact: AccountArtifact, file: FileAttachment, url: URL)?
+    @State private var cardPreview: AccountArtifact?
+    @State private var quickLookURL: URL?
+    @State private var renaming: AccountArtifact?
+    @State private var renameDraft = ""
+    @State private var descDraft = ""
+    @State private var errorTip: String?
+
+    private var filtered: [AccountArtifact] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.accountArtifacts }
+        return store.accountArtifacts.filter {
+            $0.title.localizedCaseInsensitiveContains(q) ||
+            $0.description.localizedCaseInsensitiveContains(q) ||
+            $0.kindLabel.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if store.accountArtifacts.isEmpty {
+                    emptyView
+                } else if filtered.isEmpty {
+                    VStack(spacing: 8) {
+                        Spacer()
+                        Text("没有找到匹配的工件")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.tertiaryInk)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.background)
+                } else {
+                    List {
+                        ForEach(filtered) { item in
+                            artifactRow(item)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        Haptics.tap()
+                                        store.deleteAccountArtifact(id: item.id, config: settings.config)
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                    Button {
+                                        Haptics.tap()
+                                        renameDraft = item.title
+                                        descDraft = item.description
+                                        renaming = item
+                                    } label: {
+                                        Label("重命名", systemImage: "pencil")
+                                    }
+                                    .tint(Theme.accent)
+                                }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(Theme.background)
+                    .refreshable { await store.refreshAccountArtifacts() }
+                }
+            }
+            .navigationTitle("我的工件")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "搜索常驻工件")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                await store.refreshAccountArtifacts()
+            }
+            .quickLookPreview($quickLookURL)
+            .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
+                if let item = webPreview {
+                    HTMLPreviewSheet(
+                        title: item.artifact.title,
+                        fileURL: item.url,
+                        isSVG: item.file.isSVG,
+                        artifact: item.file.isInteractive ? item.file : nil,
+                        accountArtifact: item.artifact,
+                        onChatWithArtifact: { art in
+                            webPreview = nil
+                            dismiss()
+                            onChatWithArtifact(art)
+                        }
+                    )
+                }
+            }
+            .sheet(item: $cardPreview) { art in
+                AccountCardDetailSheet(artifact: art) { selected in
+                    cardPreview = nil
+                    dismiss()
+                    onChatWithArtifact(selected)
+                }
+                .environment(store)
+                .environment(settings)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
+            .alert("编辑工件信息", isPresented: Binding(
+                get: { renaming != nil },
+                set: { if !$0 { renaming = nil } }
+            )) {
+                TextField("标题", text: $renameDraft)
+                TextField("简介（选填）", text: $descDraft)
+                Button("取消", role: .cancel) { renaming = nil }
+                Button("保存") {
+                    if let item = renaming {
+                        store.renameAccountArtifact(
+                            id: item.id,
+                            title: renameDraft,
+                            description: descDraft,
+                            config: settings.config
+                        )
+                    }
+                    renaming = nil
+                }
+            }
+            .alert("无法打开工件", isPresented: Binding(
+                get: { errorTip != nil },
+                set: { if !$0 { errorTip = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(errorTip ?? "")
+            }
+        }
+        .preferredColorScheme(settings.appearanceMode.colorScheme)
+    }
+
+    private var emptyView: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            ZStack {
+                Circle()
+                    .fill(Theme.accentSoft)
+                    .frame(width: 60, height: 60)
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(Theme.accent)
+            }
+            Text("还没有账号常驻工件")
+                .font(.headline)
+                .foregroundStyle(Theme.ink)
+            Text("在对话里生成的好用 HTML 工具或待办清单，点右上角大头针即可固定到这里。删掉原对话也不会丢失，随时打开即用。")
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondaryInk)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+                .padding(.horizontal, 32)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.background)
+    }
+
+    private func artifactRow(_ item: AccountArtifact) -> some View {
+        Button {
+            openArtifact(item)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.accentSoft)
+                        .frame(width: 42, height: 42)
+                    Image(systemName: item.iconName)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        if item.contentRev > 1 {
+                            Text("v\(item.contentRev)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Theme.accentSoft, in: Capsule())
+                        }
+                    }
+                    Text(item.description.isEmpty ? "\(item.kindLabel) · \(relativeTime(item.updatedAt))" : item.description)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if loadingID == item.id {
+                    ProgressView().controlSize(.small).tint(Theme.accent)
+                } else {
+                    Button {
+                        Haptics.selection()
+                        dismiss()
+                        onChatWithArtifact(item)
+                    } label: {
+                        Image(systemName: "bubble.left.and.sparkles")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 32, height: 32)
+                            .background(Theme.accentSoft, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("带入对话或升级")
+                }
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.8)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(PressableStyle(scale: 0.985))
+        .contextMenu {
+            Button {
+                openArtifact(item)
+            } label: { Label("打开", systemImage: "arrow.up.right.square") }
+            Button {
+                dismiss()
+                onChatWithArtifact(item)
+            } label: { Label("带入对话 / 找 AI 升级", systemImage: "bubble.left.and.sparkles") }
+            Button {
+                renameDraft = item.title
+                descDraft = item.description
+                renaming = item
+            } label: { Label("编辑名称与简介", systemImage: "pencil") }
+            Divider()
+            Button(role: .destructive) {
+                store.deleteAccountArtifact(id: item.id, config: settings.config)
+            } label: { Label("删除账号工件", systemImage: "trash") }
+        }
+    }
+
+    private func openArtifact(_ item: AccountArtifact) {
+        Haptics.tap()
+        loadingID = item.id
+        Task {
+            defer { loadingID = nil }
+            let latest = await store.fetchLatestAccountArtifact(item.id, config: settings.config) ?? item
+            if let file = latest.file {
+                do {
+                    let url = try await BackendAPI.downloadFile(file, config: settings.config)
+                    if file.isWebPreviewable {
+                        webPreview = (latest, file, url)
+                    } else {
+                        quickLookURL = url
+                    }
+                } catch {
+                    errorTip = error.localizedDescription
+                }
+            } else if latest.card != nil {
+                cardPreview = latest
+            } else {
+                errorTip = "该工件暂无可预览内容。"
+            }
+        }
+    }
+
+    private func relativeTime(_ date: Date) -> String {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.unitsStyle = .short
+        return f.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+/// 账号原生卡片独立预览与实时勾选页
+private struct AccountCardDetailSheet: View {
+    let artifact: AccountArtifact
+    let onChat: (AccountArtifact) -> Void
+
+    @Environment(ChatStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    private var liveArtifact: AccountArtifact {
+        store.accountArtifacts.first(where: { $0.id == artifact.id }) ?? artifact
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let card = liveArtifact.card {
+                    NativeCardView(card: card)
+                        .padding(18)
+                }
+            }
+            .background(Theme.background)
+            .navigationTitle(liveArtifact.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.selection()
+                        onChat(liveArtifact)
+                    } label: {
+                        Label("找 AI 聊", systemImage: "bubble.left.and.sparkles")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}

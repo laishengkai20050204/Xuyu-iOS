@@ -12,6 +12,9 @@ final class ChatStore {
     }
 
     private(set) var conversations: [Conversation] = []
+    private(set) var accountArtifacts: [AccountArtifact] = []
+    private(set) var referencedArtifacts: [AccountArtifact] = []
+    private(set) var promotingArtifacts: Set<String> = []
     var currentID: String?
     private(set) var syncError: String?
     private(set) var stopping: Set<String> = []
@@ -20,6 +23,7 @@ final class ChatStore {
     private(set) var sendPulse: Int = 0
     private(set) var tracePulse: Int = 0
     private(set) var finishPulse: Int = 0
+    private(set) var lastSentUserClientID: String?
 
     @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var pending: Set<String> = []
@@ -82,6 +86,9 @@ final class ChatStore {
         demoTask = nil
 
         conversations = []
+        accountArtifacts = []
+        referencedArtifacts = []
+        promotingArtifacts.removeAll()
         currentID = nil
         syncError = nil
         stopping.removeAll()
@@ -100,6 +107,7 @@ final class ChatStore {
         guard !Demo.isOn, config.hasAccessCode else { return }
         Task {
             await refreshList()
+            await refreshAccountArtifacts()
             if let id = currentID { await reload(id) }
         }
     }
@@ -277,6 +285,119 @@ final class ChatStore {
         if let c = conversations.first(where: { $0.id == convID }), c.messages.contains(where: { $0.isActive }) {
             await reload(convID)
         }
+        await refreshAccountArtifacts()
+    }
+
+    // MARK: 账号常驻工作台工件（脱离会话独立存在、支持引用进对话与原地升级）
+
+    func refreshAccountArtifacts() async {
+        guard !Demo.isOn, let config, config.hasAccessCode else { return }
+        do {
+            let list = try await BackendAPI.listAccountArtifacts(config: config)
+            accountArtifacts = list
+            // 同步更新输入框中已引用的账号工件元数据
+            referencedArtifacts = referencedArtifacts.compactMap { ref in
+                list.first(where: { $0.id == ref.id }) ?? ref
+            }
+        } catch {
+            // 静默容错，保留现有列表
+        }
+    }
+
+    func fetchLatestAccountArtifact(_ id: String, config: APIConfig) async -> AccountArtifact? {
+        guard !Demo.isOn, config.hasAccessCode else {
+            return accountArtifacts.first(where: { $0.id == id })
+        }
+        do {
+            let fresh = try await BackendAPI.getAccountArtifact(id: id, config: config)
+            upsertLocalAccountArtifact(fresh)
+            return fresh
+        } catch {
+            return accountArtifacts.first(where: { $0.id == id })
+        }
+    }
+
+    @discardableResult
+    func promoteArtifact(id: String, title: String? = nil, description: String? = nil, config: APIConfig) async -> AccountArtifact? {
+        guard !promotingArtifacts.contains(id) else { return nil }
+        self.config = config
+        promotingArtifacts.insert(id)
+        defer { promotingArtifacts.remove(id) }
+        do {
+            let promoted = try await BackendAPI.promoteArtifact(id: id, title: title, description: description, config: config)
+            upsertLocalAccountArtifact(promoted)
+            markLocalArtifactAsAccount(promoted)
+            Haptics.success()
+            save()
+            return promoted
+        } catch {
+            return nil
+        }
+    }
+
+    func renameAccountArtifact(id: String, title: String, description: String? = nil, config: APIConfig) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        self.config = config
+        if let idx = accountArtifacts.firstIndex(where: { $0.id == id }) {
+            accountArtifacts[idx].title = t
+            if let d = description { accountArtifacts[idx].description = d }
+        }
+        Task {
+            if let updated = try? await BackendAPI.updateAccountArtifact(id: id, title: t, description: description, config: config) {
+                upsertLocalAccountArtifact(updated)
+                markLocalArtifactAsAccount(updated)
+            }
+        }
+    }
+
+    func deleteAccountArtifact(id: String, config: APIConfig) {
+        self.config = config
+        accountArtifacts.removeAll { $0.id == id }
+        referencedArtifacts.removeAll { $0.id == id }
+        Task {
+            try? await BackendAPI.deleteAccountArtifact(id: id, config: config)
+        }
+    }
+
+    func attachReferencedArtifact(_ artifact: AccountArtifact) {
+        if !referencedArtifacts.contains(where: { $0.id == artifact.id }) {
+            referencedArtifacts.append(artifact)
+        }
+    }
+
+    func removeReferencedArtifact(_ id: String) {
+        referencedArtifacts.removeAll { $0.id == id }
+    }
+
+    func clearReferencedArtifacts() {
+        referencedArtifacts.removeAll()
+    }
+
+    private func upsertLocalAccountArtifact(_ item: AccountArtifact) {
+        if let idx = accountArtifacts.firstIndex(where: { $0.id == item.id }) {
+            accountArtifacts[idx] = item
+        } else {
+            accountArtifacts.insert(item, at: 0)
+        }
+        accountArtifacts.sort { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func markLocalArtifactAsAccount(_ promoted: AccountArtifact) {
+        for ci in conversations.indices {
+            for mi in conversations[ci].messages.indices {
+                if let ai = conversations[ci].messages[mi].artifacts.firstIndex(where: { $0.id == promoted.id }) {
+                    conversations[ci].messages[mi].artifacts[ai].scope = "account"
+                    conversations[ci].messages[mi].artifacts[ai].title = promoted.title
+                    conversations[ci].messages[mi].artifacts[ai].contentRev = promoted.contentRev
+                }
+                if let ki = conversations[ci].messages[mi].cards.firstIndex(where: { $0.id == promoted.id }) {
+                    conversations[ci].messages[mi].cards[ki].scope = "account"
+                    conversations[ci].messages[mi].cards[ki].title = promoted.title
+                    conversations[ci].messages[mi].cards[ki].contentRev = promoted.contentRev
+                }
+            }
+        }
     }
 
     // MARK: 对话操作
@@ -316,19 +437,35 @@ final class ChatStore {
     // MARK: 双向同步 Artifact 状态与提问提交
 
     private func patchLocalArtifact(id artifactID: String, state: [String: JSONValue]?, status: String?, rev: Int? = nil) {
+        if let idx = accountArtifacts.firstIndex(where: { $0.id == artifactID }) {
+            if let state {
+                accountArtifacts[idx].state = state
+                accountArtifacts[idx].file?.state = state
+                accountArtifacts[idx].card?.state = state
+            }
+            if let status {
+                accountArtifacts[idx].status = status
+                accountArtifacts[idx].file?.status = status
+                accountArtifacts[idx].card?.status = status
+            }
+            if let rev {
+                accountArtifacts[idx].stateRev = rev
+                accountArtifacts[idx].file?.stateRev = rev
+                accountArtifacts[idx].card?.stateRev = rev
+            }
+            accountArtifacts[idx].updatedAt = Date()
+        }
         for ci in conversations.indices {
             for mi in conversations[ci].messages.indices {
                 if let ai = conversations[ci].messages[mi].artifacts.firstIndex(where: { $0.id == artifactID }) {
                     if let state { conversations[ci].messages[mi].artifacts[ai].state = state }
                     if let status { conversations[ci].messages[mi].artifacts[ai].status = status }
                     if let rev { conversations[ci].messages[mi].artifacts[ai].stateRev = rev }
-                    return
                 }
                 if let ki = conversations[ci].messages[mi].cards.firstIndex(where: { $0.id == artifactID }) {
                     if let state { conversations[ci].messages[mi].cards[ki].state = state }
                     if let status { conversations[ci].messages[mi].cards[ki].status = status }
                     if let rev { conversations[ci].messages[mi].cards[ki].stateRev = rev }
-                    return
                 }
             }
         }
@@ -358,15 +495,20 @@ final class ChatStore {
         }
     }
 
-    /// 提交提问表单或交互式 HTML，静默同步状态并无缝唤醒智能体续跑（不插伪造的用户气泡）
+    /// 提交提问表单或交互式 HTML，静默同步状态并无缝唤醒智能体续跑（不插伪造的用户气泡；兼容脱离会话的账号工件）
     func submitArtifact(artifactID: String, title: String, state: [String: JSONValue], summary: String, config: APIConfig) {
-        guard !submittingArtifacts.contains(artifactID),
-              let convID = currentID,
-              let i = index(of: convID) else { return }
+        guard !submittingArtifacts.contains(artifactID) else { return }
         self.config = config
         artifactSyncTasks[artifactID]?.cancel()
         submittingArtifacts.insert(artifactID)
         patchLocalArtifact(id: artifactID, state: state, status: "submitted")
+
+        let existingConvID: String?
+        if let cid = currentID, index(of: cid) != nil {
+            existingConvID = cid
+        } else {
+            existingConvID = nil
+        }
 
         let replyClientID = "local-" + UUID().uuidString
         let queued = isBusy
@@ -379,14 +521,18 @@ final class ChatStore {
             model: config.model,
             progress: RunProgress(label: queued ? "排队中…" : "正在继续处理…", stepCount: 0, elapsedMs: 0)
         )
-        conversations[i].messages.append(replyTemp)
-        conversations[i].updatedAt = Date()
-        conversations[i].running = true
-        sendPulse &+= 1
+        if let cid = existingConvID, let i = index(of: cid) {
+            conversations[i].messages.append(replyTemp)
+            conversations[i].updatedAt = Date()
+            conversations[i].running = true
+            sendPulse &+= 1
+        }
 
         if Demo.isOn {
             submittingArtifacts.remove(artifactID)
-            runDemo(replyID: replyTemp.id, in: convID)
+            if let cid = existingConvID {
+                runDemo(replyID: replyTemp.id, in: cid)
+            }
             return
         }
 
@@ -397,22 +543,43 @@ final class ChatStore {
                     artifactID: artifactID,
                     state: state,
                     summary: summary.isEmpty ? nil : summary,
+                    conversationID: existingConvID,
                     config: config
                 )
-                guard let ci = index(of: convID) else { return }
-                var msgs = conversations[ci].messages
-                var serverReply = r.assistant
-                serverReply.clientID = replyClientID
-                if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = serverReply }
-                conversations[ci].messages = msgs
-                conversations[ci].model = r.conversation.model
-                if let run = r.assistant.runID {
-                    attach(run: run, message: r.assistant.id, in: convID)
+                let targetConvID = r.conversation.id
+                if let ci = index(of: targetConvID) {
+                    var msgs = conversations[ci].messages
+                    var serverReply = r.assistant
+                    serverReply.clientID = replyClientID
+                    if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) {
+                        msgs[b] = serverReply
+                    } else {
+                        msgs.append(serverReply)
+                    }
+                    conversations[ci].messages = msgs
+                    conversations[ci].model = r.conversation.model
+                    conversations[ci].updatedAt = Date()
+                    conversations[ci].running = true
+                } else {
+                    var newConv = r.conversation
+                    newConv.loaded = true
+                    var serverReply = r.assistant
+                    serverReply.clientID = replyClientID
+                    newConv.messages = [serverReply]
+                    newConv.running = true
+                    conversations.insert(newConv, at: 0)
                 }
+                currentID = targetConvID
+                if let run = r.assistant.runID {
+                    attach(run: run, message: r.assistant.id, in: targetConvID)
+                }
+                sendPulse &+= 1
                 save()
             } catch {
                 patchLocalArtifact(id: artifactID, state: state, status: "open")
-                fail(replyTemp.id, in: convID, error.localizedDescription)
+                if let cid = existingConvID {
+                    fail(replyTemp.id, in: cid, error.localizedDescription)
+                }
             }
         }
     }
@@ -423,6 +590,10 @@ final class ChatStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         self.config = config
+        let refArtifactIDs = referencedArtifacts.map(\.id)
+        if !refArtifactIDs.isEmpty {
+            referencedArtifacts.removeAll()
+        }
 
         let convID: String
         if let id = currentID, index(of: id) != nil {
@@ -466,6 +637,7 @@ final class ChatStore {
         conversations[i].updatedAt = Date()
         conversations[i].running = true
         conversations[i].preview = trimmed.isEmpty ? "[文件] \(attachments.first?.name ?? "")" : trimmed
+        lastSentUserClientID = userClientID
         sendPulse &+= 1
 
         if Demo.isOn {
@@ -481,6 +653,7 @@ final class ChatStore {
                 let r = try await BackendAPI.send(
                     trimmed,
                     attachments: attachments.map(\.id),
+                    referencedArtifactIDs: refArtifactIDs,
                     conversationID: convID,
                     config: config
                 )

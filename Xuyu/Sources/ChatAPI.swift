@@ -132,6 +132,7 @@ private struct SendBody: Encodable {
     let system: String
     let attachments: [String]
     let effort: String
+    let referenced_artifacts: [String]?
 }
 
 private struct ArtifactStateBody: Encodable {
@@ -148,6 +149,25 @@ private struct ArtifactSubmitBody: Encodable {
     let model: String
     let system: String
     let effort: String
+    let conv_id: String?
+}
+
+private struct AccountArtifactListDTO: Decodable {
+    let data: [AccountArtifact]
+}
+
+private struct AccountArtifactOneDTO: Decodable {
+    let artifact: AccountArtifact
+}
+
+private struct PromoteArtifactBody: Encodable {
+    let title: String?
+    let description: String?
+}
+
+private struct UpdateAccountArtifactBody: Encodable {
+    let title: String?
+    let description: String?
 }
 
 private struct RenameBody: Encodable { let title: String }
@@ -299,14 +319,16 @@ enum BackendAPI {
         return c
     }
 
-    static func send(_ text: String, attachments: [String], conversationID: String, config: APIConfig)
+    static func send(_ text: String, attachments: [String], referencedArtifactIDs: [String] = [],
+                     conversationID: String, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let body = try JSONEncoder().encode(SendBody(
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             attachments: attachments,
-            effort: config.effort))
+            effort: config.effort,
+            referenced_artifacts: referencedArtifactIDs.isEmpty ? nil : referencedArtifactIDs))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
@@ -353,6 +375,29 @@ enum BackendAPI {
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 
+    /// 账号常驻工作台工件列表与管理（脱离会话独立存在）
+    static func listAccountArtifacts(config: APIConfig) async throws -> [AccountArtifact] {
+        try await call("GET", "/account-artifacts", config: config, as: AccountArtifactListDTO.self).data
+    }
+
+    static func getAccountArtifact(id: String, config: APIConfig) async throws -> AccountArtifact {
+        try await call("GET", "/account-artifacts/\(id)", config: config, as: AccountArtifactOneDTO.self).artifact
+    }
+
+    static func promoteArtifact(id: String, title: String? = nil, description: String? = nil, config: APIConfig) async throws -> AccountArtifact {
+        let body = try JSONEncoder().encode(PromoteArtifactBody(title: title, description: description))
+        return try await call("POST", "/artifacts/\(id)/promote", config: config, body: body, as: AccountArtifactOneDTO.self).artifact
+    }
+
+    static func updateAccountArtifact(id: String, title: String?, description: String?, config: APIConfig) async throws -> AccountArtifact {
+        let body = try JSONEncoder().encode(UpdateAccountArtifactBody(title: title, description: description))
+        return try await call("PATCH", "/account-artifacts/\(id)", config: config, body: body, as: AccountArtifactOneDTO.self).artifact
+    }
+
+    static func deleteAccountArtifact(id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/account-artifacts/\(id)", config: config, as: OK.self)
+    }
+
     /// 同步交互式 Artifact 状态（checklist / HTML / 表单草稿）到服务器
     static func syncArtifactState(artifactID: String, state: [String: JSONValue], config: APIConfig) async throws -> Int {
         let body = try JSONEncoder().encode(ArtifactStateBody(state: state))
@@ -360,14 +405,16 @@ enum BackendAPI {
     }
 
     /// 提交提问表单或交互式 HTML 结果，后端静默落库并直接唤醒智能体续跑（不产生多余用户气泡）
-    static func submitArtifact(artifactID: String, state: [String: JSONValue], summary: String?, config: APIConfig)
+    static func submitArtifact(artifactID: String, state: [String: JSONValue], summary: String?,
+                               conversationID: String? = nil, config: APIConfig)
         async throws -> (conversation: Conversation, assistant: ChatMessage) {
         let body = try JSONEncoder().encode(ArtifactSubmitBody(
             state: state,
             summary: summary,
             model: config.model.trimmingCharacters(in: .whitespaces),
             system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            effort: config.effort
+            effort: config.effort,
+            conv_id: conversationID
         ))
         let d = try await call("POST", "/artifacts/\(artifactID)/submit", config: config, body: body, as: ArtifactSubmitDTO.self)
         return (Conversation(d.conversation), d.assistant_message.message)
@@ -398,7 +445,8 @@ enum BackendAPI {
     }
 
     static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)", isDirectory: true)
+        let revTag = "v\(file.contentRev ?? 1)"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)/\(revTag)", isDirectory: true)
         let safeName = file.name.replacingOccurrences(of: "/", with: "_")
         let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
         if FileManager.default.fileExists(atPath: dest.path) {
