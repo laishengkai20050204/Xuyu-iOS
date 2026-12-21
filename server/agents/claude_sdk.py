@@ -514,7 +514,10 @@ class ClaudeSDKAgent(AgentEngine):
     # ---- Claude SDK 环境与 MCP 工具 ----
 
     def _env(self, app_model: str, effort_override: str = ""):
-        env = {}
+        # 关闭 Anthropic 专有的延迟工具加载（ToolSearch / tool_reference），
+        # 让内置 xuyu 工具与用户自定义 MCP 完整声明给所有模型（含 GPT/Gemini 等中转模型），
+        # 避免非 Claude 模型反复调 ToolSearch 却拿不到 schema、白耗轮次与费用。
+        env = {"ENABLE_TOOL_SEARCH": "false"}
         model = self.upstream_model(app_model or "")
         if model:
             env.update(
