@@ -8,9 +8,9 @@
 - 按账号隔离 CODEX_HOME（<user_cwd>/.codex-xuyu），并通过 [shell_environment_policy] 剥离上游密钥；
 - 通过 _AsyncToolCodexClient 将耗时的 dynamicTools 回调派发到独立线程池，不阻塞读循环，
   保证中途「停止」即时响应与多工具并行调用；
-- 共享全局并发信号量与 _common.py 业务工具实现，与 claude-sdk / openai-sdk 保持协议一致。
+- 共享全局并发信号量与 _common.py 业务工具实现，与 claude-sdk 保持协议一致。
 
-注：safe 受限模式自动分流给 OpenAIAgentsEngine（纯函数工具，零宿主机 shell/文件暴露）。
+注：safe 受限模式账号仅展示并使用 claude-sdk（自动禁用宿主机 shell/文件暴露）。
 """
 from __future__ import annotations
 

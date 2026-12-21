@@ -1,4 +1,4 @@
-"""三套智能体引擎（codex-sdk / openai-sdk / claude-sdk）共享基础设施。
+"""双智能体引擎（codex-sdk / claude-sdk）共享基础设施。
 
 集中维护：
 - 全局共享并发信号量（防止 3.6GB 宿主机上多引擎叠加超发子进程）；

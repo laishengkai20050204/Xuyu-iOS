@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""絮语后端 v2.7：三引擎分流（Codex SDK / OpenAI Agents SDK / Claude Agent SDK）+ 会话/账号工件解耦 + 多账号物理隔离。
+"""絮语后端 v2.7：双引擎分流（Codex SDK / Claude Agent SDK）+ 会话/账号工件解耦 + 多账号物理隔离。
 
 目录结构（/var/lib/xuyu/）：
   users.json                     多访问码用户注册表（支持命令行热更新，免重启生效）

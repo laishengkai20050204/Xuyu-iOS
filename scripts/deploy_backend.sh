@@ -11,6 +11,7 @@ python3 -m py_compile "$SRC/xuyu_backend.py" "$SRC/xuyu_users.py" "$SRC"/engines
 echo "[2/4] 同步代码至 $DST（保留 venv）..."
 sudo cp "$SRC/xuyu_backend.py" "$SRC/xuyu_users.py" "$DST/"
 sudo mkdir -p "$DST/engines"
+sudo rm -f "$DST"/engines/*.py
 sudo cp "$SRC"/engines/*.py "$DST/engines/"
 sudo chown ubuntu:ubuntu "$DST/xuyu_backend.py" "$DST/xuyu_users.py" "$DST"/engines/*.py
 sudo chmod 0644 "$DST/xuyu_backend.py" "$DST"/engines/*.py
