@@ -275,7 +275,7 @@ struct ArtifactsListView: View {
     }
 }
 
-// MARK: - 完全内联渲染 HTML & SVG 工件卡片（按真实内容高度自然展开 + 离屏释放内存）
+// MARK: - 无边框完全内联渲染 HTML & SVG 工件（直接融进对话画布 + 真实高度自然展开 + 离屏释放内存）
 
 struct InlineWebArtifactCard: View {
     let file: FileAttachment
@@ -290,7 +290,7 @@ struct InlineWebArtifactCard: View {
     @State private var measuredHeight: CGFloat = 0
     @State private var syncBadge = false
 
-    private var minHeight: CGFloat { file.isSVG ? 140 : 180 }
+    private var minHeight: CGFloat { file.isSVG ? 120 : 140 }
     // 放开高度让移动端微应用、幻灯片等完整展开，仅保留极端超长页的安全兜底上限
     private var maxHeight: CGFloat { file.isSVG ? 1000 : 1600 }
 
@@ -310,88 +310,10 @@ struct InlineWebArtifactCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // 顶部极简标题与操作条
-            HStack(spacing: 8) {
-                Image(systemName: file.iconName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 22, height: 22)
-                    .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                Text(file.displayTitle)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-
-                if syncBadge || (file.stateRev ?? 1) > 1 {
-                    Image(systemName: "checkmark.icloud")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.tertiaryInk)
-                }
-
-                Spacer(minLength: 4)
-
-                // 固定到「我的工件」按钮
-                if isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 4)
-                        .accessibilityLabel("已固定到我的工件")
-                } else {
-                    Button {
-                        Haptics.tap()
-                        Task {
-                            _ = await store.promoteArtifact(id: file.id, title: file.displayTitle, config: settings.config)
-                        }
-                    } label: {
-                        if store.promotingArtifacts.contains(file.id) {
-                            ProgressView().controlSize(.mini).tint(Theme.accent)
-                        } else {
-                            Image(systemName: "pin")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Theme.secondaryInk)
-                                .padding(5)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("固定到我的工件")
-                }
-
-                // 全屏展开按钮
-                Button {
-                    if let url = localURL {
-                        Haptics.tap()
-                        onExpand(url)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("全屏")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Theme.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.accentSoft, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(localURL == nil)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Theme.surface)
-
-            Rectangle()
-                .fill(Theme.hairline)
-                .frame(height: 0.6)
-
-            // 内联渲染视口（按页面真实高度完整展示，滚出屏幕自动释放 WKWebView 内存，滚回秒恢复）
+        VStack(alignment: .leading, spacing: 6) {
+            // 无边框内联渲染视口：直接融进聊天画布（不套外框、不加顶栏分割线）
             ZStack {
-                Theme.background
+                Color.clear
 
                 if let url = localURL {
                     if isVisible {
@@ -452,11 +374,60 @@ struct InlineWebArtifactCard: View {
             }
             .frame(height: clampedHeight)
             .clipped()
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: 0.85)
+
+            // 底部极简透明操作行（无底色无边框，保留固定到「我的工件」与全屏能力）
+            HStack(spacing: 12) {
+                HStack(spacing: 5) {
+                    Text(file.displayTitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .lineLimit(1)
+                    if syncBadge || (file.stateRev ?? 1) > 1 {
+                        Image(systemName: "checkmark.icloud")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if isPinned {
+                    Label("已固定", systemImage: "pin.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.accent.opacity(0.85))
+                } else {
+                    Button {
+                        Haptics.tap()
+                        Task {
+                            _ = await store.promoteArtifact(id: file.id, title: file.displayTitle, config: settings.config)
+                        }
+                    } label: {
+                        if store.promotingArtifacts.contains(file.id) {
+                            ProgressView().controlSize(.mini).tint(Theme.accent)
+                        } else {
+                            Label("固定", systemImage: "pin")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Theme.tertiaryInk)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("固定到我的工件")
+                }
+
+                Button {
+                    if let url = localURL {
+                        Haptics.tap()
+                        onExpand(url)
+                    }
+                } label: {
+                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
+                .buttonStyle(.plain)
+                .disabled(localURL == nil)
+            }
+            .padding(.horizontal, 2)
         }
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
@@ -1767,7 +1738,7 @@ private struct LocalWebContentView: UIViewRepresentable {
         web.navigationDelegate = context.coordinator
         web.overrideUserInterfaceStyle = uiStyle
         web.isOpaque = false
-        let bg = UIColor(Theme.background)
+        let bg = inlineMode ? UIColor.clear : UIColor(Theme.background)
         web.backgroundColor = bg
         web.scrollView.backgroundColor = bg
         if inlineMode {
@@ -1787,7 +1758,7 @@ private struct LocalWebContentView: UIViewRepresentable {
         context.coordinator.onStateChange = onStateChange
         context.coordinator.onSubmit = onSubmit
         uiView.overrideUserInterfaceStyle = uiStyle
-        let bg = UIColor(Theme.background)
+        let bg = inlineMode ? UIColor.clear : UIColor(Theme.background)
         uiView.backgroundColor = bg
         uiView.scrollView.backgroundColor = bg
         if inlineMode {
