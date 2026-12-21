@@ -265,7 +265,7 @@ def _loads_json(raw, default):
         return default
 
 
-BARK_ICON_URL = os.getenv("XUYU_ICON_URL", "https://rakazo.laiapi.cn:8443/xuyu/icon.png")
+BARK_ICON_URL = os.getenv("XUYU_ICON_URL", "https://xuyu.laiapi.cn:8443/icon.png")
 
 
 def normalize_bark_url(raw: str) -> str:
@@ -3763,7 +3763,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_mcp_oauth_start(self, mcp_id, query):
         body = self._body()
-        default_base = os.getenv("XUYU_PUBLIC_API_BASE", "https://rakazo.laiapi.cn:8443/xuyu/api").strip()
+        default_base = os.getenv("XUYU_PUBLIC_API_BASE", "https://xuyu.laiapi.cn:8443/api").strip()
         req_base = str(body.get("public_api_base") or "").strip()
         public_base = req_base if req_base.lower().startswith(("https://", "http://")) else default_base
         code, resp = self.store.start_mcp_oauth(mcp_id, self.user.tools_mode, public_base)

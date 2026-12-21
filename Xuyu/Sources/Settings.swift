@@ -142,7 +142,11 @@ struct APIConfig {
 @Observable
 final class SettingsStore {
     /// 你自己服务器上的絮语后端。
-    static let defaultServer = "https://rakazo.laiapi.cn:8443/xuyu/api/v1"
+    static let defaultServer = "https://xuyu.laiapi.cn:8443/api/v1"
+    private static let legacyServers: Set<String> = [
+        "https://rakazo.laiapi.cn:8443/xuyu/api/v1",
+        "https://rakazo.laiapi.cn:8443/xuyu/api"
+    ]
 
     private enum Key {
         static let server = "settings.server"
@@ -203,7 +207,13 @@ final class SettingsStore {
     }
 
     init() {
-        baseURL = defaults.string(forKey: Key.server) ?? Self.defaultServer
+        let savedServer = defaults.string(forKey: Key.server)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if savedServer.isEmpty || Self.legacyServers.contains(savedServer) {
+            baseURL = Self.defaultServer
+            defaults.set(Self.defaultServer, forKey: Key.server)
+        } else {
+            baseURL = savedServer
+        }
         apiKey = SecretStore.get(Key.accessCode)
         model = defaults.string(forKey: Key.model) ?? ""
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""

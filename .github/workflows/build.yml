@@ -24,7 +24,7 @@ jobs:
       BUNDLE_ID: app.xuyu.chat
       MIN_OS: "17.0"
       # 国内镜像：服务器上的 xuyu-sync.timer 每 5 分钟把最新 Release 同步过去
-      DOWNLOAD_BASE: https://rakazo.laiapi.cn:8443/xuyu
+      DOWNLOAD_BASE: https://xuyu.laiapi.cn:8443
     steps:
       - uses: actions/checkout@v4
 
