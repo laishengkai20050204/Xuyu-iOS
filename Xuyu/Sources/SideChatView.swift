@@ -364,6 +364,7 @@ struct SideChatDrawer: View {
     @State private var photoPickerItem: PhotosPickerItem? = nil
     @State private var showPhotoPicker = false
     @State private var uploadError: String? = nil
+    @State private var selectingText: SelectTextPayload? = nil
 
     private var messages: [ChatMessage] { sideStore.messages(for: sessionKey) }
     private var isBusy: Bool { sideStore.isBusy(for: sessionKey) }
@@ -435,6 +436,11 @@ struct SideChatDrawer: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(uploadError ?? "")
+        }
+        .sheet(item: $selectingText) { payload in
+            TextSelectionSheet(payload: payload)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
     }
 
@@ -564,7 +570,22 @@ struct SideChatDrawer: View {
                             inputFocused.wrappedValue = true
                         }
                     },
-                    onSideChat: nil
+                    onSideChat: nil,
+                    onSelectText: { fullText in
+                        selectingText = SelectTextPayload(
+                            text: fullText,
+                            onQuote: { snippet in
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    sideStore.setQuote(snippet, for: sessionKey)
+                                }
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 240_000_000)
+                                    inputFocused.wrappedValue = true
+                                }
+                            },
+                            onSideChat: nil
+                        )
+                    }
                 ))
                 .onChange(of: sideStore.updatePulse) { _, _ in
                     withAnimation(.snappy(duration: 0.25)) {
@@ -905,6 +926,7 @@ private struct SideChatRow: View {
     let isLast: Bool
     let isStopping: Bool
     let onSendToMainQuote: (String) -> Void
+    @Environment(\.textSelectionActions) private var selectionActions
     @State private var copied = false
 
     private var copyText: String {
@@ -920,16 +942,32 @@ private struct SideChatRow: View {
                         UserAttachmentsView(attachments: message.attachments)
                     }
                     if !message.content.isEmpty {
-                        SelectableTextView(
-                            plainText: message.content,
-                            font: .systemFont(ofSize: 15),
-                            color: Theme.ink,
-                            lineSpacing: 3,
-                            fillsWidth: false
-                        )
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        Text(message.content)
+                            .font(.system(size: 15))
+                            .foregroundStyle(Theme.ink)
+                            .lineSpacing(3)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = message.content
+                                    Haptics.success()
+                                } label: { Label("复制", systemImage: "doc.on.doc") }
+
+                                if let onSelectText = selectionActions.onSelectText {
+                                    Button {
+                                        Haptics.tap()
+                                        onSelectText(message.content)
+                                    } label: { Label("选择文字", systemImage: "text.cursor") }
+                                }
+
+                                Button {
+                                    Haptics.tap()
+                                    onSendToMainQuote(message.content)
+                                } label: { Label("带回主对话", systemImage: "arrow.uturn.left") }
+                            }
                     }
                 }
             }
@@ -960,6 +998,18 @@ private struct SideChatRow: View {
                             .padding(.vertical, 3)
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.tap()
+                            selectionActions.onSelectText?(copyText)
+                        } label: {
+                            Image(systemName: "text.cursor")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("选择文字")
 
                         Button {
                             Haptics.tap()

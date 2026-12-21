@@ -321,31 +321,23 @@ struct MarkdownBlockView: View, Equatable {
     var body: some View {
         switch block {
         case .heading(_, let level, let content):
-            SelectableTextView(
-                markdownAttributed: MarkdownText.inlineAttributed(content),
-                rawText: content,
-                font: headingUIFont(level),
-                color: Theme.ink,
-                lineSpacing: 3,
-                fillsWidth: true
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, level <= 2 ? 6 : 3)
+            Text(MarkdownText.inlineAttributed(content))
+                .font(headingFont(level))
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, level <= 2 ? 6 : 3)
 
         case .quote(_, let content):
-            SelectableTextView(
-                markdownAttributed: MarkdownText.inlineAttributed(content),
-                rawText: content,
-                font: .systemFont(ofSize: 15.5),
-                color: Theme.secondaryInk,
-                lineSpacing: 4,
-                fillsWidth: true
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 12)
-            .overlay(alignment: .leading) {
-                Capsule().fill(Theme.accent.opacity(0.65)).frame(width: 2.5)
-            }
+            Text(MarkdownText.inlineAttributed(content))
+                .font(.system(size: 15.5))
+                .foregroundStyle(Theme.secondaryInk)
+                .lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(Theme.accent.opacity(0.65)).frame(width: 2.5)
+                }
 
         case .divider:
             Rectangle()
@@ -357,15 +349,11 @@ struct MarkdownBlockView: View, Equatable {
             MarkdownTable(headers: headers, aligns: aligns, rows: rows)
 
         case .paragraph(_, let content):
-            SelectableTextView(
-                markdownAttributed: MarkdownText.paragraphAttributed(content),
-                rawText: content,
-                font: .systemFont(ofSize: 16.5),
-                color: Theme.ink,
-                lineSpacing: 5,
-                fillsWidth: true
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(MarkdownText.paragraphAttributed(content))
+                .font(.system(size: 16.5))
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
         case .code(_, let lang, let code):
             CodeBlock(language: lang, code: code)
@@ -376,11 +364,11 @@ struct MarkdownBlockView: View, Equatable {
         }
     }
 
-    private func headingUIFont(_ level: Int) -> UIFont {
+    private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: return .xuyuSerif(size: 21, weight: .semibold)
-        case 2: return .systemFont(ofSize: 18.5, weight: .semibold)
-        default: return .systemFont(ofSize: 16.5, weight: .semibold)
+        case 1: return .system(size: 21, weight: .semibold, design: .serif)
+        case 2: return .system(size: 18.5, weight: .semibold)
+        default: return .system(size: 16.5, weight: .semibold)
         }
     }
 }
@@ -565,15 +553,12 @@ struct CodeBlock: View {
                 .frame(height: 0.5)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                SelectableTextView(
-                    plainText: code,
-                    font: .monospacedSystemFont(ofSize: 13.5, weight: .regular),
-                    color: Theme.ink,
-                    lineSpacing: 3,
-                    fillsWidth: false,
-                    wrapsLines: false
-                )
-                .padding(12)
+                Text(code)
+                    .font(.system(size: 13.5, design: .monospaced))
+                    .foregroundStyle(Theme.ink)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(12)
             }
         }
         .background(Theme.codeBlock)

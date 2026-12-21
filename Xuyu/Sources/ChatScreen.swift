@@ -21,6 +21,7 @@ struct ChatScreen: View {
     @State private var newTitle = ""
     @State private var editingMessage: EditingMessageTarget? = nil
     @State private var highlightedStableID: String? = nil
+    @State private var selectingText: SelectTextPayload? = nil
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -103,6 +104,26 @@ struct ChatScreen: View {
                         },
                         onSideChat: { snippet in
                             openSideChat(snippet)
+                        },
+                        onSelectText: { fullText in
+                            selectingText = SelectTextPayload(
+                                text: fullText,
+                                onQuote: { snippet in
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        quotedText = snippet
+                                    }
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 240_000_000)
+                                        inputFocused.wrappedValue = true
+                                    }
+                                },
+                                onSideChat: { snippet in
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 220_000_000)
+                                        openSideChat(snippet)
+                                    }
+                                }
+                            )
                         }
                     ))
                     .softScrollEdge([.top, .bottom])
@@ -318,6 +339,11 @@ struct ChatScreen: View {
                 Button("保存") {
                     if let id = store.currentID { store.rename(id, to: newTitle) }
                 }
+            }
+            .sheet(item: $selectingText) { payload in
+                TextSelectionSheet(payload: payload)
+                    .tint(Theme.accent)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
     }

@@ -9,6 +9,8 @@ struct MessageRow: View, Equatable {
     var onRetry: (() -> Void)? = nil
     var onEditUserMessage: ((ChatMessage) -> Void)? = nil
 
+    @Environment(\.textSelectionActions) private var selectionActions
+
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message &&
         lhs.isLast == rhs.isLast &&
@@ -26,29 +28,59 @@ struct MessageRow: View, Equatable {
                         UserAttachmentsView(attachments: message.attachments)
                     }
                     if !message.content.isEmpty {
-                        SelectableTextView(
-                            plainText: message.content,
-                            font: .systemFont(ofSize: 16),
-                            color: Theme.ink,
-                            lineSpacing: 3,
-                            fillsWidth: false,
-                            onEditMessage: onEditUserMessage.map { handler in
-                                { handler(message) }
+                        Text(message.content)
+                            .font(.system(size: 16))
+                            .foregroundStyle(Theme.ink)
+                            .lineSpacing(3)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(
+                                isHighlighted ? Theme.accentSoft : Theme.userBubble,
+                                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            )
+                            .overlay {
+                                if isHighlighted {
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                                }
                             }
-                        )
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 10)
-                        .background(
-                            isHighlighted ? Theme.accentSoft : Theme.userBubble,
-                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        )
-                        .overlay {
-                            if isHighlighted {
-                                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = message.content
+                                    Haptics.success()
+                                } label: { Label("复制", systemImage: "doc.on.doc") }
+
+                                if let onSelectText = selectionActions.onSelectText {
+                                    Button {
+                                        Haptics.tap()
+                                        onSelectText(message.content)
+                                    } label: { Label("选择文字", systemImage: "text.cursor") }
+                                }
+
+                                if let onQuote = selectionActions.onQuote {
+                                    Button {
+                                        Haptics.tap()
+                                        onQuote(message.content)
+                                    } label: { Label("引用", systemImage: "quote.opening") }
+                                }
+
+                                if let onSideChat = selectionActions.onSideChat {
+                                    Button {
+                                        Haptics.tap()
+                                        onSideChat(message.content)
+                                    } label: { Label("临时追问", systemImage: "bubble.left.and.text.bubble.right") }
+                                }
+
+                                if let onEditUserMessage {
+                                    Divider()
+                                    Button {
+                                        Haptics.tap()
+                                        onEditUserMessage(message)
+                                    } label: { Label("编辑并重发", systemImage: "pencil") }
+                                }
                             }
-                        }
-                        .animation(.easeOut(duration: 0.3), value: isHighlighted)
+                            .animation(.easeOut(duration: 0.3), value: isHighlighted)
                     }
                 }
             }
@@ -56,12 +88,15 @@ struct MessageRow: View, Equatable {
             .launchFromInput(animateLaunch)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                AssistantBody(message: message, stopping: isStopping)
+                AssistantBody(message: message, stopping: isStopping, onRetry: isLast ? onRetry : nil)
 
                 if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty || message.status == "error" || message.status == "stopped") {
                     MessageActions(
                         text: copyText,
                         meta: isLast ? message.stats?.summary : nil,
+                        onSelectText: (!copyText.isEmpty && selectionActions.onSelectText != nil) ? {
+                            selectionActions.onSelectText?(copyText)
+                        } : nil,
                         onRetry: isLast ? onRetry : nil
                     )
                     .transition(.opacity)
@@ -80,6 +115,7 @@ struct MessageRow: View, Equatable {
 struct MessageActions: View {
     let text: String
     var meta: String? = nil
+    var onSelectText: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     @State private var copied = false
 
@@ -110,6 +146,22 @@ struct MessageActions: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("复制")
+                .buttonStyle(PressableStyle(scale: 0.9))
+            }
+
+            if let onSelectText, !text.isEmpty {
+                Button {
+                    Haptics.tap()
+                    onSelectText()
+                } label: {
+                    Image(systemName: "text.cursor")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("选择文字")
                 .buttonStyle(PressableStyle(scale: 0.9))
             }
 
@@ -189,7 +241,9 @@ enum TraceBlock: Identifiable, Equatable {
 struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
+    var onRetry: (() -> Void)? = nil
 
+    @Environment(\.textSelectionActions) private var selectionActions
     @State private var showTrace = false
 
     private var blocks: [TraceBlock] {
@@ -306,6 +360,42 @@ struct AssistantBody: View {
                 if !content.isEmpty {
                     MarkdownText(text: content)
                         .equatable()
+                        .contentShape(Rectangle())
+                        .contextMenu {
+                            Button {
+                                UIPasteboard.general.string = content
+                                Haptics.success()
+                            } label: { Label("复制", systemImage: "doc.on.doc") }
+
+                            if let onSelectText = selectionActions.onSelectText {
+                                Button {
+                                    Haptics.tap()
+                                    onSelectText(content)
+                                } label: { Label("选择文字", systemImage: "text.cursor") }
+                            }
+
+                            if let onQuote = selectionActions.onQuote {
+                                Button {
+                                    Haptics.tap()
+                                    onQuote(content)
+                                } label: { Label("引用", systemImage: "quote.opening") }
+                            }
+
+                            if let onSideChat = selectionActions.onSideChat {
+                                Button {
+                                    Haptics.tap()
+                                    onSideChat(content)
+                                } label: { Label("临时追问", systemImage: "bubble.left.and.text.bubble.right") }
+                            }
+
+                            if let onRetry {
+                                Divider()
+                                Button {
+                                    Haptics.tap()
+                                    onRetry()
+                                } label: { Label("重新生成", systemImage: "arrow.clockwise") }
+                            }
+                        }
                         .transition(.opacity)
                 }
             }
