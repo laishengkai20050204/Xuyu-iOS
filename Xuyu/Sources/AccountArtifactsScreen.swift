@@ -10,6 +10,7 @@ struct AccountArtifactsScreen: View {
     let onChatWithArtifact: (AccountArtifact) -> Void
 
     @State private var query = ""
+    @State private var openRowID: String?
     @State private var loadingID: String?
     @State private var webPreview: (artifact: AccountArtifact, file: FileAttachment, url: URL)?
     @State private var cardPreview: AccountArtifact?
@@ -45,35 +46,53 @@ struct AccountArtifactsScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Theme.background)
                 } else {
-                    List {
-                        ForEach(filtered) { item in
-                            artifactRow(item)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        Haptics.tap()
-                                        store.deleteAccountArtifact(id: item.id, config: settings.config)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                    Button {
-                                        Haptics.tap()
-                                        renameDraft = item.title
-                                        descDraft = item.description
-                                        renaming = item
-                                    } label: {
-                                        Label("重命名", systemImage: "pencil")
-                                    }
-                                    .tint(Theme.accent)
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(filtered) { item in
+                                SwipeActionRow(
+                                    rowID: item.id,
+                                    openID: $openRowID,
+                                    cornerRadius: 16,
+                                    actionWidth: 58,
+                                    actions: [
+                                        SwipeRowAction(
+                                            id: "rename-\(item.id)",
+                                            title: "重命名",
+                                            icon: "pencil",
+                                            tint: Theme.accent
+                                        ) {
+                                            renameDraft = item.title
+                                            descDraft = item.description
+                                            renaming = item
+                                        },
+                                        SwipeRowAction(
+                                            id: "delete-\(item.id)",
+                                            title: "删除",
+                                            icon: "trash",
+                                            tint: Theme.destructive,
+                                            role: .destructive
+                                        ) {
+                                            withAnimation(.snappy(duration: 0.24)) {
+                                                store.deleteAccountArtifact(id: item.id, config: settings.config)
+                                            }
+                                        },
+                                    ]
+                                ) {
+                                    artifactRow(item)
                                 }
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
                     .background(Theme.background)
-                    .refreshable { await store.refreshAccountArtifacts() }
+                    .refreshable {
+                        openRowID = nil
+                        await store.refreshAccountArtifacts()
+                    }
+                    .onChange(of: query) { _, _ in
+                        openRowID = nil
+                    }
                 }
             }
             .navigationTitle("我的工件")

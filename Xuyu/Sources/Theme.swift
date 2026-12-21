@@ -10,6 +10,8 @@ enum Theme {
     static let accentDeep = dynamic(light: (0.710, 0.325, 0.200), dark: (0.910, 0.560, 0.440))
     /// 浅色柔光底
     static let accentSoft = dynamic(light: (0.969, 0.918, 0.894), dark: (0.282, 0.204, 0.176))
+    /// 柔和删除警示红（与暖纸/陶土橘和谐统一的珊瑚朱红）
+    static let destructive = dynamic(light: (0.843, 0.278, 0.255), dark: (0.890, 0.345, 0.318))
 
     private static func dynamic(light: (CGFloat, CGFloat, CGFloat),
                                 dark: (CGFloat, CGFloat, CGFloat)) -> Color {

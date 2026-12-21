@@ -12,6 +12,7 @@ struct HistoryDrawer: View {
     let onOpenSettings: () -> Void
 
     @State private var query = ""
+    @State private var openRowID: String?
     @State private var renamingConv: Conversation?
     @State private var renameDraft = ""
 
@@ -121,7 +122,7 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
 
-            // 原生 List 历史对话列表
+            // 历史对话列表（ScrollView + 统一浮起圆角左滑胶囊，丝滑不抢滚动）
             if store.conversations.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
@@ -142,49 +143,67 @@ struct HistoryDrawer: View {
                     .foregroundStyle(Theme.tertiaryInk)
                 Spacer()
             } else {
-                List {
-                    ForEach(sections, id: \.0) { title, items in
-                        Section {
-                            ForEach(items) { c in
-                                drawerRow(c)
-                                    .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparator(.hidden)
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                        Button(role: .destructive) {
-                                            Haptics.tap()
-                                            store.delete(c.id)
-                                        } label: {
-                                            Label("删除", systemImage: "trash")
-                                        }
-                                        Button {
-                                            Haptics.tap()
-                                            renameDraft = c.title
-                                            renamingConv = c
-                                        } label: {
-                                            Label("重命名", systemImage: "pencil")
-                                        }
-                                        .tint(Theme.accent)
-                                    }
-                            }
-                        } header: {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(sections, id: \.0) { title, items in
                             Text(title)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(Theme.tertiaryInk)
-                                .textCase(nil)
-                                .padding(.leading, 4)
-                                .padding(.top, 4)
+                                .padding(.horizontal, 14)
+                                .padding(.top, 10)
+                                .padding(.bottom, 4)
+
+                            ForEach(items) { c in
+                                SwipeActionRow(
+                                    rowID: c.id,
+                                    openID: $openRowID,
+                                    cornerRadius: 11,
+                                    actionWidth: 52,
+                                    actions: [
+                                        SwipeRowAction(
+                                            id: "rename-\(c.id)",
+                                            title: "重命名",
+                                            icon: "pencil",
+                                            tint: Theme.accent
+                                        ) {
+                                            renameDraft = c.title
+                                            renamingConv = c
+                                        },
+                                        SwipeRowAction(
+                                            id: "delete-\(c.id)",
+                                            title: "删除",
+                                            icon: "trash",
+                                            tint: Theme.destructive,
+                                            role: .destructive
+                                        ) {
+                                            withAnimation(.snappy(duration: 0.24)) {
+                                                store.delete(c.id)
+                                            }
+                                        },
+                                    ]
+                                ) {
+                                    drawerRow(c)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 1.5)
+                            }
                         }
-                        .listSectionSeparator(.hidden)
                     }
+                    .padding(.bottom, 8)
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .clipped()
                 .softScrollEdge([.top, .bottom])
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
+                    openRowID = nil
                     await store.refreshList()
                     await store.refreshAccountArtifacts()
+                }
+                .onChange(of: query) { _, _ in
+                    openRowID = nil
+                }
+                .onChange(of: store.currentID) { _, _ in
+                    openRowID = nil
                 }
             }
 
@@ -280,10 +299,10 @@ struct HistoryDrawer: View {
                 Spacer(minLength: 4)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, 10.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                selected ? Theme.sidebarActive : Color.clear,
+                selected ? Theme.sidebarActive : Theme.sidebar,
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
             )
             .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
