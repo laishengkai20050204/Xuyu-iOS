@@ -40,15 +40,7 @@ struct CloudBrowserView: View {
     @State private var isDraggingScroll = false
 
     private var desktopBrowserURL: URL {
-        if let raw = URL(string: settings.baseURL),
-           let scheme = raw.scheme,
-           let host = raw.host {
-            let portPart = raw.port.map { ":\($0)" } ?? ""
-            if let derived = URL(string: "\(scheme)://\(host)\(portPart)/browser/") {
-                return derived
-            }
-        }
-        return URL(string: "https://xuyu.laiapi.cn:8443/browser/")!
+        URL(string: "https://browser.laiapi.cn:8443/")!
     }
 
     private var displayHost: String {
