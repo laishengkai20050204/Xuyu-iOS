@@ -125,6 +125,27 @@ class AgentEngine:
         pass
 
 
+def is_openai_model(model: str) -> bool:
+    """判断模型 ID 是否属于 OpenAI（GPT / o 系列），用于自动分流到 OpenAI Agents SDK。"""
+    s = (model or "").strip().lower()
+    for pfx in ("openai-agent/", "claude-agent/"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
+    if not s:
+        return False
+    return (
+        s.startswith("gpt-")
+        or s.startswith("chatgpt-")
+        or s.startswith(("o1-", "o3-", "o4-"))
+        or s in ("o1", "o3", "o4")
+    )
+
+
 def build_agents(inspector=None) -> list[AgentEngine]:
     from .claude_sdk import ClaudeSDKAgent
-    return [ClaudeSDKAgent(inspector=inspector)]
+    from .openai_sdk import OpenAIAgentsEngine
+    return [
+        OpenAIAgentsEngine(inspector=inspector),
+        ClaudeSDKAgent(inspector=inspector),
+    ]

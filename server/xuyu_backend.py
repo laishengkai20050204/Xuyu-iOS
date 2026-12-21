@@ -55,7 +55,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agents import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
+from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
 
 # 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)

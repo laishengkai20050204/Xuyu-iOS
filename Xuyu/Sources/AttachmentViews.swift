@@ -1706,7 +1706,10 @@ private struct LocalWebContentView: UIViewRepresentable {
                 if (!host) return;
                 var st = document.createElement('style');
                 st.id = 'xuyu-inline-fit';
-                st.textContent = 'html, body { height: auto !important; min-height: 0 !important; }';
+                st.textContent = [
+                  'html, body { height: auto !important; min-height: 0 !important; }',
+                  'iframe { min-height: 560px; }'
+                ].join('\\n');
                 host.appendChild(st);
               }
               function measureHeight() {

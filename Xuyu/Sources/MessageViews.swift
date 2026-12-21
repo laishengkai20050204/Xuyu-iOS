@@ -337,16 +337,18 @@ struct LiveStatusBar: View {
 enum ToolStyle {
     static func icon(_ name: String) -> String {
         let n = name.lowercased()
-        if n == "mcp__xuyu__web_search" { return "globe" }
-        if n == "mcp__xuyu__search_conversations" { return "magnifyingglass" }
-        if n == "mcp__xuyu__recent_conversations" { return "clock.arrow.circlepath" }
-        if n == "mcp__xuyu__read_conversation" { return "text.book.closed" }
-        if n == "mcp__xuyu__read_workspace_file" { return "doc.text" }
-        if n == "mcp__xuyu__write_outbox_file" { return "square.and.pencil" }
-        if n == "mcp__xuyu__emit_artifact" { return "paperclip" }
-        if n == "mcp__xuyu__emit_card" { return "rectangle.grid.1x2" }
-        if n == "mcp__xuyu__ask_user" { return "questionmark.bubble" }
-        if n == "mcp__xuyu__read_artifact_state" { return "arrow.triangle.2.circlepath" }
+        if n == "mcp__xuyu__web_search" || n == "web_search" { return "globe" }
+        if n == "mcp__xuyu__search_conversations" || n == "search_conversations" { return "magnifyingglass" }
+        if n == "mcp__xuyu__recent_conversations" || n == "recent_conversations" { return "clock.arrow.circlepath" }
+        if n == "mcp__xuyu__read_conversation" || n == "read_conversation" { return "text.book.closed" }
+        if n == "mcp__xuyu__read_workspace_file" || n == "read_workspace_file" || n == "read_file" { return "doc.text" }
+        if n == "mcp__xuyu__write_outbox_file" || n == "write_outbox_file" || n == "write_file" || n == "edit_file" { return "square.and.pencil" }
+        if n == "mcp__xuyu__emit_artifact" || n == "emit_artifact" { return "paperclip" }
+        if n == "mcp__xuyu__emit_card" || n == "emit_card" { return "rectangle.grid.1x2" }
+        if n == "mcp__xuyu__ask_user" || n == "ask_user" { return "questionmark.bubble" }
+        if n == "mcp__xuyu__read_artifact_state" || n == "read_artifact_state" { return "arrow.triangle.2.circlepath" }
+        if n == "fetch_url" { return "link" }
+        if n == "list_tasks" || n == "task_detail" { return "list.bullet.rectangle" }
         if n.contains("memory") { return "brain" }
         if n.hasPrefix("mcp__xuyu") { return "list.bullet.rectangle" }
         switch n {
@@ -365,29 +367,28 @@ enum ToolStyle {
     static func label(_ name: String) -> String {
         switch name.lowercased() {
         case "bash": return "终端"
-        case "read": return "读文件"
-        case "write": return "写文件"
-        case "edit", "multiedit": return "改文件"
-        case "websearch", "web_search": return "web_search"
-        case "webfetch": return "打开网页"
+        case "read", "read_file": return "读文件"
+        case "write", "write_file": return "写文件"
+        case "edit", "multiedit", "edit_file": return "改文件"
+        case "websearch", "web_search", "mcp__xuyu__web_search": return "搜索网页"
+        case "webfetch", "fetch_url": return "打开网页"
         case "grep", "glob": return "查找"
         case "todowrite": return "待办清单"
         case "task", "agent": return "子任务"
         case "toolsearch": return "找工具"
-        case "mcp__xuyu__web_search": return "搜索网页"
-        case "mcp__xuyu__search_conversations": return "搜索历史对话"
-        case "mcp__xuyu__recent_conversations": return "查看最近对话"
-        case "mcp__xuyu__read_conversation": return "读取历史对话"
-        case "mcp__xuyu__read_workspace_file": return "读工作区文件"
-        case "mcp__xuyu__write_outbox_file": return "写产物文件"
-        case "mcp__xuyu__list_tasks": return "查看任务"
-        case "mcp__xuyu__task_detail": return "任务详情"
-        case "mcp__xuyu__emit_artifact": return "生成产物"
-        case "mcp__xuyu__emit_card": return "生成卡片"
-        case "mcp__xuyu__ask_user": return "向你提问"
-        case "mcp__xuyu__read_artifact_state": return "读取交互状态"
-        case "mcp__xuyu__read_memory": return "读取记忆"
-        case "mcp__xuyu__update_memory": return "更新记忆"
+        case "mcp__xuyu__search_conversations", "search_conversations": return "搜索历史对话"
+        case "mcp__xuyu__recent_conversations", "recent_conversations": return "查看最近对话"
+        case "mcp__xuyu__read_conversation", "read_conversation": return "读取历史对话"
+        case "mcp__xuyu__read_workspace_file", "read_workspace_file": return "读工作区文件"
+        case "mcp__xuyu__write_outbox_file", "write_outbox_file": return "写产物文件"
+        case "mcp__xuyu__list_tasks", "list_tasks": return "查看任务"
+        case "mcp__xuyu__task_detail", "task_detail": return "任务详情"
+        case "mcp__xuyu__emit_artifact", "emit_artifact": return "生成产物"
+        case "mcp__xuyu__emit_card", "emit_card": return "生成卡片"
+        case "mcp__xuyu__ask_user", "ask_user": return "向你提问"
+        case "mcp__xuyu__read_artifact_state", "read_artifact_state": return "读取交互状态"
+        case "mcp__xuyu__read_memory", "read_memory": return "读取记忆"
+        case "mcp__xuyu__update_memory", "update_memory": return "更新记忆"
         default:
             if name.hasPrefix("mcp__") {
                 return name.components(separatedBy: "__").last ?? name
