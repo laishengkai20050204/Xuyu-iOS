@@ -62,6 +62,7 @@ class AgentInput:
     artifact_updates: list[dict] = field(default_factory=list)
     artifacts_state: dict[str, dict] = field(default_factory=dict)
     account_artifacts_catalog: list[dict] = field(default_factory=list)
+    custom_mcp_servers: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass

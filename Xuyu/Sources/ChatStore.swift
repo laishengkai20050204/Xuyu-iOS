@@ -97,6 +97,7 @@ final class ChatStore {
         pending.removeAll()
 
         ImageMemoryCache.shared.clear()
+        InlineWebHeightCache.shared.clear()
         try? FileManager.default.removeItem(at: fileURL)
         let filesTmp = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files", isDirectory: true)
         try? FileManager.default.removeItem(at: filesTmp)

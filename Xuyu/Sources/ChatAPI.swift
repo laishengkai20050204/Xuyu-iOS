@@ -232,6 +232,125 @@ private struct NotificationTestRespDTO: Decodable {
     let bark_url: String?
 }
 
+struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var transport: String       // http / sse / stdio
+    var url: String
+    var headers: [String: String]
+    var command: String
+    var args: [String]
+    var env: [String: String]
+    var enabled: Bool
+    var allowed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, transport, url, headers, command, args, env, enabled, allowed
+    }
+
+    init(id: String = "",
+         name: String = "",
+         transport: String = "http",
+         url: String = "",
+         headers: [String: String] = [:],
+         command: String = "",
+         args: [String] = [],
+         env: [String: String] = [:],
+         enabled: Bool = true,
+         allowed: Bool = true) {
+        self.id = id
+        self.name = name
+        self.transport = transport
+        self.url = url
+        self.headers = headers
+        self.command = command
+        self.args = args
+        self.env = env
+        self.enabled = enabled
+        self.allowed = allowed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        transport = (try? c.decode(String.self, forKey: .transport)) ?? "http"
+        url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+        headers = (try? c.decodeIfPresent([String: String].self, forKey: .headers)) ?? [:]
+        command = (try? c.decodeIfPresent(String.self, forKey: .command)) ?? ""
+        args = (try? c.decodeIfPresent([String].self, forKey: .args)) ?? []
+        env = (try? c.decodeIfPresent([String: String].self, forKey: .env)) ?? [:]
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        allowed = (try? c.decodeIfPresent(Bool.self, forKey: .allowed)) ?? true
+    }
+
+    var transportBadge: String {
+        switch transport.lowercased() {
+        case "http": return "HTTP"
+        case "sse": return "SSE"
+        case "stdio": return "Stdio"
+        default: return transport.uppercased()
+        }
+    }
+
+    var endpointSummary: String {
+        if transport == "stdio" {
+            let parts = ([command] + args).filter { !$0.isEmpty }
+            return parts.joined(separator: " ")
+        }
+        return url
+    }
+}
+
+struct MCPToolSummary: Identifiable, Decodable, Equatable {
+    var id: String { name }
+    let name: String
+    let description: String
+}
+
+struct MCPTestResult: Decodable, Equatable {
+    let ok: Bool
+    let elapsedMs: Int
+    let toolCount: Int
+    let tools: [MCPToolSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, tools
+        case elapsedMs = "elapsed_ms"
+        case toolCount = "tool_count"
+    }
+}
+
+private struct MCPListDTO: Decodable {
+    let data: [MCPServerItem]
+    let allow_stdio: Bool?
+}
+
+private struct MCPOneDTO: Decodable {
+    let server: MCPServerItem
+}
+
+private struct MCPImportBody: Encodable {
+    let json: String
+}
+
+struct MCPImportResult: Decodable {
+    let imported: [String]
+    let skipped: [String]
+    let data: [MCPServerItem]
+}
+
+private struct MCPUpsertBody: Encodable {
+    let name: String
+    let transport: String
+    let url: String?
+    let headers: [String: String]?
+    let command: String?
+    let args: [String]?
+    let env: [String: String]?
+    let enabled: Bool
+}
+
 extension Conversation {
     fileprivate mutating func apply(_ d: ConversationDTO) {
         if let t = d.title, !t.isEmpty { title = t }
@@ -345,6 +464,68 @@ enum BackendAPI {
     static func testNotification(barkURL: String, barkGroup: String, config: APIConfig) async throws -> String? {
         let body = try JSONEncoder().encode(NotificationTestBody(bark_url: barkURL, bark_group: barkGroup))
         return try await call("POST", "/notifications/test", config: config, body: body, as: NotificationTestRespDTO.self).bark_url
+    }
+
+    // MARK: 自定义 MCP 管理与连通性测试
+
+    static func listMCP(config: APIConfig) async throws -> (servers: [MCPServerItem], allowStdio: Bool) {
+        let res = try await call("GET", "/mcp", config: config, as: MCPListDTO.self)
+        return (res.data, res.allow_stdio ?? false)
+    }
+
+    static func createMCP(_ item: MCPServerItem, config: APIConfig) async throws -> MCPServerItem {
+        let body = try JSONEncoder().encode(MCPUpsertBody(
+            name: item.name,
+            transport: item.transport,
+            url: item.transport == "stdio" ? nil : item.url,
+            headers: item.transport == "stdio" ? nil : item.headers,
+            command: item.transport == "stdio" ? item.command : nil,
+            args: item.transport == "stdio" ? item.args : nil,
+            env: item.transport == "stdio" ? item.env : nil,
+            enabled: item.enabled
+        ))
+        return try await call("POST", "/mcp", config: config, body: body, as: MCPOneDTO.self).server
+    }
+
+    static func updateMCP(_ item: MCPServerItem, config: APIConfig) async throws -> MCPServerItem {
+        let body = try JSONEncoder().encode(MCPUpsertBody(
+            name: item.name,
+            transport: item.transport,
+            url: item.transport == "stdio" ? nil : item.url,
+            headers: item.transport == "stdio" ? nil : item.headers,
+            command: item.transport == "stdio" ? item.command : nil,
+            args: item.transport == "stdio" ? item.args : nil,
+            env: item.transport == "stdio" ? item.env : nil,
+            enabled: item.enabled
+        ))
+        return try await call("PATCH", "/mcp/\(item.id)", config: config, body: body, as: MCPOneDTO.self).server
+    }
+
+    static func deleteMCP(id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/mcp/\(id)", config: config, as: OK.self)
+    }
+
+    static func importMCPJSON(_ rawJSON: String, config: APIConfig) async throws -> MCPImportResult {
+        let body = try JSONEncoder().encode(MCPImportBody(json: rawJSON))
+        return try await call("POST", "/mcp/import", config: config, body: body, as: MCPImportResult.self)
+    }
+
+    static func testMCP(id: String, config: APIConfig) async throws -> MCPTestResult {
+        try await call("POST", "/mcp/\(id)/test", config: config, body: Data("{}".utf8), as: MCPTestResult.self)
+    }
+
+    static func testMCPDraft(_ item: MCPServerItem, config: APIConfig) async throws -> MCPTestResult {
+        let body = try JSONEncoder().encode(MCPUpsertBody(
+            name: item.name.isEmpty ? "draft_test" : item.name,
+            transport: item.transport,
+            url: item.transport == "stdio" ? nil : item.url,
+            headers: item.transport == "stdio" ? nil : item.headers,
+            command: item.transport == "stdio" ? item.command : nil,
+            args: item.transport == "stdio" ? item.args : nil,
+            env: item.transport == "stdio" ? item.env : nil,
+            enabled: item.enabled
+        ))
+        return try await call("POST", "/mcp/test", config: config, body: body, as: MCPTestResult.self)
     }
 
     static func changePassword(oldPassword: String, newPassword: String, rotateToken: Bool, config: APIConfig) async throws -> (token: String, user: UserProfile) {
@@ -504,14 +685,22 @@ enum BackendAPI {
         return dto.file
     }
 
-    static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
+    static func cachedFileURL(_ file: FileAttachment) -> URL? {
         let revTag = "v\(file.contentRev ?? 1)"
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)/\(revTag)", isDirectory: true)
         let safeName = file.name.replacingOccurrences(of: "/", with: "_")
         let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            return dest
+        return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
+    }
+
+    static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
+        if let cached = cachedFileURL(file) {
+            return cached
         }
+        let revTag = "v\(file.contentRev ?? 1)"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)/\(revTag)", isDirectory: true)
+        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
+        let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
         guard config.hasAccessCode else { throw APIError.notConfigured }
         var req = URLRequest(url: try url(file.url, config: config))
         req.httpMethod = "GET"

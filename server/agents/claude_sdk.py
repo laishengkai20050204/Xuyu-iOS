@@ -1051,6 +1051,9 @@ class ClaudeSDKAgent(AgentEngine):
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ])
+        if inp.custom_mcp_servers:
+            names = "、".join(sorted(inp.custom_mcp_servers.keys()))
+            lines.append(f"【用户已启用的自定义 MCP 服务】{names}（可直接调用这些服务暴露的工具完成任务）。")
         if inp.account_artifacts_catalog:
             cat_lines = ["【当前账号的常驻工作台工件目录（按需用 read_artifact_state 读取最新状态或源码路径）】"]
             for a in inp.account_artifacts_catalog[:40]:
@@ -1129,6 +1132,14 @@ class ClaudeSDKAgent(AgentEngine):
         is_safe = (inp.tools_mode == "safe")
         cwd = inp.cwd or WORKDIR
         os.makedirs(cwd, exist_ok=True)
+        servers: dict[str, Any] = {"xuyu": self._tools(rec)}
+        if inp.custom_mcp_servers:
+            for name, cfg in inp.custom_mcp_servers.items():
+                if not name or name == "xuyu" or not isinstance(cfg, dict):
+                    continue
+                if is_safe and cfg.get("type") == "stdio":
+                    continue
+                servers[name] = cfg
         kwargs = dict(
             cwd=cwd,
             permission_mode="bypassPermissions",
@@ -1136,7 +1147,7 @@ class ClaudeSDKAgent(AgentEngine):
             include_partial_messages=False,
             resume=sid,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
-            mcp_servers={"xuyu": self._tools(rec)},
+            mcp_servers=servers,
             setting_sources=[] if is_safe else ["user", "project", "local"],
             strict_mcp_config=is_safe,
             env=env,

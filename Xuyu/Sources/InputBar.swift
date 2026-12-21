@@ -19,6 +19,7 @@ struct InputBar: View {
     @State private var textBeforeSpeech = ""
     @State private var uploads: [PendingUpload] = []
     @State private var uploadAlert: String?
+    @State private var showModelSheet = false
 
     private var hasUploading: Bool {
         uploads.contains { if case .uploading = $0.state { return true }; return false }
@@ -35,7 +36,9 @@ struct InputBar: View {
     private var showStop: Bool { store.isBusy && !canSend }
 
     private var modelShortName: String {
-        settings.model.isEmpty ? "选择模型" : settings.label(settings.model)
+        settings.model.isEmpty
+            ? "选择模型"
+            : ModelNameFormatter.compactPillName(for: settings.model, fallbackLabel: settings.label(settings.model))
     }
 
     private var hasTopBarChips: Bool {
@@ -74,11 +77,10 @@ struct InputBar: View {
                 .padding(.bottom, 6)
                 .submitLabel(.return)
 
-            // 3. 下排：通透无底色工具条（左 + / 模型 / 思考 ｜ 右 语音 / 陶土橘发送 / 停止）
-            HStack(spacing: 6) {
+            // 3. 下排：通透工具条（左 + / 模型·思考合一胶囊 ｜ 右 语音 / 陶土橘发送 / 停止）
+            HStack(spacing: 8) {
                 plusMenuButton
-                modelPickerButton
-                effortPickerButton
+                modelEffortCapsule
                 Spacer(minLength: 4)
                 rightActionButton
             }
@@ -93,6 +95,13 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
         .animation(.easeOut(duration: 0.2), value: speech.isRecording)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
+        .sheet(isPresented: $showModelSheet) {
+            ModelAndEffortSheet(openSettings: openSettings)
+                .environment(settings)
+                .tint(Theme.accent)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onChange(of: speech.transcript) { _, t in
             guard speech.isRecording || !t.isEmpty else { return }
             let sep = textBeforeSpeech.isEmpty || textBeforeSpeech.hasSuffix(" ") ? "" : " "
@@ -197,80 +206,49 @@ struct InputBar: View {
         .accessibilityLabel("添加文件或快捷操作")
     }
 
-    // MARK: 工具条左侧：通透模型与思考强度选择
+    // MARK: 工具条左侧：模型与思考合一胶囊（点击弹出原生半屏选型面板）
 
-    private var modelPickerButton: some View {
-        Menu {
-            if settings.knownModels.isEmpty {
-                Text("登录后在设置里刷新模型列表")
-            }
-            ForEach(settings.modelGroups, id: \.0) { group, items in
-                Section(group) {
-                    ForEach(Array(items.prefix(8))) { m in
-                        Button {
-                            Haptics.selection()
-                            settings.model = m.id
-                        } label: {
-                            if m.id == settings.model {
-                                Label(m.label, systemImage: "checkmark")
-                            } else {
-                                Text(m.label)
-                            }
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
-        } label: {
-            HStack(spacing: 4) {
-                Text(modelShortName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.secondaryInk)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Theme.tertiaryInk)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 34)
-            .frame(maxWidth: 148, alignment: .leading)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var effortPickerButton: some View {
+    private var modelEffortCapsule: some View {
         let cur = settings.thinkingEffort
         let isDeep = (cur == .high)
-        return Menu {
-            ForEach(ThinkingEffort.allCases) { level in
-                Button {
-                    Haptics.selection()
-                    settings.thinkingEffort = level
-                } label: {
-                    if level == cur {
-                        Label("\(level.label) · \(level.subtitle)", systemImage: "checkmark")
-                    } else {
-                        Label(level.label, systemImage: level.icon)
-                    }
-                }
-            }
+        return Button {
+            Haptics.selection()
+            dismissKeyboard()
+            showModelSheet = true
         } label: {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 5) {
                 Image(systemName: cur.icon)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isDeep ? Theme.accent : Theme.secondaryInk)
+                Text(modelShortName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text("·")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Theme.tertiaryInk)
                 Text(cur.label)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isDeep ? Theme.accent : Theme.secondaryInk)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.tertiaryInk)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 34)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(
+                (isDeep ? Theme.accentSoft.opacity(0.62) : Theme.surfaceSubtle.opacity(0.75)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(isDeep ? Theme.accent.opacity(0.32) : Theme.hairline, lineWidth: 0.7)
+            }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("思考强度：\(cur.label)")
+        .buttonStyle(PressableStyle(scale: 0.96))
+        .accessibilityLabel("切换模型与思考强度：\(modelShortName)，\(cur.label)")
     }
 
     // MARK: 工具条右侧：语音 ↔ 陶土橘实心发送圆钮 ↔ 停止（无嵌套玻璃）

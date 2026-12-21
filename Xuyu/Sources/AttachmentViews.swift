@@ -275,7 +275,27 @@ struct ArtifactsListView: View {
     }
 }
 
-// MARK: - 无边框完全内联渲染 HTML & SVG 工件（直接融进对话画布 + 真实高度自然展开 + 离屏释放内存）
+// MARK: - 内联 Web 工件高度缓存（重开对话或切回前台时零高度跳动、零空白）
+
+@MainActor
+final class InlineWebHeightCache {
+    static let shared = InlineWebHeightCache()
+    private var heights: [String: CGFloat] = [:]
+
+    func height(for key: String) -> CGFloat? {
+        heights[key]
+    }
+
+    func set(_ h: CGFloat, for key: String) {
+        heights[key] = h
+    }
+
+    func clear() {
+        heights.removeAll()
+    }
+}
+
+// MARK: - 无边框完全内联渲染 HTML & SVG 工件（直接融进对话画布 + 真实高度自然展开 + 切回自动恢复）
 
 struct InlineWebArtifactCard: View {
     let file: FileAttachment
@@ -286,13 +306,21 @@ struct InlineWebArtifactCard: View {
 
     @State private var localURL: URL?
     @State private var failed = false
-    @State private var isVisible = false
-    @State private var measuredHeight: CGFloat = 0
+    @State private var measuredHeight: CGFloat
     @State private var syncBadge = false
 
+    private var cacheKey: String { "\(file.id)-v\(file.contentRev ?? 1)" }
     private var minHeight: CGFloat { file.isSVG ? 120 : 140 }
     // 放开高度让移动端微应用、幻灯片等完整展开，仅保留极端超长页的安全兜底上限
     private var maxHeight: CGFloat { file.isSVG ? 1000 : 1600 }
+
+    init(file: FileAttachment, onExpand: @escaping (URL) -> Void) {
+        self.file = file
+        self.onExpand = onExpand
+        let key = "\(file.id)-v\(file.contentRev ?? 1)"
+        _localURL = State(initialValue: BackendAPI.cachedFileURL(file))
+        _measuredHeight = State(initialValue: InlineWebHeightCache.shared.height(for: key) ?? 0)
+    }
 
     private var clampedHeight: CGFloat {
         if measuredHeight <= 0 {
@@ -311,45 +339,44 @@ struct InlineWebArtifactCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 无边框内联渲染视口：直接融进聊天画布（不套外框、不加顶栏分割线）
+            // 无边框内联渲染视口：直接融进聊天画布（不依赖脆弱的 isVisible 开关，打开即渲染永不空白）
             ZStack {
                 Color.clear
 
                 if let url = localURL {
-                    if isVisible {
-                        LocalWebContentView(
-                            fileURL: url,
-                            inlineHTML: file.isSVG ? svgWrappedInline(url) : nil,
-                            artifact: file.isInteractive ? file : nil,
-                            inlineMode: true,
-                            allowInternalScroll: isOverflowing,
-                            onHeightChange: { h in
-                                guard h > 24 else { return }
-                                if abs(h - measuredHeight) > 4 {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        measuredHeight = h
-                                    }
+                    LocalWebContentView(
+                        fileURL: url,
+                        inlineHTML: file.isSVG ? svgWrappedInline(url) : nil,
+                        artifact: file.isInteractive ? file : nil,
+                        inlineMode: true,
+                        allowInternalScroll: isOverflowing,
+                        onHeightChange: { h in
+                            guard h > 24 else { return }
+                            InlineWebHeightCache.shared.set(h, for: cacheKey)
+                            if abs(h - measuredHeight) > 4 {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    measuredHeight = h
                                 }
-                            },
-                            onStateChange: { nextState in
-                                guard file.isInteractive else { return }
-                                store.syncArtifactState(artifactID: file.id, state: nextState, config: settings.config)
-                                withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
-                            },
-                            onSubmit: { payload, summary in
-                                guard file.isInteractive else { return }
-                                Haptics.send()
-                                store.submitArtifact(
-                                    artifactID: file.id,
-                                    title: file.displayTitle,
-                                    state: payload,
-                                    summary: summary ?? "",
-                                    config: settings.config
-                                )
                             }
-                        )
-                        .id("\(file.id)-v\(file.contentRev ?? 1)")
-                    }
+                        },
+                        onStateChange: { nextState in
+                            guard file.isInteractive else { return }
+                            store.syncArtifactState(artifactID: file.id, state: nextState, config: settings.config)
+                            withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
+                        },
+                        onSubmit: { payload, summary in
+                            guard file.isInteractive else { return }
+                            Haptics.send()
+                            store.submitArtifact(
+                                artifactID: file.id,
+                                title: file.displayTitle,
+                                state: payload,
+                                summary: summary ?? "",
+                                config: settings.config
+                            )
+                        }
+                    )
+                    .id(cacheKey)
                 } else if failed {
                     VStack(spacing: 8) {
                         Label("加载工件失败", systemImage: "exclamationmark.triangle")
@@ -429,10 +456,10 @@ struct InlineWebArtifactCard: View {
             }
             .padding(.horizontal, 2)
         }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
-        .task(id: "\(file.id)-v\(file.contentRev ?? 1)") {
-            await loadFile()
+        .task(id: cacheKey) {
+            if localURL == nil {
+                await loadFile()
+            }
         }
     }
 
@@ -1715,6 +1742,10 @@ private struct LocalWebContentView: UIViewRepresentable {
                 if (timer) clearTimeout(timer);
                 timer = setTimeout(report, 100);
               }
+              window.__xuyuReportHeight = function() {
+                lastH = 0;
+                report();
+              };
               window.addEventListener('DOMContentLoaded', function() {
                 ensureInlineCSS();
                 report();
@@ -1796,7 +1827,12 @@ private struct LocalWebContentView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            webView.evaluateJavaScript("window.__xuyuApplyTheme && window.__xuyuApplyTheme('\(lastTheme)');", completionHandler: nil)
+            webView.evaluateJavaScript("window.__xuyuApplyTheme && window.__xuyuApplyTheme('\(lastTheme)'); window.__xuyuReportHeight && window.__xuyuReportHeight();", completionHandler: nil)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            // App 切后台（例如从 Bark 通知跳回）时系统可能回收 WebContent 进程，自动重载杜绝白屏/空白
+            webView.reload()
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
