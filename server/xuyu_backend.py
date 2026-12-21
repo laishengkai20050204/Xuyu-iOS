@@ -907,8 +907,13 @@ class UserStore:
             schedule_kind TEXT NOT NULL, time_spec TEXT NOT NULL,
             model TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
             last_run_at REAL, next_run_at REAL, last_conv_id TEXT DEFAULT '',
+            target_conv_id TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL, updated_at REAL NOT NULL);
         """)
+
+        sched_cols = {r[1] for r in self.db.execute("PRAGMA table_info(scheduled_tasks)")}
+        if "target_conv_id" not in sched_cols:
+            self.db.execute("ALTER TABLE scheduled_tasks ADD COLUMN target_conv_id TEXT NOT NULL DEFAULT ''")
 
         run_cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
         for col, typ in (
@@ -922,6 +927,7 @@ class UserStore:
             ("effort", "TEXT DEFAULT ''"),
             ("referenced_artifacts_json", "TEXT DEFAULT '[]'"),
             ("client_device", "TEXT DEFAULT ''"),
+            ("is_scheduled", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in run_cols:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
@@ -1065,6 +1071,7 @@ class UserStore:
         cards: list[dict],
         error: str | None,
         elapsed: float,
+        is_scheduled: bool = False,
     ):
         if status not in ("done", "error"):
             return
@@ -1075,7 +1082,7 @@ class UserStore:
         if conv and int(conv.get("ephemeral") or 0):
             return
         conv_title = (conv["title"] if conv and conv.get("title") else "新对话").strip()[:36]
-        is_scheduled = conv_title.startswith("⏰")
+        is_scheduled = bool(is_scheduled) or conv_title.startswith("⏰")
         if not is_scheduled and elapsed < cfg["bark_min_seconds"]:
             return
 
@@ -2004,7 +2011,10 @@ class UserStore:
                 self.live_runs.pop(run_id, None)
                 return None, []
 
-            run_row = self.q1("SELECT id, conv_id, asst_msg_id, started_at, created_at FROM runs WHERE id=?", (run_id,))
+            run_row = self.q1(
+                "SELECT id, conv_id, asst_msg_id, model, started_at, created_at, COALESCE(is_scheduled, 0) AS is_scheduled FROM runs WHERE id=?",
+                (run_id,),
+            )
             if not run_row:
                 self.live_runs.pop(run_id, None)
                 engine.release(task_id)
@@ -2132,6 +2142,7 @@ class UserStore:
                     [dict(c) for c in (snap.cards or [])],
                     snap.error,
                     elapsed,
+                    bool(run_row.get("is_scheduled")),
                 )
 
         if bark_payload is not None:
@@ -2371,9 +2382,9 @@ class UserStore:
             )
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device, is_scheduled) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device, 1 if body.get("is_scheduled") else 0),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             user_m = self.q1("SELECT * FROM messages WHERE id=?", (user_id_msg,))
@@ -2565,6 +2576,7 @@ class UserStore:
             "last_run_at": row.get("last_run_at"),
             "next_run_at": row.get("next_run_at"),
             "last_conv_id": row.get("last_conv_id") or "",
+            "target_conv_id": row.get("target_conv_id") or "",
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
         }
@@ -2579,6 +2591,9 @@ class UserStore:
         kind = str(body.get("schedule_kind") or body.get("schedule_type") or "daily").strip().lower()
         time_spec = str(body.get("time_spec") or "").strip()[:40]
         model = str(body.get("model") or "").strip()[:120]
+        target_conv_id = str(body.get("target_conv_id") or body.get("conv_id") or "").strip()
+        if target_conv_id and not re.match(rf"^{ID_RE}$", target_conv_id):
+            target_conv_id = ""
         enabled = bool(body.get("enabled", True))
         if not name:
             return 400, {"error": {"message": "请填写定时任务名称。"}}
@@ -2594,9 +2609,9 @@ class UserStore:
             if cnt >= 40:
                 return 400, {"error": {"message": "定时任务数量已达上限（40 个）。"}}
             self.db.execute(
-                """INSERT INTO scheduled_tasks(id, name, prompt, schedule_kind, time_spec, model, enabled, last_run_at, next_run_at, last_conv_id, created_at, updated_at)
-                   VALUES(?,?,?,?,?,?,?,NULL,?,'',?,?)""",
-                (sid, name, prompt, kind, time_spec, model, 1 if enabled else 0, next_ts if enabled else None, now, now),
+                """INSERT INTO scheduled_tasks(id, name, prompt, schedule_kind, time_spec, model, enabled, last_run_at, next_run_at, last_conv_id, target_conv_id, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,NULL,?,'',?,?,?)""",
+                (sid, name, prompt, kind, time_spec, model, 1 if enabled else 0, next_ts if enabled else None, target_conv_id, now, now),
             )
             row = dict(self.db.execute("SELECT * FROM scheduled_tasks WHERE id=?", (sid,)).fetchone())
         return 201, {"schedule": self._schedule_dto(row)}
@@ -2664,7 +2679,11 @@ class UserStore:
             return 404, {"error": {"message": "定时任务不存在。"}}
         now = time.time()
         model = (row.get("model") or "").strip() or self._default_schedule_model()
-        conv_id = str(uuid.uuid4())
+        target_conv_id = str(row.get("target_conv_id") or "").strip()
+        existing_conv = (
+            self.q1("SELECT id, title, model FROM conversations WHERE id=? AND COALESCE(ephemeral,0)=0", (target_conv_id,))
+            if target_conv_id else None
+        )
         next_ts = row.get("next_run_at")
         new_enabled = int(row.get("enabled") or 0)
         if not manual:
@@ -2673,6 +2692,46 @@ class UserStore:
                 next_ts = None
             else:
                 next_ts, _ = self._compute_next_run(row["schedule_kind"], row["time_spec"], after=now)
+
+        if existing_conv:
+            conv_id = existing_conv["id"]
+            event_msg_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+            event_text = f"[定时任务触发 · {row['name']}]\n{row['prompt']}"
+            trigger_text = (
+                f"【定时任务到期触发：{row['name']}】\n"
+                f"请直接按以下定时指令向用户回复（无需重复解释任务配置）：\n{row['prompt']}"
+            )
+            with self.lock:
+                self.db.execute(
+                    "UPDATE scheduled_tasks SET last_run_at=?, next_run_at=?, enabled=?, last_conv_id=?, updated_at=? WHERE id=?",
+                    (now, next_ts, new_enabled, conv_id, now, sid),
+                )
+                busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
+                status = "queued" if busy else "running"
+                progress_init = "排队中，等待上一条完成…" if busy else "定时任务触发中…"
+                n = self.q1("SELECT COALESCE(MAX(ord), 0) AS n FROM messages WHERE conv_id=?", (conv_id,))["n"]
+                self.db.execute(
+                    "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (event_msg_id, conv_id, n + 1, "artifact_event", event_text, "done", model, None, now),
+                )
+                self.db.execute(
+                    "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now),
+                )
+                self.db.execute(
+                    "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
+                    "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device, is_scheduled) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,'','[]',?,1)",
+                    (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, "", "[]", progress_init, "phone"),
+                )
+                self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+            if status == "running":
+                submit_coro(self.dispatch_run(run_id))
+            return 200, {"ok": True, "conv_id": conv_id, "run_id": run_id}
+
+        conv_id = str(uuid.uuid4())
         self.x(
             "UPDATE scheduled_tasks SET last_run_at=?, next_run_at=?, enabled=?, last_conv_id=?, updated_at=? WHERE id=?",
             (now, next_ts, new_enabled, conv_id, now, sid),
@@ -2682,6 +2741,7 @@ class UserStore:
             "model": model,
             "title_override": f"⏰ {row['name']}",
             "client_device": "phone",
+            "is_scheduled": True,
         })
         if code != 200:
             return code, resp
@@ -2700,19 +2760,21 @@ class UserStore:
             except Exception as e:
                 log(f"[schedule] user={self.user_id} 触发 {item['id']} 失败：{e}")
 
-    def create_schedule_text(self, name: str, prompt: str, schedule_kind: str, time_spec: str, model: str = "") -> str:
+    def create_schedule_text(self, name: str, prompt: str, schedule_kind: str, time_spec: str, model: str = "", target_conv_id: str = "") -> str:
         code, resp = self.create_schedule({
             "name": name,
             "prompt": prompt,
             "schedule_kind": schedule_kind,
             "time_spec": time_spec,
             "model": model,
+            "target_conv_id": target_conv_id,
         })
         if code >= 400:
             return f"创建定时任务失败：{(resp.get('error') or {}).get('message', '参数错误')}"
         s = resp["schedule"]
         next_str = self._fmt_ts(s.get("next_run_at"))
-        return f"已创建定时任务「{s['name']}」(id={s['id']} | 规则：{s['schedule_kind']} {s['time_spec']} | 下次执行：{next_str})。执行完成后会自动通过 Bark 推送到手机（若已开启通知）。"
+        where_tip = "到点后会在当前对话中自动回复，" if s.get("target_conv_id") else "到点后会自动新建对话执行，"
+        return f"已创建定时任务「{s['name']}」(id={s['id']} | 规则：{s['schedule_kind']} {s['time_spec']} | 下次执行：{next_str})。{where_tip}执行完成后会自动通过 Bark 推送到手机（若已开启通知）。"
 
     def list_schedules_text(self) -> str:
         items = self.list_schedules()
@@ -3219,8 +3281,8 @@ class MultiUserInspector:
     def read_conversation(self, user_id: str = "admin", conversation: str = "", offset: int = 0, limit: int = 12, from_end: bool = False):
         return get_store(user_id).read_conversation(key=conversation, offset=offset, limit=limit, from_end=from_end)
 
-    def create_schedule(self, user_id: str = "admin", name: str = "", prompt: str = "", schedule_kind: str = "daily", time_spec: str = "", model: str = ""):
-        return get_store(user_id).create_schedule_text(name=name, prompt=prompt, schedule_kind=schedule_kind, time_spec=time_spec, model=model)
+    def create_schedule(self, user_id: str = "admin", name: str = "", prompt: str = "", schedule_kind: str = "daily", time_spec: str = "", model: str = "", target_conv_id: str = ""):
+        return get_store(user_id).create_schedule_text(name=name, prompt=prompt, schedule_kind=schedule_kind, time_spec=time_spec, model=model, target_conv_id=target_conv_id)
 
     def list_schedules(self, user_id: str = "admin"):
         return get_store(user_id).list_schedules_text()

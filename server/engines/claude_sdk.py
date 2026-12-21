@@ -750,6 +750,7 @@ class ClaudeSDKAgent(AgentEngine):
         async def create_schedule(args):
             if inspector is None:
                 return {"content": [{"type": "text", "text": "当前未接入定时任务服务。"}]}
+            conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
             res = inspector.create_schedule(
                 user_id=inp.user_id,
                 name=str(args.get("name") or ""),
@@ -757,6 +758,7 @@ class ClaudeSDKAgent(AgentEngine):
                 schedule_kind=str(args.get("schedule_kind") or "daily"),
                 time_spec=str(args.get("time_spec") or ""),
                 model=inp.model,
+                target_conv_id=conv_id,
             )
             return {"content": [{"type": "text", "text": res}]}
 

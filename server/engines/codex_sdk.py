@@ -927,6 +927,7 @@ class CodexSDKEngine(AgentEngine):
             if tool_name == "create_schedule":
                 if inspector is None:
                     return "当前未接入定时任务服务。", False
+                conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
                 return inspector.create_schedule(
                     user_id=inp.user_id,
                     name=str(args.get("name") or "").strip(),
@@ -934,6 +935,7 @@ class CodexSDKEngine(AgentEngine):
                     schedule_kind=str(args.get("schedule_kind") or "daily").strip(),
                     time_spec=str(args.get("time_spec") or "").strip(),
                     model=inp.model,
+                    target_conv_id=conv_id,
                 ), True
 
             if tool_name == "list_schedules":

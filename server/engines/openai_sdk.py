@@ -460,9 +460,10 @@ class OpenAIAgentsEngine(AgentEngine):
 
         @function_tool
         async def create_schedule(name: str, prompt: str, schedule_kind: str, time_spec: str) -> str:
-            """创建定时执行或定时提醒任务，到期自动运行并通过 Bark 推送。schedule_kind 为 daily/interval/once，time_spec 如 08:30、30m、+2h 或 YYYY-MM-DD HH:MM。"""
+            """创建定时执行或定时提醒任务，到期自动在当前对话回复并通过 Bark 推送。schedule_kind 为 daily/interval/once，time_spec 如 08:30、30m、+2h 或 YYYY-MM-DD HH:MM。"""
             if inspector is None:
                 return "当前未接入定时任务服务。"
+            conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
             return inspector.create_schedule(
                 user_id=inp.user_id,
                 name=(name or "").strip(),
@@ -470,6 +471,7 @@ class OpenAIAgentsEngine(AgentEngine):
                 schedule_kind=(schedule_kind or "daily").strip(),
                 time_spec=(time_spec or "").strip(),
                 model=inp.model,
+                target_conv_id=conv_id,
             )
 
         @function_tool

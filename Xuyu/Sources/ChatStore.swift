@@ -31,6 +31,7 @@ final class ChatStore {
     @ObservationIgnored private var active = true
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var demoTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundSyncTask: Task<Void, Never>?
     @ObservationIgnored private var artifactSyncTasks: [String: Task<Void, Never>] = [:]
 
     @ObservationIgnored private let fileURL: URL = {
@@ -84,6 +85,7 @@ final class ChatStore {
         saveTask = nil
         demoTask?.cancel()
         demoTask = nil
+        stopForegroundSync()
 
         conversations = []
         accountArtifacts = []
@@ -111,6 +113,7 @@ final class ChatStore {
             await refreshAccountArtifacts()
             if let id = currentID { await reload(id) }
         }
+        startForegroundSync()
     }
 
     func setActive(_ isActive: Bool) {
@@ -118,10 +121,34 @@ final class ChatStore {
         if isActive {
             if let config { connect(config) }
         } else {
+            stopForegroundSync()
             for p in pollers.values { p.task.cancel() }
             pollers.removeAll()
             save()
         }
+    }
+
+    private func startForegroundSync() {
+        guard foregroundSyncTask == nil, active, !Demo.isOn else { return }
+        foregroundSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard !Task.isCancelled, let self, self.active else { return }
+                guard let cfg = self.config, cfg.hasAccessCode, self.pollers.isEmpty else { continue }
+                await self.refreshList()
+                if let id = self.currentID,
+                   !self.pending.contains(id),
+                   let c = self.conversations.first(where: { $0.id == id }),
+                   !c.loaded {
+                    await self.reload(id)
+                }
+            }
+        }
+    }
+
+    private func stopForegroundSync() {
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = nil
     }
 
     func refreshList() async {
