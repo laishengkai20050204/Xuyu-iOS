@@ -1028,6 +1028,11 @@ class ClaudeSDKAgent(AgentEngine):
             )
         else:
             lines.append(f"  - 临时脚本可放 {inp.scratch_dir}")
+            lines.append(
+                "【完整宿主机权限】你直接运行在用户自己的这台 Ubuntu 服务器上，拥有完整的 Bash、Read、Edit、Write 等本机工具权限。"
+                "凡涉及查询本机运行中的进程、systemd 服务、监听端口、日志、项目目录（如 /home/ubuntu、/opt、/var 等）或文件状态的问题，"
+                "必须主动调用 Bash / Read 等工具实地检查后再回答，禁止凭空猜测或声称自己“无法查看服务器进程或文件”。"
+            )
         lines.extend([
             "双向 Artifact 与交互提问规范：",
             "  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 mcp__xuyu__emit_artifact。",
@@ -1149,7 +1154,7 @@ class ClaudeSDKAgent(AgentEngine):
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
             mcp_servers=servers,
             setting_sources=[] if is_safe else ["user", "project", "local"],
-            strict_mcp_config=is_safe,
+            strict_mcp_config=True,
             env=env,
             stderr=lambda line: (err_tail.append(line), len(err_tail) > 30 and err_tail.pop(0)),
         )
