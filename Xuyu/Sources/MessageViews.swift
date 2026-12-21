@@ -5,14 +5,16 @@ struct MessageRow: View, Equatable {
     let isLast: Bool
     let isStopping: Bool
     var animateLaunch: Bool = false
+    var isHighlighted: Bool = false
     var onRetry: (() -> Void)? = nil
-    var onEditUserMessage: ((String) -> Void)? = nil
+    var onEditUserMessage: ((ChatMessage) -> Void)? = nil
 
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message &&
         lhs.isLast == rhs.isLast &&
         lhs.isStopping == rhs.isStopping &&
-        lhs.animateLaunch == rhs.animateLaunch
+        lhs.animateLaunch == rhs.animateLaunch &&
+        lhs.isHighlighted == rhs.isHighlighted
     }
 
     var body: some View {
@@ -31,12 +33,22 @@ struct MessageRow: View, Equatable {
                             lineSpacing: 3,
                             fillsWidth: false,
                             onEditMessage: onEditUserMessage.map { handler in
-                                { handler(message.content) }
+                                { handler(message) }
                             }
                         )
                         .padding(.horizontal, 15)
                         .padding(.vertical, 10)
-                        .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .background(
+                            isHighlighted ? Theme.accentSoft : Theme.userBubble,
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        )
+                        .overlay {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                            }
+                        }
+                        .animation(.easeOut(duration: 0.3), value: isHighlighted)
                     }
                 }
             }
@@ -608,6 +620,7 @@ struct MarkdownText: View, Equatable {
         case table(Int, [String], [TableAlign], [[String]])
         case paragraph(Int, String)
         case code(Int, String, String)
+        case math(Int, String)
 
         var id: Int {
             switch self {
@@ -616,7 +629,8 @@ struct MarkdownText: View, Equatable {
                  .divider(let i),
                  .table(let i, _, _, _),
                  .paragraph(let i, _),
-                 .code(let i, _, _):
+                 .code(let i, _, _),
+                 .math(let i, _):
                 return i
             }
         }
@@ -667,6 +681,69 @@ struct MarkdownText: View, Equatable {
             if inCode {
                 codeBuf.append(line)
                 idx += 1
+                continue
+            }
+
+            // 块级 LaTeX 公式（$$...$$ 或 \[...\]）
+            if trimmed.hasPrefix("$$") {
+                flushParagraph()
+                flushQuote()
+                let afterOpen = String(trimmed.dropFirst(2))
+                if afterOpen.hasSuffix("$$") && afterOpen.count >= 2 {
+                    let inner = String(afterOpen.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                    if !inner.isEmpty { out.append(.math(out.count, inner)) }
+                    idx += 1
+                    continue
+                }
+                var mathLines: [String] = []
+                if !afterOpen.trimmingCharacters(in: .whitespaces).isEmpty {
+                    mathLines.append(afterOpen)
+                }
+                idx += 1
+                while idx < lines.count {
+                    let mt = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if mt.hasSuffix("$$") {
+                        let beforeClose = String(mt.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !beforeClose.isEmpty { mathLines.append(beforeClose) }
+                        idx += 1
+                        break
+                    }
+                    mathLines.append(lines[idx])
+                    idx += 1
+                }
+                let joined = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty { out.append(.math(out.count, joined)) }
+                continue
+            }
+
+            if trimmed.hasPrefix("\\[") {
+                flushParagraph()
+                flushQuote()
+                let afterOpen = String(trimmed.dropFirst(2))
+                if afterOpen.hasSuffix("\\]") && afterOpen.count >= 2 {
+                    let inner = String(afterOpen.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                    if !inner.isEmpty { out.append(.math(out.count, inner)) }
+                    idx += 1
+                    continue
+                }
+                var mathLines: [String] = []
+                if !afterOpen.trimmingCharacters(in: .whitespaces).isEmpty {
+                    mathLines.append(afterOpen)
+                }
+                idx += 1
+                while idx < lines.count {
+                    let mt = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if mt.hasSuffix("\\]") {
+                        let beforeClose = String(mt.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !beforeClose.isEmpty { mathLines.append(beforeClose) }
+                        idx += 1
+                        break
+                    }
+                    mathLines.append(lines[idx])
+                    idx += 1
+                }
+                let joined = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty { out.append(.math(out.count, joined)) }
                 continue
             }
 
@@ -781,11 +858,12 @@ struct MarkdownText: View, Equatable {
     }
 
     static func inlineAttributed(_ s: String) -> AttributedString {
+        let processed = MathFormatter.preprocessInlineMath(in: s)
         let opts = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        var attr = (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
+        var attr = (try? AttributedString(markdown: processed, options: opts)) ?? AttributedString(processed)
         let codeRanges = attr.runs.compactMap { run -> Range<AttributedString.Index>? in
             guard let intent = run.inlinePresentationIntent, intent.contains(.code) else { return nil }
             return run.range
@@ -853,6 +931,10 @@ struct MarkdownBlockView: View, Equatable {
 
         case .code(_, let lang, let code):
             CodeBlock(language: lang, code: code)
+
+        case .math(_, let latex):
+            MathBlockView(latex: latex)
+                .equatable()
         }
     }
 
@@ -869,6 +951,8 @@ struct MarkdownTable: View {
     let headers: [String]
     let aligns: [MarkdownText.TableAlign]
     let rows: [[String]]
+
+    @State private var copiedCellKey: String? = nil
 
     private var colCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0)
@@ -887,50 +971,93 @@ struct MarkdownTable: View {
         }
     }
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow(alignment: .top) {
-                    ForEach(0..<colCount, id: \.self) { col in
-                        let title = col < headers.count ? headers[col] : ""
-                        Text(MarkdownText.inlineAttributed(title))
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                            .multilineTextAlignment(textAlign(for: col))
-                            .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .frame(minWidth: 76, maxWidth: 260, alignment: alignment(for: col))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                    }
+    private func copyCell(_ raw: String, key: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        UIPasteboard.general.string = clean
+        Haptics.success()
+        withAnimation(.easeOut(duration: 0.16)) {
+            copiedCellKey = key
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            if copiedCellKey == key {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    copiedCellKey = nil
                 }
-                .background(Theme.codeHeader)
+            }
+        }
+    }
 
-                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    Rectangle()
-                        .fill(Theme.hairline)
-                        .frame(height: 0.6)
-                        .gridCellUnsizedAxes(.horizontal)
-
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow(alignment: .top) {
                         ForEach(0..<colCount, id: \.self) { col in
-                            let val = col < row.count ? row[col] : ""
-                            Text(MarkdownText.inlineAttributed(val))
-                                .font(.system(size: 14))
+                            let title = col < headers.count ? headers[col] : ""
+                            let key = "h-\(col)"
+                            Text(MarkdownText.inlineAttributed(title))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(Theme.ink)
                                 .multilineTextAlignment(textAlign(for: col))
-                                .lineSpacing(3)
                                 .lineLimit(nil)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                                 .frame(minWidth: 76, maxWidth: 260, alignment: alignment(for: col))
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 8.5)
+                                .padding(.vertical, 9)
+                                .background(copiedCellKey == key ? Theme.accentSoft : Color.clear)
+                                .contentShape(Rectangle())
+                                .onTapGesture { copyCell(title, key: key) }
                         }
                     }
-                    .background(rIdx % 2 == 1 ? Theme.tableStripe : Theme.surface.opacity(0.65))
+                    .background(Theme.codeHeader)
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                        Rectangle()
+                            .fill(Theme.hairline)
+                            .frame(height: 0.6)
+                            .gridCellUnsizedAxes(.horizontal)
+
+                        GridRow(alignment: .top) {
+                            ForEach(0..<colCount, id: \.self) { col in
+                                let val = col < row.count ? row[col] : ""
+                                let key = "r-\(rIdx)-\(col)"
+                                Text(MarkdownText.inlineAttributed(val))
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Theme.ink)
+                                    .multilineTextAlignment(textAlign(for: col))
+                                    .lineSpacing(3)
+                                    .lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .frame(minWidth: 76, maxWidth: 260, alignment: alignment(for: col))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8.5)
+                                    .background(copiedCellKey == key ? Theme.accentSoft : Color.clear)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { copyCell(val, key: key) }
+                            }
+                        }
+                        .background(rIdx % 2 == 1 ? Theme.tableStripe : Theme.surface.opacity(0.65))
+                    }
                 }
+            }
+
+            if copiedCellKey != nil {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("已复制")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Theme.accent, in: Capsule())
+                .padding(6)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

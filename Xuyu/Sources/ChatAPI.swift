@@ -139,6 +139,15 @@ private struct SendBody: Encodable {
     let parent_conv_id: String?
 }
 
+private struct EditResendBody: Encodable {
+    let message_id: String
+    let text: String
+    let model: String
+    let system: String
+    let effort: String
+    let client_device: String
+}
+
 private struct ArtifactStateBody: Encodable {
     let state: [String: JSONValue]
 }
@@ -579,6 +588,74 @@ enum BackendAPI {
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
     }
 
+    static func editAndResend(conversationID: String, messageID: String, text: String, config: APIConfig)
+        async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
+        let device = await currentClientDevice()
+        let body = try JSONEncoder().encode(EditResendBody(
+            message_id: messageID,
+            text: text,
+            model: config.model.trimmingCharacters(in: .whitespaces),
+            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            effort: config.effort,
+            client_device: device
+        ))
+        let d = try await call("POST", "/conversations/\(conversationID)/edit-resend", config: config,
+                               body: body, as: SendDTO.self)
+        return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
+    }
+
+    // MARK: - 定时任务管理
+
+    static func listSchedules(config: APIConfig) async throws -> [ScheduledTaskItem] {
+        try await call("GET", "/schedules", config: config, as: ScheduleListDTO.self).data
+    }
+
+    static func createSchedule(
+        name: String,
+        prompt: String,
+        kind: String,
+        timeSpec: String,
+        model: String,
+        config: APIConfig
+    ) async throws -> ScheduledTaskItem {
+        let body = try JSONEncoder().encode(ScheduleUpsertBody(
+            name: name,
+            prompt: prompt,
+            schedule_kind: kind,
+            time_spec: timeSpec,
+            model: model,
+            enabled: true
+        ))
+        return try await call("POST", "/schedules", config: config, body: body, as: ScheduleOneDTO.self).schedule
+    }
+
+    static func updateSchedule(
+        id: String,
+        name: String? = nil,
+        prompt: String? = nil,
+        kind: String? = nil,
+        timeSpec: String? = nil,
+        enabled: Bool? = nil,
+        config: APIConfig
+    ) async throws -> ScheduledTaskItem {
+        let body = try JSONEncoder().encode(SchedulePatchBody(
+            name: name,
+            prompt: prompt,
+            schedule_kind: kind,
+            time_spec: timeSpec,
+            enabled: enabled
+        ))
+        return try await call("PATCH", "/schedules/\(id)", config: config, body: body, as: ScheduleOneDTO.self).schedule
+    }
+
+    static func deleteSchedule(id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/schedules/\(id)", config: config, as: OK.self)
+    }
+
+    static func runScheduleNow(id: String, config: APIConfig) async throws -> String? {
+        try await call("POST", "/schedules/\(id)/run", config: config, body: Data("{}".utf8), as: ScheduleRunRespDTO.self).conv_id
+    }
+
     static func pollRun(runID: String, etag: String?, config: APIConfig) async throws -> RunPollResult {
         var req = try request("GET", "/runs/\(runID)", config: config)
         req.timeoutInterval = 20
@@ -779,4 +856,71 @@ extension BackendAPI {
         guard let list = try? JSONDecoder().decode(ModelListV2.self, from: data) else { throw APIError.badResponse }
         return list.data
     }
+}
+
+// MARK: - 定时任务数据模型
+
+struct ScheduledTaskItem: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    var prompt: String
+    var scheduleKind: String
+    var timeSpec: String
+    var model: String
+    var enabled: Bool
+    var lastRunAt: Double?
+    var nextRunAt: Double?
+    var lastConvID: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, prompt, model, enabled
+        case scheduleKind = "schedule_kind"
+        case timeSpec = "time_spec"
+        case lastRunAt = "last_run_at"
+        case nextRunAt = "next_run_at"
+        case lastConvID = "last_conv_id"
+    }
+
+    var kindLabel: String {
+        switch scheduleKind {
+        case "daily": return "每天"
+        case "interval": return "周期"
+        case "once": return "单次"
+        default: return scheduleKind
+        }
+    }
+
+    var scheduleSummary: String {
+        "\(kindLabel) · \(timeSpec)"
+    }
+}
+
+private struct ScheduleListDTO: Decodable {
+    let data: [ScheduledTaskItem]
+}
+
+private struct ScheduleOneDTO: Decodable {
+    let schedule: ScheduledTaskItem
+}
+
+private struct ScheduleRunRespDTO: Decodable {
+    let ok: Bool
+    let conv_id: String?
+}
+
+private struct ScheduleUpsertBody: Encodable {
+    let name: String
+    let prompt: String
+    let schedule_kind: String
+    let time_spec: String
+    let model: String
+    let enabled: Bool
+}
+
+private struct SchedulePatchBody: Encodable {
+    let name: String?
+    let prompt: String?
+    let schedule_kind: String?
+    let time_spec: String?
+    let enabled: Bool?
 }

@@ -19,11 +19,14 @@ struct AccountArtifactsScreen: View {
     @State private var renameDraft = ""
     @State private var descDraft = ""
     @State private var errorTip: String?
+    @State private var pendingDeleteItem: AccountArtifact?
+    @State private var pendingDeleteTask: Task<Void, Never>?
 
     private var filtered: [AccountArtifact] {
+        let base = store.accountArtifacts.filter { $0.id != pendingDeleteItem?.id }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return store.accountArtifacts }
-        return store.accountArtifacts.filter {
+        guard !q.isEmpty else { return base }
+        return base.filter {
             $0.title.localizedCaseInsensitiveContains(q) ||
             $0.description.localizedCaseInsensitiveContains(q) ||
             $0.kindLabel.localizedCaseInsensitiveContains(q)
@@ -72,9 +75,7 @@ struct AccountArtifactsScreen: View {
                                             tint: Theme.destructive,
                                             role: .destructive
                                         ) {
-                                            withAnimation(.snappy(duration: 0.24)) {
-                                                store.deleteAccountArtifact(id: item.id, config: settings.config)
-                                            }
+                                            scheduleDelete(item)
                                         },
                                     ]
                                 ) {
@@ -161,8 +162,78 @@ struct AccountArtifactsScreen: View {
             } message: {
                 Text(errorTip ?? "")
             }
+            .overlay(alignment: .bottom) {
+                if let pending = pendingDeleteItem {
+                    HStack(spacing: 10) {
+                        Text("已删除「\(pending.title)」")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            Haptics.selection()
+                            undoDelete()
+                        } label: {
+                            Text("撤销")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Theme.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .liquidGlassCard(cornerRadius: 16)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.24), value: pendingDeleteItem?.id)
+            .onDisappear {
+                commitPendingDelete()
+            }
         }
         .preferredColorScheme(settings.appearanceMode.colorScheme)
+    }
+
+    private func scheduleDelete(_ item: AccountArtifact) {
+        commitPendingDelete()
+        openRowID = nil
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDeleteItem = item
+        }
+        let targetID = item.id
+        pendingDeleteTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if pendingDeleteItem?.id == targetID {
+                withAnimation(.snappy(duration: 0.2)) {
+                    pendingDeleteItem = nil
+                }
+                pendingDeleteTask = nil
+                store.deleteAccountArtifact(id: targetID, config: settings.config)
+            }
+        }
+    }
+
+    private func undoDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDeleteItem = nil
+        }
+    }
+
+    private func commitPendingDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        if let prev = pendingDeleteItem {
+            pendingDeleteItem = nil
+            store.deleteAccountArtifact(id: prev.id, config: settings.config)
+        }
     }
 
     private var emptyView: some View {
@@ -264,7 +335,7 @@ struct AccountArtifactsScreen: View {
             } label: { Label("编辑名称与简介", systemImage: "pencil") }
             Divider()
             Button(role: .destructive) {
-                store.deleteAccountArtifact(id: item.id, config: settings.config)
+                scheduleDelete(item)
             } label: { Label("删除账号工件", systemImage: "trash") }
         }
     }

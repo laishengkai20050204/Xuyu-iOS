@@ -417,6 +417,7 @@ def build_system_instructions(
         f"  - 如需回查会话工件或账号工件的最新状态与源码路径，可调用 {tp}read_artifact_state。",
         f"联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 {tp}web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 {fetch_tool} 抓取。",
         f"跨对话检索规范：当用户提及“之前聊过 / 上次 / 昨天 / 另一个对话里 / 帮我翻一下之前写的…”等历史会话内容时，主动调用 {tp}search_conversations（按关键词搜索）或 {tp}recent_conversations（按时间回溯），定位到目标 conv_id 后再调用 {tp}read_conversation 分页读取具体细节，不要凭空猜测。",
+        f"定时任务与提醒规范：当用户要求定时执行任务或定时提醒（如“每天早上 8:30 帮我汇总新闻”“2 小时后提醒我…”“每隔 60 分钟检查一次…”）时，直接调用 {tp}create_schedule 创建定时任务（schedule_kind 支持 daily/interval/once），并用 {tp}list_schedules / {tp}delete_schedule 查看或取消；到期后会自动执行并通过 Bark 推送到手机。",
         f"想知道有哪些后台任务在跑，用 {tp}list_tasks 和 {tp}task_detail 查看，不要猜。",
         f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
     ])

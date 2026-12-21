@@ -13,6 +13,8 @@ struct RootView: View {
 
     @State private var sideStore = SideChatStore()
     @State private var panel: SidePanel = .none
+    @State private var rightPanelTab: RightPanelTab = .chat
+    @State private var jumpToMessageID: String? = nil
     @State private var showSettings = false
     @State private var showAccountArtifacts = false
     @State private var dragTranslation: CGFloat = 0
@@ -90,6 +92,7 @@ struct RootView: View {
             ZStack(alignment: .leading) {
                 // 左侧滑出历史抽屉（与主对话画布 1:1 联滑）
                 HistoryDrawer(
+                    isOpen: panel == .leftHistory,
                     onSelect: { id in
                         store.select(id)
                         setPanel(.none)
@@ -111,11 +114,13 @@ struct RootView: View {
                 .offset(x: clampedOffset - leftWidth)
                 .allowsHitTesting(leftProgress > 0.01)
 
-                // 右侧滑出临时对话抽屉（与主对话画布对称 1:1 联滑，未来可扩展更多右侧功能）
+                // 右侧滑出临时对话 / 本对话目录抽屉（与主对话画布对称 1:1 联滑）
                 SideChatDrawer(
                     sideStore: sideStore,
                     sessionKey: activeDraftKey,
                     conversationID: store.currentID,
+                    mainMessages: store.current?.messages ?? [],
+                    selectedTab: $rightPanelTab,
                     inputFocused: $sideInputFocused,
                     onClose: { setPanel(.none) },
                     onSendToMainQuote: { text in
@@ -124,6 +129,13 @@ struct RootView: View {
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 240_000_000)
                             inputFocused = true
+                        }
+                    },
+                    onJumpToMainMessage: { stableID in
+                        setPanel(.none)
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 220_000_000)
+                            jumpToMessageID = stableID
                         }
                     }
                 )
@@ -136,8 +148,10 @@ struct RootView: View {
                 ChatScreen(
                     draft: activeDraft,
                     quotedText: activeQuote,
+                    jumpTargetID: $jumpToMessageID,
                     inputFocused: $inputFocused,
                     hasSideChatActivity: sideStore.hasActivity(for: activeDraftKey),
+                    isSideChatRunning: sideStore.isBusy(for: activeDraftKey),
                     openDrawer: { setPanel(.leftHistory) },
                     openSideChat: { snippet in openSideChat(with: snippet) },
                     openSettings: { openSettingsSheet() },
@@ -193,7 +207,7 @@ struct RootView: View {
             guard settings.isSignedIn else { return }
             do {
                 _ = try await settings.refreshProfile()
-                try? await settings.refreshModels()
+                _ = try? await settings.refreshModels()
                 store.connect(settings.config)
             } catch APIError.http(401, _) {
                 showSettings = false
@@ -244,6 +258,30 @@ struct RootView: View {
             showSettings = false
             setPanel(.none)
             showAccountArtifacts = true
+        } else if host == "ask" {
+            // 供 iOS 快捷指令 / 系统分享菜单调用：xuyu://ask?text=...(&side=1)
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let text = (comps?.queryItems?.first(where: { $0.name == "text" })?.value ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let openSide = comps?.queryItems?.first(where: { $0.name == "side" })?.value == "1"
+            showSettings = false
+            showAccountArtifacts = false
+            if openSide {
+                rightPanelTab = .chat
+                if !text.isEmpty { sideStore.setDraft(text, for: activeDraftKey) }
+                setPanel(.rightSide)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 260_000_000)
+                    sideInputFocused = true
+                }
+            } else {
+                setPanel(.none)
+                if !text.isEmpty { drafts[activeDraftKey] = text }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    inputFocused = true
+                }
+            }
         }
     }
 
@@ -271,6 +309,7 @@ struct RootView: View {
         inputFocused = false
         let cleaned = snippet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cleaned.isEmpty {
+            rightPanelTab = .chat
             sideStore.setQuote(cleaned, for: activeDraftKey)
         }
         setPanel(.rightSide)

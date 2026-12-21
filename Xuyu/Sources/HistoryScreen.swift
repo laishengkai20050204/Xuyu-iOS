@@ -6,6 +6,7 @@ struct HistoryDrawer: View {
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
 
+    let isOpen: Bool
     let onSelect: (String) -> Void
     let onNewChat: () -> Void
     let onOpenAccountArtifacts: () -> Void
@@ -15,11 +16,14 @@ struct HistoryDrawer: View {
     @State private var openRowID: String?
     @State private var renamingConv: Conversation?
     @State private var renameDraft = ""
+    @State private var pendingDeleteConv: Conversation?
+    @State private var pendingDeleteTask: Task<Void, Never>?
 
     private var filtered: [Conversation] {
+        let base = store.sorted.filter { $0.id != pendingDeleteConv?.id }
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return store.sorted }
-        return store.sorted.filter { c in
+        guard !q.isEmpty else { return base }
+        return base.filter { c in
             c.title.localizedCaseInsensitiveContains(q) ||
             c.preview.localizedCaseInsensitiveContains(q) ||
             c.messages.contains { $0.content.localizedCaseInsensitiveContains(q) }
@@ -176,9 +180,7 @@ struct HistoryDrawer: View {
                                             tint: Theme.destructive,
                                             role: .destructive
                                         ) {
-                                            withAnimation(.snappy(duration: 0.24)) {
-                                                store.delete(c.id)
-                                            }
+                                            scheduleDelete(c)
                                         },
                                     ]
                                 ) {
@@ -205,6 +207,43 @@ struct HistoryDrawer: View {
                 .onChange(of: store.currentID) { _, _ in
                     openRowID = nil
                 }
+                .onChange(of: isOpen) { _, opened in
+                    if !opened {
+                        openRowID = nil
+                    }
+                }
+            }
+
+            if let pending = pendingDeleteConv {
+                HStack(spacing: 10) {
+                    Text("已删除「\(pending.title)」")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        Haptics.selection()
+                        undoDelete()
+                    } label: {
+                        Text("撤销")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Theme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.8)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             // 底部液态玻璃账号与设置入口卡片
@@ -272,6 +311,47 @@ struct HistoryDrawer: View {
                 renamingConv = nil
             }
         }
+        .animation(.snappy(duration: 0.24), value: pendingDeleteConv?.id)
+        .onDisappear {
+            commitPendingDelete()
+        }
+    }
+
+    private func scheduleDelete(_ conv: Conversation) {
+        commitPendingDelete()
+        openRowID = nil
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDeleteConv = conv
+        }
+        let targetID = conv.id
+        pendingDeleteTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if pendingDeleteConv?.id == targetID {
+                withAnimation(.snappy(duration: 0.2)) {
+                    pendingDeleteConv = nil
+                }
+                pendingDeleteTask = nil
+                store.delete(targetID)
+            }
+        }
+    }
+
+    private func undoDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDeleteConv = nil
+        }
+    }
+
+    private func commitPendingDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        if let prev = pendingDeleteConv {
+            pendingDeleteConv = nil
+            store.delete(prev.id)
+        }
     }
 
     private var drawerSubtitle: String {
@@ -314,7 +394,7 @@ struct HistoryDrawer: View {
                 renamingConv = c
             } label: { Label("重命名", systemImage: "pencil") }
             Button(role: .destructive) {
-                store.delete(c.id)
+                scheduleDelete(c)
             } label: { Label("删除", systemImage: "trash") }
         }
     }

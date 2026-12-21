@@ -83,6 +83,21 @@ struct SettingsScreen: View {
                                 )
                             }
                             .buttonStyle(.plain)
+
+                            rowDivider
+
+                            NavigationLink {
+                                ScheduleSettingsView()
+                                    .environment(settings)
+                            } label: {
+                                navRow(
+                                    icon: "clock.badge.checkmark",
+                                    tint: .mint,
+                                    title: "定时任务",
+                                    subtitle: "定时执行与推送"
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .overlay {

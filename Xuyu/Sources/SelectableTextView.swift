@@ -252,8 +252,8 @@ struct SelectableTextView: UIViewRepresentable {
             }
             if let onEditMessage {
                 custom.append(UIAction(
-                    title: "重新编辑",
-                    image: UIImage(systemName: "pencil")
+                    title: "编辑并重跑",
+                    image: UIImage(systemName: "arrow.triangle.branch")
                 ) { _ in
                     Haptics.tap()
                     textView.selectedTextRange = nil

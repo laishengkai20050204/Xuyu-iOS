@@ -693,6 +693,91 @@ final class ChatStore {
         send(userMsg.content, attachments: userMsg.attachments, config: config)
     }
 
+    /// 从任意历史用户消息原地编辑并重跑：截断该条及后续回复，清理后端引擎上下文并重新生成
+    func editAndResend(messageID: String, newText: String, config: APIConfig) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let convID = currentID,
+              let i = index(of: convID),
+              let targetIdx = conversations[i].messages.firstIndex(where: { $0.id == messageID && $0.role == .user }) else { return }
+
+        self.config = config
+        let preservedAtts = conversations[i].messages[targetIdx].attachments
+        // 取消当前对话已有轮询
+        for (rid, p) in pollers where conversations[i].messages.contains(where: { $0.runID == rid }) {
+            p.task.cancel()
+            pollers.removeValue(forKey: rid)
+        }
+
+        let userClientID = "local-" + UUID().uuidString
+        let replyClientID = "local-" + UUID().uuidString
+        let userTemp = ChatMessage(
+            id: userClientID,
+            clientID: userClientID,
+            role: .user,
+            content: trimmed,
+            attachments: preservedAtts
+        )
+        let replyTemp = ChatMessage(
+            id: replyClientID,
+            clientID: replyClientID,
+            role: .assistant,
+            content: "",
+            status: "running",
+            model: config.model,
+            progress: RunProgress(label: "正在重新生成…", stepCount: 0, elapsedMs: 0)
+        )
+
+        var prefix = Array(conversations[i].messages[..<targetIdx])
+        prefix.append(userTemp)
+        prefix.append(replyTemp)
+        conversations[i].messages = prefix
+        conversations[i].updatedAt = Date()
+        conversations[i].running = true
+        conversations[i].preview = trimmed
+        lastSentUserClientID = userClientID
+        sendPulse &+= 1
+
+        if Demo.isOn {
+            runDemo(replyID: replyTemp.id, in: convID)
+            return
+        }
+        guard config.isComplete else {
+            fail(replyTemp.id, in: convID, APIError.notConfigured.localizedDescription)
+            return
+        }
+
+        Task {
+            do {
+                let r = try await BackendAPI.editAndResend(
+                    conversationID: convID,
+                    messageID: messageID,
+                    text: trimmed,
+                    config: config
+                )
+                guard let idx = index(of: convID) else { return }
+                var msgs = conversations[idx].messages
+                var serverUser = r.user
+                serverUser.clientID = userClientID
+                var serverReply = r.assistant
+                serverReply.clientID = replyClientID
+                if let a = msgs.firstIndex(where: { $0.id == userTemp.id }) { msgs[a] = serverUser }
+                if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = serverReply }
+                conversations[idx].messages = msgs
+                if !r.conversation.title.isEmpty {
+                    conversations[idx].title = r.conversation.title
+                }
+                conversations[idx].model = r.conversation.model
+                if let run = r.assistant.runID {
+                    attach(run: run, message: r.assistant.id, in: convID)
+                }
+                save()
+            } catch {
+                fail(replyTemp.id, in: convID, error.localizedDescription)
+            }
+        }
+    }
+
     func stop() {
         guard let c = current else { return }
         Haptics.tap()

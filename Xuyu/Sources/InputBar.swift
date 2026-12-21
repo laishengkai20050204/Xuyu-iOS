@@ -3,6 +3,11 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct EditingMessageTarget: Equatable {
+    let id: String
+    let preview: String
+}
+
 /// Claude iOS 风格一体化液态玻璃输入卡片（方案 A）：
 /// 整张宽幅单层 Liquid Glass 卡片（纯视觉液态玻璃不拦截内部点击），
 /// 上排附件与关联工件 + 多行输入，下排通透工具条（左 + / 模型 / 思考 ｜ 右 语音/陶土橘发送/停止）。
@@ -14,6 +19,7 @@ struct InputBar: View {
 
     @Binding var text: String
     @Binding var quotedText: String?
+    @Binding var editingMessage: EditingMessageTarget?
     var focused: FocusState<Bool>.Binding
     let openSettings: () -> Void
 
@@ -47,11 +53,20 @@ struct InputBar: View {
     }
 
     private var hasTopBarChips: Bool {
-        !uploads.isEmpty || !store.referencedArtifacts.isEmpty || !trimmedQuote.isEmpty
+        !uploads.isEmpty || !store.referencedArtifacts.isEmpty || !trimmedQuote.isEmpty || editingMessage != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // -1. 历史消息原地编辑重跑提示条
+            if let editing = editingMessage {
+                editingBanner(editing)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // 0. 划词引用预览条（点 × 可清除）
             if !trimmedQuote.isEmpty {
                 quoteBanner(trimmedQuote)
@@ -108,6 +123,7 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: uploads.count)
         .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
         .animation(.snappy(duration: 0.24), value: trimmedQuote.isEmpty)
+        .animation(.snappy(duration: 0.24), value: editingMessage?.id)
         .animation(.easeOut(duration: 0.2), value: speech.isRecording)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .sheet(isPresented: $showModelSheet) {
@@ -351,12 +367,56 @@ struct InputBar: View {
             payloadText = text
         }
         let payloadAtts = readyAttachments
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-            text = ""
-            quotedText = nil
-            uploads.removeAll()
-            store.send(payloadText, attachments: payloadAtts, config: settings.config)
+        if let editing = editingMessage {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                text = ""
+                quotedText = nil
+                editingMessage = nil
+                uploads.removeAll()
+                store.editAndResend(messageID: editing.id, newText: payloadText, config: settings.config)
+            }
+        } else {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                text = ""
+                quotedText = nil
+                uploads.removeAll()
+                store.send(payloadText, attachments: payloadAtts, config: settings.config)
+            }
         }
+    }
+
+    private func editingBanner(_ target: EditingMessageTarget) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("编辑并从此重跑")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text(target.preview)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                Haptics.tap()
+                withAnimation(.snappy(duration: 0.2)) {
+                    editingMessage = nil
+                    text = ""
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消编辑")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Theme.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func quoteBanner(_ quote: String) -> some View {

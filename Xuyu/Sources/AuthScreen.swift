@@ -358,7 +358,7 @@ struct AuthScreen: View {
             Haptics.success()
             store.clearLocalSessionData()
             settings.applyLogin(token: token, user: user)
-            try? await settings.refreshModels()
+            _ = try? await settings.refreshModels()
             store.connect(settings.config)
         } catch {
             errorMessage = error.localizedDescription

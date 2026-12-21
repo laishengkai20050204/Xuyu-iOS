@@ -94,6 +94,9 @@ CODEX_TOOL_LABELS = {
     "read_artifact_state": "读取交互状态",
     "read_memory": "读取记忆",
     "update_memory": "更新记忆",
+    "create_schedule": "创建定时任务",
+    "list_schedules": "查看定时任务",
+    "delete_schedule": "删除定时任务",
 }
 
 CODEX_PRIMARY_ARG = {
@@ -108,6 +111,8 @@ CODEX_PRIMARY_ARG = {
     "ask_user": "title",
     "read_artifact_state": "artifact_id",
     "update_memory": "summary",
+    "create_schedule": "name",
+    "delete_schedule": "schedule_id",
 }
 
 _config_locks_guard = threading.Lock()
@@ -361,6 +366,37 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {"conversation": {"type": "string", "description": "对话标题关键词或对话 ID"}},
                 "required": ["conversation"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "create_schedule",
+            "description": "为当前账号创建一个定时执行或定时提醒任务，到期自动运行智能体并通过 Bark 推送到手机。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "任务简短名称（如 每日科技简报）"},
+                    "prompt": {"type": "string", "description": "到期时发给智能体的完整指令"},
+                    "schedule_kind": {"type": "string", "enum": ["daily", "interval", "once"], "description": "daily 每天固定时刻 | interval 周期每隔N分钟/小时 | once 一次性"},
+                    "time_spec": {"type": "string", "description": "daily 填 HH:MM（如 08:30）；interval 填 30m/2h；once 填 +30m/+2h/HH:MM/YYYY-MM-DD HH:MM"},
+                },
+                "required": ["name", "prompt", "schedule_kind", "time_spec"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "list_schedules",
+            "description": "列出当前账号下所有的定时任务及其下次执行时间。",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "type": "function",
+            "name": "delete_schedule",
+            "description": "按 schedule_id 删除或取消一个定时任务。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"schedule_id": {"type": "string", "description": "定时任务 ID（如 sch_xxxx）"}},
+                "required": ["schedule_id"],
             },
         },
         {
@@ -887,6 +923,31 @@ class CodexSDKEngine(AgentEngine):
                 if inspector is None:
                     return "当前未接入任务查询。", False
                 return inspector.task_detail(user_id=inp.user_id, key=str(args.get("conversation") or "").strip()), True
+
+            if tool_name == "create_schedule":
+                if inspector is None:
+                    return "当前未接入定时任务服务。", False
+                return inspector.create_schedule(
+                    user_id=inp.user_id,
+                    name=str(args.get("name") or "").strip(),
+                    prompt=str(args.get("prompt") or "").strip(),
+                    schedule_kind=str(args.get("schedule_kind") or "daily").strip(),
+                    time_spec=str(args.get("time_spec") or "").strip(),
+                    model=inp.model,
+                ), True
+
+            if tool_name == "list_schedules":
+                if inspector is None:
+                    return "当前未接入定时任务服务。", False
+                return inspector.list_schedules(user_id=inp.user_id), True
+
+            if tool_name == "delete_schedule":
+                if inspector is None:
+                    return "当前未接入定时任务服务。", False
+                return inspector.delete_schedule(
+                    user_id=inp.user_id,
+                    schedule_id=str(args.get("schedule_id") or "").strip(),
+                ), True
 
             if tool_name == "emit_artifact":
                 ref, msg = build_emit_artifact_ref(

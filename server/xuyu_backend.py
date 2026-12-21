@@ -53,6 +53,7 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -900,6 +901,12 @@ class UserStore:
             id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, transport TEXT NOT NULL,
             config_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
             created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS scheduled_tasks(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL,
+            schedule_kind TEXT NOT NULL, time_spec TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+            last_run_at REAL, next_run_at REAL, last_conv_id TEXT DEFAULT '',
+            created_at REAL NOT NULL, updated_at REAL NOT NULL);
         """)
 
         run_cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
@@ -1063,12 +1070,13 @@ class UserStore:
         cfg = self.get_notification_settings()
         if not cfg["bark_enabled"] or not cfg["bark_url"]:
             return
-        if elapsed < cfg["bark_min_seconds"]:
-            return
         conv = self.q1("SELECT title, COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?", (conv_id,))
         if conv and int(conv.get("ephemeral") or 0):
             return
         conv_title = (conv["title"] if conv and conv.get("title") else "新对话").strip()[:36]
+        is_scheduled = conv_title.startswith("⏰")
+        if not is_scheduled and elapsed < cfg["bark_min_seconds"]:
+            return
 
         open_form = next(
             (c for c in (cards or []) if isinstance(c, dict) and c.get("type") == "form" and c.get("status") != "submitted"),
@@ -2303,10 +2311,11 @@ class UserStore:
 
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
+            title_override = str(body.get("title_override") or "").strip()[:60]
             if not conv:
                 self.db.execute(
                     "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id) VALUES(?,?,?,?,?,?,?)",
-                    (conv_id, self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id),
+                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id),
                 )
             else:
                 if ephemeral and parent_conv_id and not (conv.get("parent_conv_id") or ""):
@@ -2352,6 +2361,348 @@ class UserStore:
             "assistant_message": self.message_out(asst_m),
             "run_id": run_id,
         }
+
+    def edit_and_resend(self, conv_id: str, body: dict):
+        """从指定历史用户消息原地修改并重跑：清理该条及之后的消息/会话产物与底层引擎状态，从该节点重新出发。"""
+        target_msg_id = str(body.get("message_id") or "").strip()
+        text = str(body.get("text") or "").strip()
+        model = str(body.get("model") or "").strip()
+        system = str(body.get("system") or "").strip()
+        effort = str(body.get("effort") or "").strip().lower()
+        client_device = _norm_client_device(body.get("client_device"))
+        if not target_msg_id:
+            return 400, {"error": {"message": "缺少要编辑的消息 ID。"}}
+        if not text:
+            return 400, {"error": {"message": "消息内容不能为空。"}}
+        if not model:
+            return 400, {"error": {"message": "还没选模型。"}}
+
+        now = time.time()
+        new_user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        to_stop: list[tuple[AgentEngine, str]] = []
+
+        with self.lock:
+            conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
+            if not conv:
+                return 404, {"error": {"message": "对话不存在。"}}
+            target = self.q1(
+                "SELECT * FROM messages WHERE id=? AND conv_id=? AND role='user'",
+                (target_msg_id, conv_id),
+            )
+            if not target:
+                return 404, {"error": {"message": "找不到要编辑的用户消息。"}}
+            target_ord = int(target["ord"] or 1)
+            preserved_atts = _loads_json(target.get("attachments_json"), [])
+            preserved_att_ids = [a["id"] for a in preserved_atts if isinstance(a, dict) and a.get("id")]
+
+            # 停止该对话当前仍在运行的全部任务
+            live_rids = [r["id"] for r in self.q("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))]
+            for rid in live_rids:
+                meta = self.live_runs.pop(rid, None)
+                if meta:
+                    to_stop.append((meta["engine"], meta["task_id"]))
+
+            # 清理 target_ord 及之后的全部消息、任务与会话级工件
+            drop_msgs = [r["id"] for r in self.q("SELECT id FROM messages WHERE conv_id=? AND ord>=?", (conv_id, target_ord))]
+            drop_runs = [r["id"] for r in self.q(
+                "SELECT id FROM runs WHERE conv_id=? AND (asst_msg_id IN (SELECT id FROM messages WHERE conv_id=? AND ord>=?) OR status IN ('running','queued'))",
+                (conv_id, conv_id, target_ord),
+            )]
+            for rid in drop_runs:
+                self.db.execute("DELETE FROM events WHERE run_id=?", (rid,))
+                self.db.execute("DELETE FROM runs WHERE id=?", (rid,))
+            for mid in drop_msgs:
+                self.db.execute("UPDATE artifacts SET conv_id='', msg_id='' WHERE msg_id=? AND scope='account'", (mid,))
+                self.db.execute("DELETE FROM artifacts WHERE msg_id=? AND COALESCE(scope,'session')!='account'", (mid,))
+            self.db.execute("DELETE FROM messages WHERE conv_id=? AND ord>=?", (conv_id, target_ord))
+            # 清空底层引擎会话缓存，确保下一次从 target_ord-1 之前的干净历史重建上下文
+            self.db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
+
+            if target_ord == 1:
+                new_title = self._conv_title(text, preserved_atts)
+                self.db.execute("UPDATE conversations SET title=?, model=?, updated_at=? WHERE id=?", (new_title, model, now, conv_id))
+            else:
+                self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+
+            att_json = json.dumps(preserved_atts, ensure_ascii=False)
+            att_id_json = json.dumps(preserved_att_ids, ensure_ascii=False)
+            self.db.execute(
+                "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at, attachments_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (new_user_id, conv_id, target_ord, "user", text, "done", model, None, now, att_json),
+            )
+            self.db.execute(
+                "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (asst_id, conv_id, target_ord + 1, "assistant", "", "running", model, run_id, now),
+            )
+            self.db.execute(
+                "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,'[]',?)",
+                (run_id, conv_id, asst_id, model, None, "running", None, now, None, text, system, att_id_json, "正在启动…", effort, client_device),
+            )
+            conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
+            user_m = self.q1("SELECT * FROM messages WHERE id=?", (new_user_id,))
+            asst_m = self.q1("SELECT * FROM messages WHERE id=?", (asst_id,))
+
+        for engine, task_id in to_stop:
+            async def _stop_and_release(eng=engine, tid=task_id):
+                await eng.stop(tid)
+                eng.release(tid)
+            submit_coro(_stop_and_release())
+
+        submit_coro(self.dispatch_run(run_id))
+
+        return 200, {
+            "conversation": conv,
+            "user_message": self.message_out(user_m),
+            "assistant_message": self.message_out(asst_m),
+            "run_id": run_id,
+            "truncated_from_ord": target_ord,
+        }
+
+    # ---- 定时任务调度（按账号隔离，触发后自动执行智能体并通过 Bark 推送到手机） ----
+
+    @staticmethod
+    def _compute_next_run(schedule_kind: str, time_spec: str, after: float | None = None) -> tuple[float | None, str | None]:
+        now_ts = after if after is not None else time.time()
+        now_dt = datetime.fromtimestamp(now_ts)
+        kind = (schedule_kind or "").strip().lower()
+        spec = (time_spec or "").strip()
+
+        if kind == "daily":
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
+            if not m:
+                return None, "每日定时请填写 HH:MM（如 08:30）。"
+            hh, mm = int(m.group(1)), int(m.group(2))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                return None, "时间范围不对（小时 0-23，分钟 0-59）。"
+            cand = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if cand.timestamp() <= now_ts + 5:
+                cand += timedelta(days=1)
+            return cand.timestamp(), None
+
+        if kind == "interval":
+            m = re.fullmatch(r"(\d+)\s*([mhd]?)", spec.lower())
+            if not m:
+                return None, "间隔周期请填写分钟或小时（如 30m、2h、60）。"
+            val = int(m.group(1))
+            unit = m.group(2) or "m"
+            mins = val * (60 if unit == "h" else 1440 if unit == "d" else 1)
+            if mins < 5 or mins > 10080:
+                return None, "间隔周期需在 5 分钟至 7 天之间。"
+            return now_ts + mins * 60, None
+
+        if kind == "once":
+            # 支持 +30m / +2h / HH:MM / YYYY-MM-DD HH:MM
+            m_rel = re.fullmatch(r"\+(\d+)\s*([mhd])", spec.lower())
+            if m_rel:
+                val = int(m_rel.group(1))
+                unit = m_rel.group(2)
+                secs = val * (60 if unit == "m" else 3600 if unit == "h" else 86400)
+                if secs < 60 or secs > 365 * 86400:
+                    return None, "相对定时需在 1 分钟至 1 年之间。"
+                return now_ts + secs, None
+            m_hm = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
+            if m_hm:
+                hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
+                if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                    return None, "时间范围不对（小时 0-23，分钟 0-59）。"
+                cand = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if cand.timestamp() <= now_ts + 5:
+                    cand += timedelta(days=1)
+                return cand.timestamp(), None
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(spec, fmt)
+                    if dt.timestamp() <= now_ts + 5:
+                        return None, "一次性定时时间必须晚于当前时间。"
+                    return dt.timestamp(), None
+                except ValueError:
+                    continue
+            return None, "一次性定时格式支持 +30m、+2h、HH:MM 或 YYYY-MM-DD HH:MM。"
+
+        return None, "schedule_kind 仅支持 daily、interval 或 once。"
+
+    @staticmethod
+    def _schedule_dto(row: dict) -> dict:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "prompt": row["prompt"],
+            "schedule_kind": row["schedule_kind"],
+            "time_spec": row["time_spec"],
+            "model": row.get("model") or "",
+            "enabled": bool(row.get("enabled")),
+            "last_run_at": row.get("last_run_at"),
+            "next_run_at": row.get("next_run_at"),
+            "last_conv_id": row.get("last_conv_id") or "",
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+        }
+
+    def list_schedules(self) -> list[dict]:
+        rows = self.q("SELECT * FROM scheduled_tasks ORDER BY enabled DESC, COALESCE(next_run_at, 9999999999) ASC, created_at DESC")
+        return [self._schedule_dto(r) for r in rows]
+
+    def create_schedule(self, body: dict) -> tuple[int, dict]:
+        name = str(body.get("name") or "").strip()[:60]
+        prompt = str(body.get("prompt") or "").strip()[:4000]
+        kind = str(body.get("schedule_kind") or body.get("schedule_type") or "daily").strip().lower()
+        time_spec = str(body.get("time_spec") or "").strip()[:40]
+        model = str(body.get("model") or "").strip()[:120]
+        enabled = bool(body.get("enabled", True))
+        if not name:
+            return 400, {"error": {"message": "请填写定时任务名称。"}}
+        if not prompt:
+            return 400, {"error": {"message": "请填写定时执行的任务内容。"}}
+        next_ts, err = self._compute_next_run(kind, time_spec)
+        if err:
+            return 400, {"error": {"message": err}}
+        now = time.time()
+        sid = "sch_" + uuid.uuid4().hex[:12]
+        with self.lock:
+            cnt = self.q1("SELECT COUNT(*) AS n FROM scheduled_tasks")["n"]
+            if cnt >= 40:
+                return 400, {"error": {"message": "定时任务数量已达上限（40 个）。"}}
+            self.db.execute(
+                """INSERT INTO scheduled_tasks(id, name, prompt, schedule_kind, time_spec, model, enabled, last_run_at, next_run_at, last_conv_id, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,NULL,?,'',?,?)""",
+                (sid, name, prompt, kind, time_spec, model, 1 if enabled else 0, next_ts if enabled else None, now, now),
+            )
+            row = dict(self.db.execute("SELECT * FROM scheduled_tasks WHERE id=?", (sid,)).fetchone())
+        return 201, {"schedule": self._schedule_dto(row)}
+
+    def update_schedule(self, sid: str, body: dict) -> tuple[int, dict]:
+        cur = self.q1("SELECT * FROM scheduled_tasks WHERE id=?", (sid,))
+        if not cur:
+            return 404, {"error": {"message": "定时任务不存在。"}}
+        name = str(body.get("name", cur["name"]) or "").strip()[:60]
+        prompt = str(body.get("prompt", cur["prompt"]) or "").strip()[:4000]
+        kind = str(body.get("schedule_kind", cur["schedule_kind"]) or "").strip().lower()
+        time_spec = str(body.get("time_spec", cur["time_spec"]) or "").strip()[:40]
+        model = str(body.get("model", cur.get("model") or "") or "").strip()[:120]
+        enabled = bool(body["enabled"]) if "enabled" in body else bool(cur.get("enabled"))
+        if not name or not prompt:
+            return 400, {"error": {"message": "任务名称和内容不能为空。"}}
+        next_ts = cur.get("next_run_at")
+        if enabled:
+            recalc = (
+                kind != cur["schedule_kind"]
+                or time_spec != cur["time_spec"]
+                or not bool(cur.get("enabled"))
+                or not next_ts
+                or next_ts <= time.time()
+            )
+            if recalc:
+                next_ts, err = self._compute_next_run(kind, time_spec)
+                if err:
+                    return 400, {"error": {"message": err}}
+        else:
+            next_ts = None
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                """UPDATE scheduled_tasks
+                   SET name=?, prompt=?, schedule_kind=?, time_spec=?, model=?, enabled=?, next_run_at=?, updated_at=?
+                   WHERE id=?""",
+                (name, prompt, kind, time_spec, model, 1 if enabled else 0, next_ts, now, sid),
+            )
+            row = dict(self.db.execute("SELECT * FROM scheduled_tasks WHERE id=?", (sid,)).fetchone())
+        return 200, {"schedule": self._schedule_dto(row)}
+
+    def delete_schedule(self, sid: str) -> tuple[int, dict]:
+        cur = self.q1("SELECT id FROM scheduled_tasks WHERE id=?", (sid,))
+        if not cur:
+            return 404, {"error": {"message": "定时任务不存在。"}}
+        self.x("DELETE FROM scheduled_tasks WHERE id=?", (sid,))
+        return 200, {"ok": True}
+
+    def _default_schedule_model(self) -> str:
+        last_c = self.q1("SELECT model FROM conversations WHERE COALESCE(ephemeral,0)=0 AND model!='' ORDER BY updated_at DESC LIMIT 1")
+        if last_c and last_c.get("model"):
+            return str(last_c["model"])
+        profile = REGISTRY.get(self.user_id)
+        tools_mode = profile.tools_mode if profile else "safe"
+        for a in AGENTS:
+            choices = a.model_choices(tools_mode=tools_mode)
+            if choices:
+                return choices[0]["id"]
+        return "claude-agent/claude-sonnet-4-5"
+
+    def trigger_schedule(self, sid: str, manual: bool = False) -> tuple[int, dict]:
+        row = self.q1("SELECT * FROM scheduled_tasks WHERE id=?", (sid,))
+        if not row:
+            return 404, {"error": {"message": "定时任务不存在。"}}
+        now = time.time()
+        model = (row.get("model") or "").strip() or self._default_schedule_model()
+        conv_id = str(uuid.uuid4())
+        next_ts = row.get("next_run_at")
+        new_enabled = int(row.get("enabled") or 0)
+        if not manual:
+            if row["schedule_kind"] == "once":
+                new_enabled = 0
+                next_ts = None
+            else:
+                next_ts, _ = self._compute_next_run(row["schedule_kind"], row["time_spec"], after=now)
+        self.x(
+            "UPDATE scheduled_tasks SET last_run_at=?, next_run_at=?, enabled=?, last_conv_id=?, updated_at=? WHERE id=?",
+            (now, next_ts, new_enabled, conv_id, now, sid),
+        )
+        code, resp = self.create_message(conv_id, {
+            "text": row["prompt"],
+            "model": model,
+            "title_override": f"⏰ {row['name']}",
+            "client_device": "phone",
+        })
+        if code != 200:
+            return code, resp
+        return 200, {"ok": True, "conv_id": conv_id, "run_id": resp.get("run_id")}
+
+    def fire_due_schedules(self):
+        now = time.time()
+        due = self.q(
+            "SELECT id, name FROM scheduled_tasks WHERE enabled=1 AND next_run_at IS NOT NULL AND next_run_at <= ?",
+            (now,),
+        )
+        for item in due:
+            try:
+                code, resp = self.trigger_schedule(item["id"], manual=False)
+                log(f"[schedule] user={self.user_id} 触发定时任务「{item['name']}」({item['id']}) -> code={code}")
+            except Exception as e:
+                log(f"[schedule] user={self.user_id} 触发 {item['id']} 失败：{e}")
+
+    def create_schedule_text(self, name: str, prompt: str, schedule_kind: str, time_spec: str, model: str = "") -> str:
+        code, resp = self.create_schedule({
+            "name": name,
+            "prompt": prompt,
+            "schedule_kind": schedule_kind,
+            "time_spec": time_spec,
+            "model": model,
+        })
+        if code >= 400:
+            return f"创建定时任务失败：{(resp.get('error') or {}).get('message', '参数错误')}"
+        s = resp["schedule"]
+        next_str = self._fmt_ts(s.get("next_run_at"))
+        return f"已创建定时任务「{s['name']}」(id={s['id']} | 规则：{s['schedule_kind']} {s['time_spec']} | 下次执行：{next_str})。执行完成后会自动通过 Bark 推送到手机（若已开启通知）。"
+
+    def list_schedules_text(self) -> str:
+        items = self.list_schedules()
+        if not items:
+            return "当前账号还没有配置定时任务。"
+        lines = [f"当前共有 {len(items)} 个定时任务："]
+        for i, s in enumerate(items, 1):
+            state = "启用" if s["enabled"] else "已暂停"
+            nxt = self._fmt_ts(s.get("next_run_at")) if s.get("next_run_at") else "无"
+            lines.append(f"{i}. [{state}] 「{s['name']}」(id={s['id']} | {s['schedule_kind']} {s['time_spec']} | 下次：{nxt})\n   指令：{s['prompt'][:100]}")
+        return "\n".join(lines)
+
+    def delete_schedule_text(self, schedule_id: str) -> str:
+        code, resp = self.delete_schedule((schedule_id or "").strip())
+        if code >= 400:
+            return f"删除失败：{(resp.get('error') or {}).get('message', '未找到任务')}"
+        return f"已删除定时任务 {schedule_id}。"
 
     def create_artifact_resume(self, conv_id: str, art_row: dict, state: dict, summary: str,
                                model: str, system: str = "", effort: str = "", client_device: str = ""):
@@ -2841,9 +3192,19 @@ class MultiUserInspector:
     def read_conversation(self, user_id: str = "admin", conversation: str = "", offset: int = 0, limit: int = 12, from_end: bool = False):
         return get_store(user_id).read_conversation(key=conversation, offset=offset, limit=limit, from_end=from_end)
 
+    def create_schedule(self, user_id: str = "admin", name: str = "", prompt: str = "", schedule_kind: str = "daily", time_spec: str = "", model: str = ""):
+        return get_store(user_id).create_schedule_text(name=name, prompt=prompt, schedule_kind=schedule_kind, time_spec=time_spec, model=model)
+
+    def list_schedules(self, user_id: str = "admin"):
+        return get_store(user_id).list_schedules_text()
+
+    def delete_schedule(self, user_id: str = "admin", schedule_id: str = ""):
+        return get_store(user_id).delete_schedule_text(schedule_id=schedule_id)
+
 
 async def watch_active_runs():
     last_maint = time.time()
+    last_sched = 0.0
     while True:
         await asyncio.sleep(WATCH_INTERVAL)
         with _stores_lock:
@@ -2857,6 +3218,13 @@ async def watch_active_runs():
                 except Exception:
                     log(traceback.format_exc())
         now = time.time()
+        if now - last_sched >= 20:
+            last_sched = now
+            for u in REGISTRY.all_users():
+                try:
+                    get_store(u.id).fire_due_schedules()
+                except Exception:
+                    log(traceback.format_exc())
         if now - last_maint >= 900:
             last_maint = now
             for st in stores_list:
@@ -2932,6 +3300,12 @@ ROUTES = [
     ("PATCH", re.compile(rf"^/v2/conversations/{ID_RE}$"), "rename"),
     ("DELETE", re.compile(rf"^/v2/conversations/{ID_RE}$"), "delete"),
     ("POST", re.compile(rf"^/v2/conversations/{ID_RE}/messages$"), "send"),
+    ("POST", re.compile(rf"^/v2/conversations/{ID_RE}/edit-resend$"), "edit_resend"),
+    ("GET", re.compile(r"^/v2/schedules$"), "list_schedules"),
+    ("POST", re.compile(r"^/v2/schedules$"), "create_schedule"),
+    ("PATCH", re.compile(rf"^/v2/schedules/{ID_RE}$"), "update_schedule"),
+    ("DELETE", re.compile(rf"^/v2/schedules/{ID_RE}$"), "delete_schedule"),
+    ("POST", re.compile(rf"^/v2/schedules/{ID_RE}/run$"), "run_schedule"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "legacy_events"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
@@ -3407,6 +3781,34 @@ class Handler(BaseHTTPRequestHandler):
             if hdr:
                 body["client_device"] = hdr
         code, obj = self.store.create_message(conv_id, body)
+        self._send(code, obj)
+
+    def r_edit_resend(self, conv_id, query):
+        body = self._body()
+        if not body.get("client_device"):
+            hdr = self.headers.get("X-Client-Device")
+            if hdr:
+                body["client_device"] = hdr
+        code, obj = self.store.edit_and_resend(conv_id, body)
+        self._send(code, obj)
+
+    def r_list_schedules(self, query):
+        self._send(200, {"data": self.store.list_schedules()})
+
+    def r_create_schedule(self, query):
+        code, obj = self.store.create_schedule(self._body())
+        self._send(code, obj)
+
+    def r_update_schedule(self, sid, query):
+        code, obj = self.store.update_schedule(sid, self._body())
+        self._send(code, obj)
+
+    def r_delete_schedule(self, sid, query):
+        code, obj = self.store.delete_schedule(sid)
+        self._send(code, obj)
+
+    def r_run_schedule(self, sid, query):
+        code, obj = self.store.trigger_schedule(sid, manual=True)
         self._send(code, obj)
 
     def r_stop(self, run_id, query):

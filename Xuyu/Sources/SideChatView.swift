@@ -1,5 +1,28 @@
 import Observation
+import PhotosUI
 import SwiftUI
+import UIKit
+
+// MARK: - 右侧抽屉模式（临时对话 | 本对话目录）
+
+enum RightPanelTab: String, CaseIterable, Equatable {
+    case chat
+    case outline
+
+    var title: String {
+        switch self {
+        case .chat: return "临时对话"
+        case .outline: return "目录"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .chat: return "bubble.left.and.text.bubble.right"
+        case .outline: return "list.bullet"
+        }
+    }
+}
 
 // MARK: - 临时智能体对话状态（与主对话共享智能体引擎 + 非流式 ETag 304 轮询，短生命周期不进历史列表）
 
@@ -30,6 +53,15 @@ final class SideChatStore {
     private var sessions: [String: SideChatSession] = [:]
     private(set) var updatePulse: Int = 0
     @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+
+    func ephemeralConvID(for key: String) -> String {
+        if let existing = sessions[key]?.ephemeralConvID {
+            return existing
+        }
+        let s = SideChatSession()
+        sessions[key] = s
+        return s.ephemeralConvID
+    }
 
     func messages(for key: String) -> [ChatMessage] {
         sessions[key]?.messages ?? []
@@ -80,13 +112,24 @@ final class SideChatStore {
         sessions[key] = s
     }
 
-    func send(for key: String, parentConversationID: String?, config: APIConfig) {
+    func setDraft(_ text: String, for key: String) {
+        var s = sessions[key] ?? SideChatSession()
+        s.draft = text
+        sessions[key] = s
+    }
+
+    func send(
+        for key: String,
+        attachments: [FileAttachment] = [],
+        parentConversationID: String?,
+        config: APIConfig
+    ) {
         var s = sessions[key] ?? SideChatSession()
         guard !s.isBusy else { return }
 
         let rawDraft = s.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawQuote = (s.quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawDraft.isEmpty || !rawQuote.isEmpty else { return }
+        guard !rawDraft.isEmpty || !rawQuote.isEmpty || !attachments.isEmpty else { return }
 
         let userText: String
         if !rawQuote.isEmpty {
@@ -102,6 +145,7 @@ final class SideChatStore {
         let userTempID = "side-u-" + UUID().uuidString
         let asstTempID = "side-a-" + UUID().uuidString
         let ephConvID = s.ephemeralConvID
+        let attIDs = attachments.map(\.id)
 
         let localUser = ChatMessage(
             id: userTempID,
@@ -109,7 +153,8 @@ final class SideChatStore {
             role: .user,
             content: userText,
             status: "done",
-            model: config.model
+            model: config.model,
+            attachments: attachments
         )
         let localAsst = ChatMessage(
             id: asstTempID,
@@ -133,7 +178,7 @@ final class SideChatStore {
             do {
                 let res = try await BackendAPI.send(
                     userText,
-                    attachments: [],
+                    attachments: attIDs,
                     referencedArtifactIDs: [],
                     conversationID: ephConvID,
                     ephemeral: true,
@@ -293,7 +338,14 @@ final class SideChatStore {
     }
 }
 
-// MARK: - 右侧滑出临时对话抽屉（与主对话共用智能体引擎与 AssistantBody 渲染）
+// MARK: - 右侧抽屉（顶部切换：临时对话 ｜ 本对话目录）
+
+private struct SidePendingImage: Identifiable {
+    let id = UUID()
+    let thumbnail: Data
+    var uploaded: FileAttachment?
+    var failed: Bool = false
+}
 
 struct SideChatDrawer: View {
     @Environment(SettingsStore.self) private var settings
@@ -301,9 +353,17 @@ struct SideChatDrawer: View {
     let sideStore: SideChatStore
     let sessionKey: String
     let conversationID: String?
+    let mainMessages: [ChatMessage]
+    @Binding var selectedTab: RightPanelTab
     var inputFocused: FocusState<Bool>.Binding
     let onClose: () -> Void
     let onSendToMainQuote: (String) -> Void
+    let onJumpToMainMessage: (String) -> Void
+
+    @State private var pendingImages: [SidePendingImage] = []
+    @State private var photoPickerItem: PhotosPickerItem? = nil
+    @State private var showPhotoPicker = false
+    @State private var uploadError: String? = nil
 
     private var messages: [ChatMessage] { sideStore.messages(for: sessionKey) }
     private var isBusy: Bool { sideStore.isBusy(for: sessionKey) }
@@ -314,13 +374,33 @@ struct SideChatDrawer: View {
         (quoteBinding.wrappedValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var canSend: Bool {
-        !isBusy && (!draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedQuote.isEmpty)
+    private var hasUploadingImage: Bool {
+        pendingImages.contains { $0.uploaded == nil && !$0.failed }
     }
 
-    private var modelBadge: String {
-        guard !settings.model.isEmpty else { return "" }
-        return ModelNameFormatter.compactPillName(for: settings.model, fallbackLabel: settings.label(settings.model))
+    private var readyImages: [FileAttachment] {
+        pendingImages.compactMap(\.uploaded)
+    }
+
+    private var canSend: Bool {
+        !isBusy && !hasUploadingImage && (
+            !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !trimmedQuote.isEmpty ||
+            !readyImages.isEmpty
+        )
+    }
+
+    private var outlineTurns: [(index: Int, user: ChatMessage, reply: ChatMessage?)] {
+        var result: [(Int, ChatMessage, ChatMessage?)] = []
+        var turnNo = 0
+        for (idx, msg) in mainMessages.enumerated() where msg.role == .user {
+            turnNo += 1
+            let reply: ChatMessage? = (idx + 1 < mainMessages.count && mainMessages[idx + 1].role == .assistant)
+                ? mainMessages[idx + 1]
+                : nil
+            result.append((turnNo, msg, reply))
+        }
+        return result
     }
 
     var body: some View {
@@ -331,6 +411,114 @@ struct SideChatDrawer: View {
                 .fill(Theme.hairline)
                 .frame(height: 0.6)
 
+            if selectedTab == .chat {
+                chatTabContent
+            } else {
+                outlineTabContent
+            }
+        }
+        .background(Theme.sidebar.ignoresSafeArea())
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoPickerItem, matching: .images)
+        .onChange(of: photoPickerItem) { _, item in
+            guard let item else { return }
+            photoPickerItem = nil
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    await uploadImageData(data, filename: "SidePhoto_\(Int(Date().timeIntervalSince1970) % 100000).jpg")
+                }
+            }
+        }
+        .onChange(of: sessionKey) { _, _ in
+            pendingImages.removeAll()
+        }
+        .alert("图片上传失败", isPresented: Binding(get: { uploadError != nil }, set: { if !$0 { uploadError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(uploadError ?? "")
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            // 极简双标签切换胶囊（临时对话 ｜ 目录）
+            HStack(spacing: 2) {
+                ForEach(RightPanelTab.allCases, id: \.self) { tab in
+                    let active = (selectedTab == tab)
+                    Button {
+                        Haptics.selection()
+                        if tab != .chat { inputFocused.wrappedValue = false }
+                        withAnimation(.snappy(duration: 0.22)) {
+                            selectedTab = tab
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(tab.title)
+                                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            if tab == .outline && !outlineTurns.isEmpty {
+                                Text("\(outlineTurns.count)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(active ? Theme.accent : Theme.tertiaryInk)
+                            }
+                        }
+                        .foregroundStyle(active ? Theme.ink : Theme.secondaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            active ? Theme.surface : Color.clear,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(Theme.surfaceSubtle, in: Capsule())
+
+            Spacer(minLength: 4)
+
+            if selectedTab == .chat && (!messages.isEmpty || !trimmedQuote.isEmpty || !pendingImages.isEmpty) {
+                Button {
+                    Haptics.tap()
+                    withAnimation(.snappy(duration: 0.2)) {
+                        pendingImages.removeAll()
+                        sideStore.clear(for: sessionKey, config: settings.config)
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空临时对话")
+            }
+
+            Button {
+                Haptics.tap()
+                inputFocused.wrappedValue = false
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭侧栏")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: - 标签 1：临时智能体对话
+
+    private var chatTabContent: some View {
+        VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     if messages.isEmpty {
@@ -390,57 +578,107 @@ struct SideChatDrawer: View {
                 .padding(.top, 6)
                 .padding(.bottom, 10)
         }
-        .background(Theme.sidebar.ignoresSafeArea())
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Text("临时对话")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                if !modelBadge.isEmpty {
-                    Text(modelBadge)
-                        .font(.system(size: 11.5, weight: .medium))
+    // MARK: - 标签 2：本对话目录（一键定位到任意一轮）
+
+    private var outlineTabContent: some View {
+        ScrollView {
+            if outlineTurns.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer(minLength: 96)
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 24, weight: .light))
                         .foregroundStyle(Theme.tertiaryInk)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 4)
-            if !messages.isEmpty || !trimmedQuote.isEmpty {
-                Button {
-                    Haptics.tap()
-                    withAnimation(.snappy(duration: 0.2)) {
-                        sideStore.clear(for: sessionKey, config: settings.config)
-                    }
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 14, weight: .medium))
+                    Text("还没有对话轮次")
+                        .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清空临时对话")
+                .frame(maxWidth: .infinity)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(outlineTurns, id: \.user.stableID) { item in
+                        Button {
+                            Haptics.selection()
+                            onJumpToMainMessage(item.user.stableID)
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(item.index)")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.accent)
+                                    .frame(width: 22, height: 22)
+                                    .background(Theme.accentSoft, in: Circle())
+                                    .padding(.top, 1)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(outlinePreview(item.user))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    HStack(spacing: 8) {
+                                        Text(shortTime(item.user.date))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Theme.tertiaryInk)
+
+                                        if let rep = item.reply {
+                                            if rep.isActive {
+                                                Text("进行中")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(Theme.accent)
+                                            } else if !rep.artifacts.isEmpty {
+                                                Label("\(rep.artifacts.count) 产物", systemImage: "doc.richtext")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(Theme.secondaryInk)
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .padding(.top, 5)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        }
+                        .buttonStyle(PressableStyle(scale: 0.98))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
-            Button {
-                Haptics.tap()
-                inputFocused.wrappedValue = false
-                onClose()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.secondaryInk)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭临时对话")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
     }
+
+    private func outlinePreview(_ msg: ChatMessage) -> String {
+        let cleaned = msg.content
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if !cleaned.isEmpty { return cleaned }
+        if !msg.attachments.isEmpty {
+            return "[\(msg.attachments.count) 个附件]"
+        }
+        return "（空消息）"
+    }
+
+    private func shortTime(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MM/dd HH:mm"
+        return f.string(from: date)
+    }
+
+    // MARK: - 临时对话输入区（支持引用预览 + 选图/粘贴截图）
 
     private var inputArea: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -476,17 +714,94 @@ struct SideChatDrawer: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            if !pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pendingImages) { item in
+                            ZStack(alignment: .topTrailing) {
+                                if let uiImg = UIImage(data: item.thumbnail) {
+                                    Image(uiImage: uiImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 48, height: 48)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay {
+                                            if item.uploaded == nil && !item.failed {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(Color.black.opacity(0.35))
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(.white)
+                                            } else if item.failed {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(Color.red.opacity(0.45))
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                }
+                                Button {
+                                    Haptics.tap()
+                                    pendingImages.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.white, Color.black.opacity(0.65))
+                                }
+                                .offset(x: 4, y: -4)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                Menu {
+                    Button {
+                        Haptics.tap()
+                        showPhotoPicker = true
+                    } label: {
+                        Label("从相册选图", systemImage: "photo")
+                    }
+                    if UIPasteboard.general.hasImages {
+                        Button {
+                            pasteClipboardImage()
+                        } label: {
+                            Label("粘贴剪贴板图片", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .padding(.leading, 6)
+                .padding(.bottom, 6)
+                .accessibilityLabel("添加图片")
+
                 TextField("临时问一句…", text: draftBinding, axis: .vertical)
                     .font(.system(size: 15.5))
                     .foregroundStyle(Theme.ink)
                     .tint(Theme.accent)
                     .lineLimit(1...5)
                     .focused(inputFocused)
-                    .padding(.leading, 14)
                     .padding(.vertical, 10)
 
-                if isBusy {
+                if hasUploadingImage {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Theme.accent)
+                        .frame(width: 32, height: 32)
+                        .padding(.trailing, 7)
+                        .padding(.bottom, 6)
+                } else if isBusy {
                     Button {
                         Haptics.tap()
                         sideStore.stop(for: sessionKey, config: settings.config)
@@ -521,15 +836,67 @@ struct SideChatDrawer: View {
         }
         .liquidGlassCard(cornerRadius: 22, focused: inputFocused.wrappedValue, interactive: false)
         .animation(.snappy(duration: 0.2), value: trimmedQuote.isEmpty)
+        .animation(.snappy(duration: 0.2), value: pendingImages.count)
         .animation(.snappy(duration: 0.2), value: canSend)
         .animation(.snappy(duration: 0.2), value: isBusy)
+    }
+
+    private func pasteClipboardImage() {
+        guard let img = UIPasteboard.general.image else { return }
+        let jpg = img.jpegData(compressionQuality: 0.86)
+        guard let data = jpg ?? img.pngData() else { return }
+        let ext = jpg != nil ? "jpg" : "png"
+        Haptics.tap()
+        Task {
+            await uploadImageData(data, filename: "SidePaste_\(Int(Date().timeIntervalSince1970) % 100000).\(ext)")
+        }
+    }
+
+    private func uploadImageData(_ raw: Data, filename: String) async {
+        let compressed: Data
+        let mime: String
+        if let uiImg = UIImage(data: raw), let jpg = uiImg.jpegData(compressionQuality: 0.84) {
+            compressed = jpg
+            mime = "image/jpeg"
+        } else {
+            compressed = raw
+            mime = filename.hasSuffix(".png") ? "image/png" : "image/jpeg"
+        }
+        let item = SidePendingImage(thumbnail: compressed)
+        let itemID = item.id
+        pendingImages.append(item)
+        let ephID = sideStore.ephemeralConvID(for: sessionKey)
+        do {
+            let uploaded = try await BackendAPI.uploadFile(
+                data: compressed,
+                filename: filename,
+                mime: mime,
+                conversationID: ephID,
+                config: settings.config
+            )
+            if let idx = pendingImages.firstIndex(where: { $0.id == itemID }) {
+                pendingImages[idx].uploaded = uploaded
+            }
+        } catch {
+            if let idx = pendingImages.firstIndex(where: { $0.id == itemID }) {
+                pendingImages[idx].failed = true
+            }
+            uploadError = error.localizedDescription
+        }
     }
 
     private func triggerSend() {
         guard canSend else { return }
         Haptics.send()
         inputFocused.wrappedValue = false
-        sideStore.send(for: sessionKey, parentConversationID: conversationID, config: settings.config)
+        let atts = readyImages
+        pendingImages.removeAll()
+        sideStore.send(
+            for: sessionKey,
+            attachments: atts,
+            parentConversationID: conversationID,
+            config: settings.config
+        )
     }
 }
 
@@ -548,16 +915,23 @@ private struct SideChatRow: View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 32)
-                SelectableTextView(
-                    plainText: message.content,
-                    font: .systemFont(ofSize: 15),
-                    color: Theme.ink,
-                    lineSpacing: 3,
-                    fillsWidth: false
-                )
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
-                .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.attachments.isEmpty {
+                        UserAttachmentsView(attachments: message.attachments)
+                    }
+                    if !message.content.isEmpty {
+                        SelectableTextView(
+                            plainText: message.content,
+                            font: .systemFont(ofSize: 15),
+                            color: Theme.ink,
+                            lineSpacing: 3,
+                            fillsWidth: false
+                        )
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    }
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {

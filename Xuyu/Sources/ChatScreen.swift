@@ -6,8 +6,10 @@ struct ChatScreen: View {
 
     @Binding var draft: String
     @Binding var quotedText: String?
+    @Binding var jumpTargetID: String?
     var inputFocused: FocusState<Bool>.Binding
     let hasSideChatActivity: Bool
+    let isSideChatRunning: Bool
     let openDrawer: () -> Void
     let openSideChat: (String?) -> Void
     let openSettings: () -> Void
@@ -17,6 +19,8 @@ struct ChatScreen: View {
     @State private var atBottom = true
     @State private var autoScroll = true
     @State private var newTitle = ""
+    @State private var editingMessage: EditingMessageTarget? = nil
+    @State private var highlightedStableID: String? = nil
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -66,12 +70,20 @@ struct ChatScreen: View {
                                         isLast: m.stableID == messages.last?.stableID,
                                         isStopping: store.stopping.contains(m.id),
                                         animateLaunch: m.role == .user && m.clientID == store.lastSentUserClientID,
+                                        isHighlighted: highlightedStableID == m.stableID,
                                         onRetry: store.isBusy ? nil : {
                                             store.retry(assistantMessageID: m.id, config: settings.config)
                                         },
-                                        onEditUserMessage: { content in
-                                            draft = content
-                                            inputFocused.wrappedValue = true
+                                        onEditUserMessage: { userMsg in
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                editingMessage = EditingMessageTarget(id: userMsg.id, preview: userMsg.content)
+                                                quotedText = nil
+                                                draft = userMsg.content
+                                            }
+                                            Task { @MainActor in
+                                                try? await Task.sleep(nanoseconds: 80_000_000)
+                                                inputFocused.wrappedValue = true
+                                            }
                                         }
                                     )
                                     .equatable()
@@ -152,20 +164,44 @@ struct ChatScreen: View {
                     }
                     .onChange(of: "\(store.currentID ?? "")|\(store.current?.loaded ?? false)") { _, _ in
                         autoScroll = true
+                        editingMessage = nil
                         guard !messages.isEmpty else { return }
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 20_000_000)
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
                     }
+                    .onChange(of: jumpTargetID) { _, target in
+                        guard let target, !target.isEmpty else { return }
+                        autoScroll = false
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                            proxy.scrollTo(target, anchor: .top)
+                        }
+                        highlightedStableID = target
+                        jumpTargetID = nil
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                            if highlightedStableID == target {
+                                withAnimation(.easeOut(duration: 0.35)) {
+                                    highlightedStableID = nil
+                                }
+                            }
+                        }
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                InputBar(text: $draft, quotedText: $quotedText, focused: inputFocused, openSettings: openSettings)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
-                    .padding(.bottom, 8)
-                    .paperFadeFallback(.bottom)
+                InputBar(
+                    text: $draft,
+                    quotedText: $quotedText,
+                    editingMessage: $editingMessage,
+                    focused: inputFocused,
+                    openSettings: openSettings
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
+                .paperFadeFallback(.bottom)
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -276,7 +312,13 @@ struct ChatScreen: View {
                             .font(.system(size: 16.5, weight: .regular))
                             .foregroundStyle(Theme.ink)
                             .overlay(alignment: .topTrailing) {
-                                if hasSideChatActivity {
+                                if isSideChatRunning {
+                                    Circle()
+                                        .fill(Theme.accent)
+                                        .frame(width: 7.5, height: 7.5)
+                                        .shimmer(true)
+                                        .offset(x: 4, y: -3)
+                                } else if hasSideChatActivity {
                                     Circle()
                                         .fill(Theme.accent)
                                         .frame(width: 7, height: 7)

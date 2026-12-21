@@ -89,6 +89,8 @@ PRIMARY = {
     "mcp__xuyu__ask_user": "title",
     "mcp__xuyu__read_artifact_state": "artifact_id",
     "mcp__xuyu__update_memory": "summary",
+    "mcp__xuyu__create_schedule": "name",
+    "mcp__xuyu__delete_schedule": "schedule_id",
 }
 
 TOOL_LABELS = {
@@ -109,6 +111,9 @@ TOOL_LABELS = {
     "mcp__xuyu__read_artifact_state": "读取交互状态",
     "mcp__xuyu__read_memory": "读取记忆",
     "mcp__xuyu__update_memory": "更新记忆",
+    "mcp__xuyu__create_schedule": "创建定时任务",
+    "mcp__xuyu__list_schedules": "查看定时任务",
+    "mcp__xuyu__delete_schedule": "删除定时任务",
 }
 
 
@@ -727,6 +732,51 @@ class ClaudeSDKAgent(AgentEngine):
             txt, ok = write_memory_text(inp.memory_path, str(args.get("content") or ""))
             return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
+        @tool(
+            "create_schedule",
+            "为当前账号创建一个定时执行或定时提醒任务，到期自动运行智能体并通过 Bark 推送到手机。"
+            "schedule_kind 支持 daily/interval/once；time_spec 支持 HH:MM、30m/2h、+30m/+2h 或 YYYY-MM-DD HH:MM。",
+            {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "schedule_kind": {"type": "string", "enum": ["daily", "interval", "once"]},
+                    "time_spec": {"type": "string"},
+                },
+                "required": ["name", "prompt", "schedule_kind", "time_spec"],
+            },
+        )
+        async def create_schedule(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入定时任务服务。"}]}
+            res = inspector.create_schedule(
+                user_id=inp.user_id,
+                name=str(args.get("name") or ""),
+                prompt=str(args.get("prompt") or ""),
+                schedule_kind=str(args.get("schedule_kind") or "daily"),
+                time_spec=str(args.get("time_spec") or ""),
+                model=inp.model,
+            )
+            return {"content": [{"type": "text", "text": res}]}
+
+        @tool("list_schedules", "列出当前账号下所有的定时任务及下次执行时间。", {})
+        async def list_schedules(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入定时任务服务。"}]}
+            return {"content": [{"type": "text", "text": inspector.list_schedules(user_id=inp.user_id)}]}
+
+        @tool(
+            "delete_schedule",
+            "按 schedule_id 删除或取消一个定时任务。",
+            {"schedule_id": str},
+        )
+        async def delete_schedule(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入定时任务服务。"}]}
+            res = inspector.delete_schedule(user_id=inp.user_id, schedule_id=str(args.get("schedule_id") or ""))
+            return {"content": [{"type": "text", "text": res}]}
+
         tool_list = [
             web_search,
             search_conversations,
@@ -740,6 +790,9 @@ class ClaudeSDKAgent(AgentEngine):
             read_artifact_state,
             read_memory,
             update_memory,
+            create_schedule,
+            list_schedules,
+            delete_schedule,
         ]
 
         if is_safe:
