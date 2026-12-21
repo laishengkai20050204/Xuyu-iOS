@@ -27,30 +27,28 @@ struct NativeCardView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.tertiaryInk)
                 }
-                if card.isAccountScoped {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.accent)
-                } else {
-                    Button {
-                        Haptics.tap()
-                        Task {
+                Button {
+                    Haptics.tap()
+                    Task {
+                        if card.isAccountScoped {
+                            _ = await store.unpromoteArtifact(id: card.id, config: settings.config)
+                        } else {
                             _ = await store.promoteArtifact(id: card.id, title: card.title, config: settings.config)
                         }
-                    } label: {
-                        if store.promotingArtifacts.contains(card.id) {
-                            ProgressView().controlSize(.mini).tint(Theme.accent)
-                        } else {
-                            Image(systemName: "pin")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Theme.tertiaryInk)
-                                .padding(4)
-                                .contentShape(Rectangle())
-                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("固定到我的工件")
+                } label: {
+                    if store.promotingArtifacts.contains(card.id) {
+                        ProgressView().controlSize(.mini).tint(Theme.accent)
+                    } else {
+                        Image(systemName: card.isAccountScoped ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(card.isAccountScoped ? Theme.accent : Theme.tertiaryInk)
+                            .padding(4)
+                            .contentShape(Rectangle())
+                    }
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(card.isAccountScoped ? "从我的工件移除" : "保存到我的工件")
             }
 
             switch card.type {

@@ -222,7 +222,7 @@ struct ArtifactsListView: View {
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
                         if item.isAccountScoped {
-                            Image(systemName: "pin.fill")
+                            Image(systemName: "bookmark.fill")
                                 .font(.system(size: 10))
                                 .foregroundStyle(Theme.accent)
                         }
@@ -259,14 +259,20 @@ struct ArtifactsListView: View {
         .buttonStyle(PressableStyle(scale: 0.98))
         .contextMenu {
             if item.isAccountScoped {
-                Label("已固定在「我的工件」", systemImage: "pin.fill")
+                Button {
+                    Task {
+                        _ = await store.unpromoteArtifact(id: item.id, config: settings.config)
+                    }
+                } label: {
+                    Label("从「我的工件」移除", systemImage: "bookmark.slash")
+                }
             } else {
                 Button {
                     Task {
                         _ = await store.promoteArtifact(id: item.id, title: item.displayTitle, config: settings.config)
                     }
                 } label: {
-                    Label("固定到「我的工件」", systemImage: "pin")
+                    Label("保存到「我的工件」", systemImage: "bookmark")
                 }
             }
         }

@@ -145,28 +145,30 @@ struct InlineWebArtifactCard: View {
 
                 Spacer(minLength: 4)
 
-                if isPinned {
-                    Label("已固定", systemImage: "pin.fill")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.accent.opacity(0.85))
-                } else {
-                    Button {
-                        Haptics.tap()
-                        Task {
+                Button {
+                    Haptics.tap()
+                    Task {
+                        if isPinned {
+                            _ = await store.unpromoteArtifact(id: file.id, config: settings.config)
+                        } else {
                             _ = await store.promoteArtifact(id: file.id, title: file.displayTitle, config: settings.config)
                         }
-                    } label: {
-                        if store.promotingArtifacts.contains(file.id) {
-                            ProgressView().controlSize(.mini).tint(Theme.accent)
-                        } else {
-                            Label("固定", systemImage: "pin")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Theme.tertiaryInk)
-                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("固定到我的工件")
+                } label: {
+                    if store.promotingArtifacts.contains(file.id) {
+                        ProgressView().controlSize(.mini).tint(Theme.accent)
+                    } else if isPinned {
+                        Label("已存工件", systemImage: "bookmark.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                    } else {
+                        Label("存工件", systemImage: "bookmark")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPinned ? "从我的工件移除" : "保存到我的工件")
 
                 Button {
                     if let url = localURL {
@@ -220,8 +222,10 @@ struct HTMLPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var syncBadge = false
     @State private var promotedItem: AccountArtifact?
+    @State private var locallyUnpinned = false
 
     private var activeAccountArtifact: AccountArtifact? {
+        if locallyUnpinned { return nil }
         if let p = promotedItem { return p }
         if let a = accountArtifact {
             return store.accountArtifacts.first(where: { $0.id == a.id }) ?? a
@@ -233,7 +237,8 @@ struct HTMLPreviewSheet: View {
     }
 
     private var isPinned: Bool {
-        activeAccountArtifact != nil || (artifact?.isAccountScoped ?? false)
+        if locallyUnpinned { return false }
+        return activeAccountArtifact != nil || (artifact?.isAccountScoped ?? false)
     }
 
     var body: some View {
@@ -271,28 +276,30 @@ struct HTMLPreviewSheet: View {
                             Image(systemName: "square.and.arrow.up")
                         }
                         if let artID = accountArtifact?.id ?? artifact?.id {
-                            if isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Theme.accent)
-                                    .accessibilityLabel("已固定到我的工件")
-                            } else {
-                                Button {
-                                    Haptics.tap()
-                                    Task {
+                            Button {
+                                Haptics.tap()
+                                Task {
+                                    if isPinned {
+                                        if await store.unpromoteArtifact(id: artID, config: settings.config) {
+                                            promotedItem = nil
+                                            locallyUnpinned = true
+                                        }
+                                    } else {
                                         if let p = await store.promoteArtifact(id: artID, title: title, config: settings.config) {
+                                            locallyUnpinned = false
                                             promotedItem = p
                                         }
                                     }
-                                } label: {
-                                    if store.promotingArtifacts.contains(artID) {
-                                        ProgressView().controlSize(.mini).tint(Theme.accent)
-                                    } else {
-                                        Image(systemName: "pin")
-                                    }
                                 }
-                                .accessibilityLabel("固定到我的工件")
+                            } label: {
+                                if store.promotingArtifacts.contains(artID) {
+                                    ProgressView().controlSize(.mini).tint(Theme.accent)
+                                } else {
+                                    Image(systemName: isPinned ? "bookmark.fill" : "bookmark")
+                                        .foregroundStyle(isPinned ? Theme.accent : Theme.ink)
+                                }
                             }
+                            .accessibilityLabel(isPinned ? "从我的工件移除" : "保存到我的工件")
                         }
                         if let acc = activeAccountArtifact, let onChat = onChatWithArtifact {
                             Button {

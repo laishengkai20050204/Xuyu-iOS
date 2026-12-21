@@ -363,6 +363,25 @@ final class ChatStore {
         }
     }
 
+    @discardableResult
+    func unpromoteArtifact(id: String, config: APIConfig) async -> Bool {
+        guard !promotingArtifacts.contains(id) else { return false }
+        self.config = config
+        promotingArtifacts.insert(id)
+        defer { promotingArtifacts.remove(id) }
+        do {
+            try await BackendAPI.unpromoteArtifact(id: id, config: config)
+            accountArtifacts.removeAll { $0.id == id }
+            referencedArtifacts.removeAll { $0.id == id }
+            markLocalArtifactAsConversation(id)
+            Haptics.selection()
+            save()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func renameAccountArtifact(id: String, title: String, description: String? = nil, config: APIConfig) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
@@ -383,6 +402,7 @@ final class ChatStore {
         self.config = config
         accountArtifacts.removeAll { $0.id == id }
         referencedArtifacts.removeAll { $0.id == id }
+        markLocalArtifactAsConversation(id)
         Task {
             try? await BackendAPI.deleteAccountArtifact(id: id, config: config)
         }
@@ -423,6 +443,19 @@ final class ChatStore {
                     conversations[ci].messages[mi].cards[ki].scope = "account"
                     conversations[ci].messages[mi].cards[ki].title = promoted.title
                     conversations[ci].messages[mi].cards[ki].contentRev = promoted.contentRev
+                }
+            }
+        }
+    }
+
+    private func markLocalArtifactAsConversation(_ id: String) {
+        for ci in conversations.indices {
+            for mi in conversations[ci].messages.indices {
+                if let ai = conversations[ci].messages[mi].artifacts.firstIndex(where: { $0.id == id }) {
+                    conversations[ci].messages[mi].artifacts[ai].scope = "conversation"
+                }
+                if let ki = conversations[ci].messages[mi].cards.firstIndex(where: { $0.id == id }) {
+                    conversations[ci].messages[mi].cards[ki].scope = "conversation"
                 }
             }
         }

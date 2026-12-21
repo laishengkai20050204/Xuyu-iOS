@@ -1677,6 +1677,21 @@ class UserStore:
             shutil.rmtree(art_dir, ignore_errors=True)
         return 200, {"ok": True}
 
+    def unpromote_artifact(self, aid: str) -> tuple[int, dict]:
+        """取消保存到「我的工件」，仅将 scope 改回会话内，不删除原对话里的文件与记录。"""
+        row = self.q1("SELECT * FROM artifacts WHERE id=?", (aid,))
+        if not row:
+            return 404, {"error": {"message": "没有这个工件。"}}
+        if row.get("scope") != "account":
+            return 200, {"ok": True, "scope": "conversation"}
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                "UPDATE artifacts SET scope='conversation', updated_at=? WHERE id=?",
+                (now, aid),
+            )
+        return 200, {"ok": True, "scope": "conversation"}
+
     def promote_artifact(self, aid: str, title: str = "", description: str = "", icon: str = "") -> tuple[int, dict]:
         """将会话工件（HTML/SVG/文件或原生卡片）一键固定为账号常驻工件，迁移到独立目录，删对话不丢。"""
         now = time.time()
@@ -3545,6 +3560,7 @@ ROUTES = [
     ("PATCH", re.compile(rf"^/v2/account-artifacts/{ID_RE}$"), "update_account_artifact"),
     ("DELETE", re.compile(rf"^/v2/account-artifacts/{ID_RE}$"), "delete_account_artifact"),
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/promote$"), "promote_artifact"),
+    ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/unpromote$"), "unpromote_artifact"),
     ("PATCH", re.compile(rf"^/v2/artifacts/{ID_RE}/state$"), "artifact_state"),
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/submit$"), "artifact_submit"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
@@ -3924,6 +3940,10 @@ class Handler(BaseHTTPRequestHandler):
             description=str(body.get("description") or "").strip(),
             icon=str(body.get("icon") or "").strip(),
         )
+        self._send(code, resp)
+
+    def r_unpromote_artifact(self, artifact_id, query):
+        code, resp = self.store.unpromote_artifact(artifact_id)
         self._send(code, resp)
 
     def r_artifact_state(self, artifact_id, query):

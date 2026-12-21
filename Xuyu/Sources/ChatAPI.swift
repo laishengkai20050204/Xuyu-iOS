@@ -783,6 +783,10 @@ enum BackendAPI {
         return try await call("POST", "/artifacts/\(id)/promote", config: config, body: body, as: AccountArtifactOneDTO.self).artifact
     }
 
+    static func unpromoteArtifact(id: String, config: APIConfig) async throws {
+        _ = try await call("POST", "/artifacts/\(id)/unpromote", config: config, body: Data("{}".utf8), as: OK.self)
+    }
+
     static func updateAccountArtifact(id: String, title: String?, description: String?, config: APIConfig) async throws -> AccountArtifact {
         let body = try JSONEncoder().encode(UpdateAccountArtifactBody(title: title, description: description))
         return try await call("PATCH", "/account-artifacts/\(id)", config: config, body: body, as: AccountArtifactOneDTO.self).artifact
