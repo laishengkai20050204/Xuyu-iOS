@@ -142,10 +142,10 @@ struct APIConfig {
 @Observable
 final class SettingsStore {
     /// 你自己服务器上的絮语后端。
-    static let defaultServer = "https://rakazo.laiapi.cn:8443/xuyu/api/v1"
+    static let defaultServer = "https://xuyu.laiapi.cn:8443/api/v1"
     private static let legacyServers: Set<String> = [
-        "https://xuyu.laiapi.cn:8443/api/v1",
-        "https://xuyu.laiapi.cn:8443/api"
+        "https://rakazo.laiapi.cn:8443/xuyu/api/v1",
+        "https://rakazo.laiapi.cn:8443/xuyu/api"
     ]
 
     private enum Key {
