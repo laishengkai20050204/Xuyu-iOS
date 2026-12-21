@@ -856,11 +856,11 @@ struct InteractiveFormCardView: View {
                 } label: {
                     HStack(spacing: 8) {
                         if isSubmitting {
-                            ProgressView().controlSize(.small).tint(.white)
+                            ProgressView().controlSize(.small).tint(Theme.onAccent)
                         }
                         Text(isSubmitting ? "正在提交…" : (card.submitLabel ?? "提交并继续"))
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Theme.onAccent)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
@@ -1486,27 +1486,27 @@ private struct LocalWebContentView: UIViewRepresentable {
               st.textContent = [
                 ':root, html[data-theme="light"] {',
                 '  color-scheme: light;',
-                '  --xuyu-bg: #F6F8FB;',
+                '  --xuyu-bg: #FAFAFA;',
                 '  --xuyu-surface: #FFFFFF;',
-                '  --xuyu-surface-subtle: #EBF0F6;',
-                '  --xuyu-ink: #141923;',
-                '  --xuyu-secondary-ink: #5B6577;',
-                '  --xuyu-tertiary-ink: #8E97A8;',
-                '  --xuyu-border: rgba(20, 30, 50, 0.09);',
-                '  --xuyu-accent: #2D5288;',
-                '  --xuyu-accent-soft: #E9EFF8;',
+                '  --xuyu-surface-subtle: #F1F1EF;',
+                '  --xuyu-ink: #111113;',
+                '  --xuyu-secondary-ink: #636366;',
+                '  --xuyu-tertiary-ink: #9A9A9E;',
+                '  --xuyu-border: rgba(0, 0, 0, 0.08);',
+                '  --xuyu-accent: #111113;',
+                '  --xuyu-accent-soft: #ECECE9;',
                 '}',
                 'html[data-theme="dark"] {',
                 '  color-scheme: dark;',
-                '  --xuyu-bg: #13161C;',
-                '  --xuyu-surface: #1B2029;',
-                '  --xuyu-surface-subtle: #1F2530;',
-                '  --xuyu-ink: #ECEFF5;',
-                '  --xuyu-secondary-ink: #99A3B5;',
-                '  --xuyu-tertiary-ink: #687387;',
-                '  --xuyu-border: rgba(220, 232, 255, 0.11);',
-                '  --xuyu-accent: #4E7EC7;',
-                '  --xuyu-accent-soft: #1E2B40;',
+                '  --xuyu-bg: #0C0C0E;',
+                '  --xuyu-surface: #151518;',
+                '  --xuyu-surface-subtle: #1A1A1D;',
+                '  --xuyu-ink: #F2F2F0;',
+                '  --xuyu-secondary-ink: #98989D;',
+                '  --xuyu-tertiary-ink: #636368;',
+                '  --xuyu-border: rgba(255, 255, 255, 0.10);',
+                '  --xuyu-accent: #F2F2F0;',
+                '  --xuyu-accent-soft: #242427;',
                 '}',
                 ':where(html, body) {',
                 '  background-color: var(--xuyu-bg);',

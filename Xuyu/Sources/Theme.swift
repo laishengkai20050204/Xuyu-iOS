@@ -1,19 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// 深海靛青与钛银蓝（Deep Indigo & Titanium Slate）视觉体系，搭配 iOS 26 原生液态玻璃控制层：
-/// 内容画布保持冷雾白/午夜蓝灰的克制质感，悬浮控制层使用苹果原生 Liquid Glass（严格避免玻璃叠玻璃）。
+/// 极简曜石黑白灰（Obsidian & Ivory Monochrome）视觉体系，搭配 iOS 26 原生液态玻璃控制层：
+/// 浅色呈纯净纸白与曜石黑，深色呈深邃曜石与象牙白，严格避免玻璃叠玻璃。
 enum Theme {
-    /// 主强调色：深海靛青（#2D5288 / 深色 #4E7EC7）
-    static let accent = dynamic(light: (0.176, 0.322, 0.533), dark: (0.306, 0.494, 0.780))
-    /// 强调深色态（行内代码、徽标渐变与高对比强调：#1E3A66 / #8CB4F0）
-    static let accentDeep = dynamic(light: (0.118, 0.227, 0.400), dark: (0.549, 0.706, 0.941))
-    /// 徽标精密圆点高光色（#4F82D1 / #8CB4F0）
-    static let accentGlow = dynamic(light: (0.310, 0.510, 0.820), dark: (0.549, 0.706, 0.941))
-    /// 浅色柔光底（#E9EFF8 / #1E2B40）
-    static let accentSoft = dynamic(light: (0.914, 0.937, 0.973), dark: (0.118, 0.169, 0.251))
-    /// 柔和删除警示红（与深海靛青体系协调的克制绯红：#C93B42 / #E55A60）
-    static let destructive = dynamic(light: (0.788, 0.231, 0.259), dark: (0.898, 0.353, 0.376))
+    /// 主强调色：浅色曜石黑（#111113），深色象牙白（#F2F2F0）
+    static let accent = dynamic(light: (0.067, 0.067, 0.075), dark: (0.949, 0.949, 0.941))
+    /// 实心强调色按钮上的前景色（浅色白字 / 深色黑字，确保极致对比度）
+    static let onAccent = dynamic(light: (1.000, 1.000, 1.000), dark: (0.067, 0.067, 0.075))
+    /// 强调高对比极值（行内代码与核心强调：#000000 / #FFFFFF）
+    static let accentDeep = dynamic(light: (0.000, 0.000, 0.000), dark: (1.000, 1.000, 1.000))
+    /// 柔和强调底（#ECECE9 / #242427）
+    static let accentSoft = dynamic(light: (0.925, 0.925, 0.914), dark: (0.141, 0.141, 0.153))
+    /// 删除警示红（克制纯正的深红：#C83232 / #E54D4D）
+    static let destructive = dynamic(light: (0.784, 0.196, 0.196), dark: (0.898, 0.302, 0.302))
 
     private static func dynamic(light: (CGFloat, CGFloat, CGFloat),
                                 dark: (CGFloat, CGFloat, CGFloat)) -> Color {
@@ -23,51 +23,51 @@ enum Theme {
         })
     }
 
-    /// 主画布背景：浅色 #F6F8FB 冷雾白，深色 #13161C 午夜蓝灰
-    static let background = dynamic(light: (0.965, 0.973, 0.984), dark: (0.075, 0.086, 0.110))
-    /// 左侧抽屉背景：浅色 #EEF2F7，深色 #0F1217
-    static let sidebar = dynamic(light: (0.933, 0.949, 0.969), dark: (0.059, 0.071, 0.090))
-    /// 浮层卡片与表单表面：浅色纯白，深色 #1B2029
-    static let surface = dynamic(light: (1.000, 1.000, 1.000), dark: (0.106, 0.125, 0.161))
-    /// 次级表面（工具调用、次级容器）：浅色 #EBF0F6，深色 #1F2530
-    static let surfaceSubtle = dynamic(light: (0.922, 0.941, 0.965), dark: (0.122, 0.145, 0.188))
-    /// 抽屉选中项高亮（#E2E9F2 / #242C3A）
-    static let sidebarActive = dynamic(light: (0.886, 0.914, 0.949), dark: (0.141, 0.173, 0.227))
-    /// 用户消息气泡：克制清朗的冷雾灰蓝（#E9EFF7 / #222A38）
-    static let userBubble = dynamic(light: (0.914, 0.937, 0.969), dark: (0.133, 0.165, 0.220))
-    /// 代码块与行内代码底色（#EEF2F7 / #0E1116）
-    static let codeBlock = dynamic(light: (0.933, 0.949, 0.969), dark: (0.055, 0.067, 0.086))
-    /// 代码块顶栏与表格表头底色（#E5EBF3 / #151A22）
-    static let codeHeader = dynamic(light: (0.898, 0.922, 0.953), dark: (0.082, 0.102, 0.133))
-    /// 表格偶数行微弱斑马纹（#F2F5FA / #171C24）
-    static let tableStripe = dynamic(light: (0.949, 0.961, 0.980), dark: (0.090, 0.110, 0.141))
+    /// 主画布背景：浅色 #FAFAFA 纯净纸白，深色 #0C0C0E 曜石黑
+    static let background = dynamic(light: (0.980, 0.980, 0.980), dark: (0.047, 0.047, 0.055))
+    /// 左侧抽屉背景：浅色 #F3F3F2，深色 #08080A
+    static let sidebar = dynamic(light: (0.953, 0.953, 0.949), dark: (0.031, 0.031, 0.039))
+    /// 浮层卡片与表单表面：浅色纯白，深色 #151518
+    static let surface = dynamic(light: (1.000, 1.000, 1.000), dark: (0.082, 0.082, 0.094))
+    /// 次级表面（工具调用、次级容器）：浅色 #F1F1EF，深色 #1A1A1D
+    static let surfaceSubtle = dynamic(light: (0.945, 0.945, 0.937), dark: (0.102, 0.102, 0.114))
+    /// 抽屉选中项高亮（#E7E7E4 / #222226）
+    static let sidebarActive = dynamic(light: (0.906, 0.906, 0.894), dark: (0.133, 0.133, 0.149))
+    /// 用户消息气泡：低调克制的素灰（#EFEFED / #1E1E22）
+    static let userBubble = dynamic(light: (0.937, 0.937, 0.929), dark: (0.118, 0.118, 0.133))
+    /// 代码块与行内代码底色（#F3F3F1 / #09090B）
+    static let codeBlock = dynamic(light: (0.953, 0.953, 0.945), dark: (0.035, 0.035, 0.043))
+    /// 代码块顶栏与表格表头底色（#EAEAE7 / #121215）
+    static let codeHeader = dynamic(light: (0.918, 0.918, 0.906), dark: (0.071, 0.071, 0.082))
+    /// 表格偶数行微弱斑马纹（#F6F6F4 / #111114）
+    static let tableStripe = dynamic(light: (0.965, 0.965, 0.957), dark: (0.067, 0.067, 0.078))
 
-    /// 主文字：深邃曜蓝黑 / 冷白钛银（#141923 / #ECEFF5）
-    static let ink = dynamic(light: (0.078, 0.098, 0.137), dark: (0.925, 0.937, 0.961))
-    /// 次级文字（#5B6577 / #99A3B5）
-    static let secondaryInk = dynamic(light: (0.357, 0.396, 0.467), dark: (0.600, 0.639, 0.710))
-    /// 辅助文字（#8E97A8 / #687387）
-    static let tertiaryInk = dynamic(light: (0.557, 0.592, 0.659), dark: (0.408, 0.451, 0.529))
+    /// 主文字：曜石黑 / 象牙白（#111113 / #F2F2F0）
+    static let ink = dynamic(light: (0.067, 0.067, 0.075), dark: (0.949, 0.949, 0.941))
+    /// 次级文字（#636366 / #98989D）
+    static let secondaryInk = dynamic(light: (0.388, 0.388, 0.400), dark: (0.596, 0.596, 0.616))
+    /// 辅助文字（#9A9A9E / #636368）
+    static let tertiaryInk = dynamic(light: (0.604, 0.604, 0.620), dark: (0.388, 0.388, 0.408))
 
     /// 极细分隔线与描边
     static let hairline = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(red: 0.86, green: 0.91, blue: 1.0, alpha: 0.10)
-            : UIColor(red: 0.08, green: 0.12, blue: 0.20, alpha: 0.08)
+            ? UIColor(white: 1.0, alpha: 0.10)
+            : UIColor(white: 0.0, alpha: 0.08)
     })
 
     /// 强调描边（如聚焦时的输入框回退样式）
     static let borderFocus = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(red: 0.47, green: 0.65, blue: 0.92, alpha: 0.28)
-            : UIColor(red: 0.18, green: 0.32, blue: 0.53, alpha: 0.24)
+            ? UIColor(white: 1.0, alpha: 0.28)
+            : UIColor(white: 0.0, alpha: 0.24)
     })
 
     /// 卡片阴影色
     static let shadow = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(white: 0.0, alpha: 0.38)
-            : UIColor(red: 0.06, green: 0.10, blue: 0.18, alpha: 0.08)
+            ? UIColor(white: 0.0, alpha: 0.45)
+            : UIColor(white: 0.0, alpha: 0.07)
     })
 }
 
@@ -173,7 +173,7 @@ extension View {
         }
     }
 
-    /// 低版本回退的冷雾边缘渐隐
+    /// 低版本回退的极简边缘渐隐
     @ViewBuilder
     func paperFadeFallback(_ edge: VerticalEdge) -> some View {
         if #available(iOS 26.0, *) {

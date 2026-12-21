@@ -822,7 +822,7 @@ struct SideChatDrawer: View {
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(canSend ? .white : Theme.tertiaryInk)
+                            .foregroundStyle(canSend ? Theme.onAccent : Theme.tertiaryInk)
                             .frame(width: 32, height: 32)
                             .background(canSend ? Theme.accent : Theme.surfaceSubtle, in: Circle())
                     }

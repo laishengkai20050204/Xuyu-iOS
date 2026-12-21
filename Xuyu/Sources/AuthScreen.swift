@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 深海靛青极简几何 L 风格账号登录与邀请码注册页：
+/// 极简曜石黑白几何 L 风格账号登录与邀请码注册页：
 /// 默认普通账号密码登录，支持切换邀请码注册，底部折叠保留备用访问码与服务器地址设置。
 struct AuthScreen: View {
     enum Mode: String, CaseIterable, Identifiable {
@@ -188,11 +188,11 @@ struct AuthScreen: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     if busy {
-                                        ProgressView().controlSize(.small).tint(.white)
+                                        ProgressView().controlSize(.small).tint(Theme.onAccent)
                                     }
                                     Text(primaryButtonTitle)
                                         .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(Theme.onAccent)
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)

@@ -8,6 +8,7 @@ struct SwipeRowAction: Identifiable {
     let title: String
     let icon: String
     let tint: Color
+    let foreground: Color
     let role: ButtonRole?
     let handler: () -> Void
 
@@ -16,6 +17,7 @@ struct SwipeRowAction: Identifiable {
         title: String,
         icon: String,
         tint: Color,
+        foreground: Color? = nil,
         role: ButtonRole? = nil,
         handler: @escaping () -> Void
     ) {
@@ -23,6 +25,7 @@ struct SwipeRowAction: Identifiable {
         self.title = title
         self.icon = icon
         self.tint = tint
+        self.foreground = foreground ?? (role == .destructive ? .white : Theme.onAccent)
         self.role = role
         self.handler = handler
     }
@@ -139,7 +142,7 @@ struct SwipeActionRow<Content: View>: View {
                                     .font(.system(size: 10, weight: .medium))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(action.foreground)
                             .frame(width: actionWidth)
                             .frame(maxHeight: .infinity)
                             .background(

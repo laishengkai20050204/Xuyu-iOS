@@ -367,7 +367,7 @@ struct EmptyState: View {
                 Button(action: openSettings) {
                     Text("去设置选择模型")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Theme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                 }

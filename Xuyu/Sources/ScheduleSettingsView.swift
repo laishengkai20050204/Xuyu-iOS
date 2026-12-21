@@ -32,7 +32,7 @@ struct ScheduleSettingsView: View {
                         } label: {
                             Label("新建定时任务", systemImage: "plus")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.onAccent)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 9)
                                 .background(Theme.accent, in: Capsule())

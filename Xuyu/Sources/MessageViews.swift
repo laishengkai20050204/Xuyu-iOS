@@ -1052,7 +1052,7 @@ struct MarkdownTable: View {
                     Text("已复制")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.onAccent)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(Theme.accent, in: Capsule())

@@ -10,7 +10,7 @@ struct EditingMessageTarget: Equatable {
 
 /// Claude iOS 风格一体化液态玻璃输入卡片（方案 A）：
 /// 整张宽幅单层 Liquid Glass 卡片（纯视觉液态玻璃不拦截内部点击），
-/// 上排附件与关联工件 + 多行输入，下排通透工具条（左 + / 模型 / 思考 ｜ 右 语音/靛青发送/停止）。
+/// 上排附件与关联工件 + 多行输入，下排通透工具条（左 + / 模型 / 思考 ｜ 右 语音/曜石黑白发送/停止）。
 /// 拍照、相册与文件选择器采用原生顶层 UIViewController 直弹，彻底杜绝 SwiftUI Menu/safeAreaInset 吞弹窗。
 struct InputBar: View {
     @Environment(ChatStore.self) private var store
@@ -106,7 +106,7 @@ struct InputBar: View {
                 .padding(.bottom, 6)
                 .submitLabel(.return)
 
-            // 3. 下排：通透工具条（左 + / 模型·思考合一胶囊 ｜ 右 语音 / 靛青发送 / 停止）
+            // 3. 下排：通透工具条（左 + / 模型·思考合一胶囊 ｜ 右 语音 / 曜石黑白发送 / 停止）
             HStack(spacing: 8) {
                 plusMenuButton
                 modelEffortCapsule
@@ -282,7 +282,7 @@ struct InputBar: View {
         .accessibilityLabel("切换模型与思考强度：\(modelShortName)，\(cur.label)")
     }
 
-    // MARK: 工具条右侧：语音 ↔ 靛青实心发送圆钮 ↔ 停止（无嵌套玻璃）
+    // MARK: 工具条右侧：语音 ↔ 曜石黑白实心发送圆钮 ↔ 停止（无嵌套玻璃）
 
     @ViewBuilder
     private var rightActionButton: some View {
@@ -297,7 +297,7 @@ struct InputBar: View {
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onAccent)
                     .frame(width: 34, height: 34)
                     .background(Theme.accent, in: Circle())
             }
@@ -327,7 +327,7 @@ struct InputBar: View {
             } label: {
                 Image(systemName: speech.isRecording ? "waveform" : "mic")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(speech.isRecording ? .white : Theme.ink)
+                    .foregroundStyle(speech.isRecording ? Theme.onAccent : Theme.ink)
                     .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
                     .frame(width: 34, height: 34)
                     .background(

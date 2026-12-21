@@ -113,7 +113,7 @@ struct MCPSettingsView: View {
                 } label: {
                     Label("新建 MCP", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Theme.onAccent)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .background(Theme.accent, in: Capsule())
