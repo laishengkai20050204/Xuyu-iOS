@@ -93,28 +93,32 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            // 常驻工作台入口（完整权限账号展示「我的工件 | 云浏览器」双列极简液态玻璃入口）
+            // 常驻工作台入口（完整权限账号展示「我的工件 | 云浏览器」双列等宽极简液态玻璃入口）
             HStack(spacing: 8) {
                 Button {
                     Haptics.tap()
                     onOpenAccountArtifacts()
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 0) {
                         Image(systemName: "square.stack.3d.up.fill")
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(Theme.accent)
                         Text("我的工件")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
-                        Spacer(minLength: 0)
+                            .minimumScaleFactor(0.85)
+                            .layoutPriority(1)
+                            .padding(.leading, 5)
+                        Spacer(minLength: 4)
                         if !store.accountArtifacts.isEmpty {
                             Text("\(store.accountArtifacts.count)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
                                 .background(Theme.accentSoft, in: Capsule())
+                                .fixedSize()
                         }
                         if settings.currentUser?.isFullTools != true {
                             Image(systemName: "chevron.right")
@@ -122,8 +126,9 @@ struct HistoryDrawer: View {
                                 .foregroundStyle(Theme.tertiaryInk)
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
                     .liquidGlassCard(cornerRadius: 15)
                     .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                 }
@@ -134,18 +139,22 @@ struct HistoryDrawer: View {
                         Haptics.tap()
                         onOpenCloudBrowser()
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 0) {
                             Image(systemName: "globe")
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(Theme.accent)
                             Text("云浏览器")
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(Theme.ink)
                                 .lineLimit(1)
-                            Spacer(minLength: 0)
+                                .minimumScaleFactor(0.85)
+                                .layoutPriority(1)
+                                .padding(.leading, 5)
+                            Spacer(minLength: 4)
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
                         .liquidGlassCard(cornerRadius: 15)
                         .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     }

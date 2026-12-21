@@ -299,7 +299,7 @@ struct HTMLPreviewSheet: View {
                                 Haptics.selection()
                                 onChat(acc)
                             } label: {
-                                Image(systemName: "bubble.left.and.sparkles")
+                                Image(systemName: "plus.bubble")
                             }
                             .accessibilityLabel("带入对话或升级")
                         }

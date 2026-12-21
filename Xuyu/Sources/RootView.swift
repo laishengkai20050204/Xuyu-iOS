@@ -7,6 +7,12 @@ struct RootView: View {
         case rightSide
     }
 
+    private enum DrawerDragAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
     @Environment(\.scenePhase) private var scenePhase
@@ -19,6 +25,8 @@ struct RootView: View {
     @State private var showAccountArtifacts = false
     @State private var showCloudBrowser = false
     @State private var dragTranslation: CGFloat = 0
+    @State private var dragAxis: DrawerDragAxis = .undecided
+    @State private var dragStartXOffset: CGFloat = 0
     @State private var crossedThreshold = false
     @State private var drafts: [String: String] = [:]
     @State private var quotes: [String: String] = [:]
@@ -118,6 +126,7 @@ struct RootView: View {
                 .frame(width: leftWidth)
                 .offset(x: clampedOffset - leftWidth)
                 .allowsHitTesting(leftProgress > 0.01)
+                .opacity(leftProgress > 0.001 ? 1 : 0)
 
                 // 右侧滑出临时对话 / 本对话目录抽屉（与主对话画布对称 1:1 联滑）
                 SideChatDrawer(
@@ -163,17 +172,36 @@ struct RootView: View {
                     onNewChat: { startFreshChat() }
                 )
                 .offset(x: clampedOffset)
-                .shadow(color: .black.opacity(0.14 * anyProgress), radius: 16, x: clampedOffset >= 0 ? -4 : 4)
                 .allowsHitTesting(panel == .none)
 
-                // 任意侧边抽屉展开时覆盖在主对话上的轻暗遮罩（随会话联滑，轻点即收回）
-                if anyProgress > 0.001 {
-                    Color.black
-                        .opacity(0.24 * anyProgress)
-                        .ignoresSafeArea()
-                        .offset(x: clampedOffset)
-                        .onTapGesture { setPanel(.none) }
-                }
+                // 轻量化方向渐变边缘阴影（避免对整个 NavigationStack + 液态玻璃逐帧离屏渲染 shadow）
+                LinearGradient(
+                    colors: [.clear, Color.black.opacity(0.12 * leftProgress)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 18)
+                .ignoresSafeArea()
+                .offset(x: clampedOffset - 18)
+                .allowsHitTesting(false)
+
+                LinearGradient(
+                    colors: [Color.black.opacity(0.12 * rightProgress), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 18)
+                .ignoresSafeArea()
+                .offset(x: geo.size.width + clampedOffset)
+                .allowsHitTesting(false)
+
+                // 常驻轻暗遮罩（不随进度增删视图，拖拽过程零掉帧）
+                Color.black
+                    .opacity(0.24 * anyProgress)
+                    .ignoresSafeArea()
+                    .offset(x: clampedOffset)
+                    .allowsHitTesting(anyProgress > 0.01)
+                    .onTapGesture { setPanel(.none) }
             }
             .simultaneousGesture(
                 drawerGesture(
@@ -324,8 +352,10 @@ struct RootView: View {
                 await store.refreshAccountArtifacts()
             }
         }
+        dragAxis = .undecided
+        dragStartXOffset = 0
         crossedThreshold = false
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+        withAnimation(.spring(duration: 0.28, bounce: 0.0)) {
             panel = target
             dragTranslation = 0
         }
@@ -368,83 +398,100 @@ struct RootView: View {
         screenWidth: CGFloat,
         screenHeight: CGFloat
     ) -> some Gesture {
-        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.45 else { return }
+
+                if dragAxis == .undecided {
+                    guard abs(dx) >= 6 || abs(dy) >= 6 else { return }
+                    let isHorizontal = abs(dx) > abs(dy) * 1.25
+                    let isValidDirection: Bool = {
+                        switch panel {
+                        case .none:
+                            guard value.startLocation.y < screenHeight - 115 else { return false }
+                            if value.startLocation.x < 48, dx > 0 { return true }
+                            if value.startLocation.x > screenWidth - 48, dx < 0 { return true }
+                            return false
+                        case .leftHistory:
+                            return dx < 0 && value.startLocation.x >= leftWidth - 28
+                        case .rightSide:
+                            let peekRight = screenWidth - rightWidth + 28
+                            return dx > 0 && value.startLocation.x <= peekRight
+                        }
+                    }()
+
+                    if isHorizontal && isValidDirection {
+                        dragAxis = .horizontal
+                        dragStartXOffset = dx
+                        if inputFocused { inputFocused = false }
+                        if panel == .rightSide && sideInputFocused { sideInputFocused = false }
+                    } else {
+                        dragAxis = .vertical
+                        return
+                    }
+                }
+
+                guard dragAxis == .horizontal else { return }
+                let effectiveDX = dx - dragStartXOffset
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    dragTranslation = effectiveDX
+                }
 
                 switch panel {
                 case .none:
-                    guard value.startLocation.y < screenHeight - 115 else { return }
-                    if value.startLocation.x < 36, dx > 0 {
-                        // 左边缘向右滑：1:1 拖出历史抽屉
-                        if inputFocused { inputFocused = false }
-                        dragTranslation = dx
-                        if dx > leftWidth * 0.26 && !crossedThreshold {
-                            crossedThreshold = true
-                            Haptics.selection()
-                        }
-                    } else if value.startLocation.x > screenWidth - 36, dx < 0 {
-                        // 右边缘向左滑：1:1 拖出右侧临时对话抽屉
-                        if inputFocused { inputFocused = false }
-                        dragTranslation = dx
-                        if -dx > rightWidth * 0.24 && !crossedThreshold {
-                            crossedThreshold = true
-                            Haptics.selection()
-                        }
-                    }
-
-                case .leftHistory:
-                    // 展开时只在右侧露出的会话区响应左滑收回，把抽屉内左滑留给列表行删除/重命名
-                    guard dx < 0, value.startLocation.x >= leftWidth - 24 else { return }
-                    dragTranslation = dx
-                    if dx < -leftWidth * 0.24 && !crossedThreshold {
+                    if value.startLocation.x < 48, effectiveDX > leftWidth * 0.26 && !crossedThreshold {
+                        crossedThreshold = true
+                        Haptics.selection()
+                    } else if value.startLocation.x > screenWidth - 48, -effectiveDX > rightWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
-
+                case .leftHistory:
+                    if effectiveDX < -leftWidth * 0.24 && !crossedThreshold {
+                        crossedThreshold = true
+                        Haptics.selection()
+                    }
                 case .rightSide:
-                    // 展开时只在左侧露出的会话边缘响应右滑收回，不干扰右侧抽屉内的划词与滚动
-                    let peekRight = screenWidth - rightWidth + 24
-                    guard dx > 0, value.startLocation.x <= peekRight else { return }
-                    if sideInputFocused { sideInputFocused = false }
-                    dragTranslation = dx
-                    if dx > rightWidth * 0.24 && !crossedThreshold {
+                    if effectiveDX > rightWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
                 }
             }
             .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                let velocity = value.predictedEndTranslation.width
-                let horizontal = abs(dx) > abs(dy) * 1.2
+                let wasHorizontal = (dragAxis == .horizontal)
+                let effectiveDX = value.translation.width - dragStartXOffset
+                let predicted = value.predictedEndTranslation.width - dragStartXOffset
+                dragAxis = .undecided
+                dragStartXOffset = 0
+                guard wasHorizontal else { return }
 
                 switch panel {
                 case .none:
                     let inVerticalZone = value.startLocation.y < screenHeight - 115
-                    if horizontal && inVerticalZone && value.startLocation.x < 36 && (dx > leftWidth * 0.26 || velocity > 220) {
+                    if inVerticalZone && value.startLocation.x < 48 && (effectiveDX > leftWidth * 0.26 || predicted > 220) {
                         setPanel(.leftHistory)
-                    } else if horizontal && inVerticalZone && value.startLocation.x > screenWidth - 36 && (dx < -rightWidth * 0.24 || velocity < -220) {
+                    } else if inVerticalZone && value.startLocation.x > screenWidth - 48 && (effectiveDX < -rightWidth * 0.24 || predicted < -220) {
                         setPanel(.rightSide)
                     } else {
                         setPanel(.none)
                     }
 
                 case .leftHistory:
-                    let onChatPeek = value.startLocation.x >= leftWidth - 24
-                    if horizontal && onChatPeek && (dx < -leftWidth * 0.24 || velocity < -220) {
+                    let onChatPeek = value.startLocation.x >= leftWidth - 28
+                    if onChatPeek && (effectiveDX < -leftWidth * 0.24 || predicted < -220) {
                         setPanel(.none)
                     } else {
                         setPanel(.leftHistory)
                     }
 
                 case .rightSide:
-                    let peekRight = screenWidth - rightWidth + 24
+                    let peekRight = screenWidth - rightWidth + 28
                     let onChatPeek = value.startLocation.x <= peekRight
-                    if horizontal && onChatPeek && (dx > rightWidth * 0.24 || velocity > 220) {
+                    if onChatPeek && (effectiveDX > rightWidth * 0.24 || predicted > 220) {
                         setPanel(.none)
                     } else {
                         setPanel(.rightSide)

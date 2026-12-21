@@ -257,69 +257,75 @@ struct AccountArtifactsScreen: View {
     }
 
     private func artifactRow(_ item: AccountArtifact) -> some View {
-        Button {
-            openArtifact(item)
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Theme.accentSoft)
-                        .frame(width: 42, height: 42)
-                    Image(systemName: item.iconName)
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(item.title)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                        if item.contentRev > 1 {
-                            Text("v\(item.contentRev)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Theme.accentSoft, in: Capsule())
-                        }
-                    }
-                    Text(item.description.isEmpty ? "\(item.kindLabel) · \(relativeTime(item.updatedAt))" : item.description)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.secondaryInk)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                if loadingID == item.id {
-                    ProgressView().controlSize(.small).tint(Theme.accent)
-                } else {
-                    Button {
-                        Haptics.selection()
-                        dismiss()
-                        onChatWithArtifact(item)
-                    } label: {
-                        Image(systemName: "bubble.left.and.sparkles")
-                            .font(.system(size: 14, weight: .medium))
+        HStack(spacing: 10) {
+            Button {
+                openArtifact(item)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Theme.accentSoft)
+                            .frame(width: 42, height: 42)
+                        Image(systemName: item.iconName)
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(Theme.accent)
-                            .frame(width: 32, height: 32)
-                            .background(Theme.accentSoft, in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("带入对话或升级")
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            if item.contentRev > 1 {
+                                Text("v\(item.contentRev)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(Theme.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Theme.accentSoft, in: Capsule())
+                            }
+                        }
+                        Text(item.description.isEmpty ? "\(item.kindLabel) · \(relativeTime(item.updatedAt))" : item.description)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.secondaryInk)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
-            .padding(12)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Theme.hairline, lineWidth: 0.8)
+            .buttonStyle(.plain)
+
+            if loadingID == item.id {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.accent)
+                    .frame(width: 34, height: 34)
+            } else {
+                Button {
+                    Haptics.selection()
+                    dismiss()
+                    onChatWithArtifact(item)
+                } label: {
+                    Image(systemName: "plus.bubble")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 34, height: 34)
+                        .background(Theme.accentSoft, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("添加到对话")
             }
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(PressableStyle(scale: 0.985))
+        .padding(12)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .contextMenu {
             Button {
                 openArtifact(item)
@@ -327,7 +333,7 @@ struct AccountArtifactsScreen: View {
             Button {
                 dismiss()
                 onChatWithArtifact(item)
-            } label: { Label("带入对话 / 找 AI 升级", systemImage: "bubble.left.and.sparkles") }
+            } label: { Label("带入对话 / 找 AI 升级", systemImage: "plus.bubble") }
             Button {
                 renameDraft = item.title
                 descDraft = item.description
@@ -402,7 +408,7 @@ private struct AccountCardDetailSheet: View {
                         Haptics.selection()
                         onChat(liveArtifact)
                     } label: {
-                        Label("找 AI 聊", systemImage: "bubble.left.and.sparkles")
+                        Label("找 AI 聊", systemImage: "plus.bubble")
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
