@@ -46,6 +46,8 @@ import threading
 import time
 import traceback
 import unicodedata
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -247,6 +249,93 @@ def _loads_json(raw, default):
         return json.loads(raw)
     except ValueError:
         return default
+
+
+BARK_ICON_URL = os.getenv("XUYU_ICON_URL", "https://rakazo.laiapi.cn:8443/xuyu/icon.png")
+
+
+def normalize_bark_url(raw: str) -> str:
+    """从用户输入（纯链接、带示例 title/body 的 Bark URL 或整段 curl 命令）中提取干净的 Bark 推送基地址。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"https?://[^\s'\"]+", s)
+    if m:
+        s = m.group(0)
+    elif not s.lower().startswith(("http://", "https://")):
+        s = "https://" + s
+    p = urlsplit(s)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return ""
+    segs = [seg for seg in p.path.split("/") if seg]
+    if not segs:
+        return ""
+    return f"{p.scheme}://{p.netloc}/{segs[0]}"
+
+
+def _clean_push_preview(text: str, limit: int = 140) -> str:
+    s = strip_hidden(text or "")
+    s = re.sub(r"```[\s\S]*?```", " [代码块] ", s)
+    s = re.sub(r"[#*`>~_\[\]]+", "", s)
+    s = " ".join(s.split())
+    if len(s) > limit:
+        return s[:limit] + "…"
+    return s
+
+
+def send_bark_push(
+    bark_url: str,
+    title: str,
+    body: str,
+    group: str = "絮语",
+    url_link: str = "",
+    icon: str = "",
+) -> tuple[bool, str]:
+    endpoint = normalize_bark_url(bark_url)
+    if not endpoint:
+        return False, "Bark 推送地址格式无效。"
+    payload: dict[str, object] = {
+        "title": (title or "絮语").strip()[:80],
+        "body": (body or "任务已完成").strip()[:260],
+        "group": (group or "絮语").strip()[:40],
+    }
+    ic = (icon or BARK_ICON_URL).strip()
+    if ic:
+        payload["icon"] = ic
+    if url_link:
+        payload["url"] = url_link
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "xuyu-backend/2.7",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", "ignore")
+            code = getattr(resp, "status", 200)
+            if 200 <= code < 300:
+                try:
+                    obj = json.loads(raw) if raw else {}
+                    if isinstance(obj, dict) and obj.get("code") not in (None, 200):
+                        return False, str(obj.get("message") or f"Bark 返回错误码 {obj.get('code')}")
+                except ValueError:
+                    pass
+                return True, "ok"
+            return False, f"Bark HTTP {code}"
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "ignore")[:120]
+        except Exception:
+            pass
+        return False, f"Bark HTTP {e.code} {detail}".strip()
+    except Exception as e:
+        return False, f"推送失败：{type(e).__name__}: {e}"
 
 
 def file_dto(row: dict, art_row: dict | None = None) -> dict:
@@ -631,6 +720,8 @@ class UserStore:
             created_at REAL NOT NULL, updated_at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conv_id, updated_at);
         CREATE INDEX IF NOT EXISTS idx_artifacts_msg ON artifacts(msg_id);
+        CREATE TABLE IF NOT EXISTS user_prefs(
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL);
         """)
 
         run_cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
@@ -685,6 +776,137 @@ class UserStore:
     def x(self, sql, args=()):
         with self.lock:
             self.db.execute(sql, args)
+
+    # ---- 用户级通知偏好（Bark 后台推送，按账号严格隔离） ----
+
+    def _get_pref(self, key: str, default: str = "") -> str:
+        row = self.q1("SELECT value FROM user_prefs WHERE key=?", (key,))
+        return row["value"] if row else default
+
+    def _set_pref(self, key: str, value: str):
+        self.x(
+            "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES(?,?,?)",
+            (key, str(value), time.time()),
+        )
+
+    def get_notification_settings(self) -> dict:
+        bark_url = self._get_pref("bark_url", "")
+        bark_enabled = self._get_pref("bark_enabled", "0") == "1"
+        bark_group = self._get_pref("bark_group", "絮语") or "絮语"
+        try:
+            min_sec = max(0, min(int(self._get_pref("bark_min_seconds", "0")), 600))
+        except ValueError:
+            min_sec = 0
+        return {
+            "bark_enabled": bark_enabled,
+            "bark_url": bark_url,
+            "bark_group": bark_group,
+            "bark_min_seconds": min_sec,
+        }
+
+    def update_notification_settings(self, body: dict) -> tuple[int, dict]:
+        cur = self.get_notification_settings()
+        bark_url = cur["bark_url"]
+        if "bark_url" in body:
+            raw_url = str(body.get("bark_url") or "").strip()
+            if raw_url:
+                norm = normalize_bark_url(raw_url)
+                if not norm:
+                    return 400, {"error": {"message": "Bark 推送地址格式无效，请粘贴如 https://api.day.app/你的Key 的链接。"}}
+                bark_url = norm
+            else:
+                bark_url = ""
+        bark_enabled = bool(body.get("bark_enabled")) if "bark_enabled" in body else cur["bark_enabled"]
+        if bark_enabled and not bark_url:
+            return 400, {"error": {"message": "请先填写 Bark 推送地址后再开启推送。"}}
+        bark_group = cur["bark_group"]
+        if "bark_group" in body:
+            bark_group = str(body.get("bark_group") or "").strip()[:40] or "絮语"
+        min_sec = cur["bark_min_seconds"]
+        if "bark_min_seconds" in body:
+            try:
+                min_sec = max(0, min(int(body.get("bark_min_seconds") or 0), 600))
+            except (TypeError, ValueError):
+                return 400, {"error": {"message": "触发耗时阈值必须是整数秒。"}}
+
+        self._set_pref("bark_url", bark_url)
+        self._set_pref("bark_enabled", "1" if bark_enabled else "0")
+        self._set_pref("bark_group", bark_group)
+        self._set_pref("bark_min_seconds", str(min_sec))
+        return 200, {"notifications": self.get_notification_settings()}
+
+    def test_notification(self, override_url: str = "", override_group: str = "") -> tuple[int, dict]:
+        cfg = self.get_notification_settings()
+        target_url = normalize_bark_url(override_url) if override_url.strip() else cfg["bark_url"]
+        if not target_url:
+            return 400, {"error": {"message": "还没填写有效的 Bark 推送地址。"}}
+        group = (override_group or "").strip()[:40] or cfg["bark_group"] or "絮语"
+        ok, msg = send_bark_push(
+            target_url,
+            title="絮语 · Bark 推送已连通",
+            body="以后切后台或锁屏等长任务完成时，这里会第一时间提醒你，点通知可直接回到对应对话。",
+            group=group,
+            url_link="xuyu://open",
+        )
+        if not ok:
+            return 502, {"error": {"message": msg}}
+        return 200, {"ok": True, "bark_url": target_url}
+
+    def _dispatch_bark_for_run(
+        self,
+        conv_id: str,
+        status: str,
+        content: str,
+        artifacts: list[dict],
+        cards: list[dict],
+        error: str | None,
+        elapsed: float,
+    ):
+        if status not in ("done", "error"):
+            return
+        cfg = self.get_notification_settings()
+        if not cfg["bark_enabled"] or not cfg["bark_url"]:
+            return
+        if elapsed < cfg["bark_min_seconds"]:
+            return
+        conv = self.q1("SELECT title FROM conversations WHERE id=?", (conv_id,))
+        conv_title = (conv["title"] if conv and conv.get("title") else "新对话").strip()[:36]
+
+        open_form = next(
+            (c for c in (cards or []) if isinstance(c, dict) and c.get("type") == "form" and c.get("status") != "submitted"),
+            None,
+        )
+        if status == "error":
+            push_title = f"絮语 · 回复出错（{conv_title}）"
+            push_body = _clean_push_preview(error or "任务执行中断，点击回到絮语查看详情。", limit=140)
+        elif open_form:
+            push_title = f"絮语 · 等待你确认（{conv_title}）"
+            ftitle = str(open_form.get("title") or "提问表单")
+            push_body = f"「{ftitle}」已弹出，点击直接选择并继续。"
+        else:
+            push_title = f"絮语 · {conv_title}"
+            preview = _clean_push_preview(content, limit=140)
+            if preview:
+                push_body = preview
+            elif artifacts:
+                first_t = artifacts[0].get("title") or artifacts[0].get("name") or "新产物"
+                push_body = f"已生成「{first_t}」，点击回到絮语查看。"
+            elif cards:
+                first_c = cards[0].get("title") or "新卡片"
+                push_body = f"已生成「{first_c}」，点击查看。"
+            else:
+                push_body = "回复已完成，点击查看。"
+
+        url_link = f"xuyu://chat/{conv_id}"
+        bark_url = cfg["bark_url"]
+        bark_group = cfg["bark_group"]
+
+        def _worker():
+            ok, msg = send_bark_push(bark_url, push_title, push_body, group=bark_group, url_link=url_link)
+            if not ok:
+                log(f"[bark] user={self.user_id} conv={conv_id} 推送失败：{msg}")
+
+        threading.Thread(target=_worker, daemon=True, name="bark-push").start()
 
     def resolve_file_path(self, rel_path: str) -> str:
         rel = (rel_path or "").lstrip("/")
@@ -1287,6 +1509,7 @@ class UserStore:
 
     def sync_run(self, run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
         next_conv_to_start: str | None = None
+        bark_payload: tuple | None = None
         with self.lock:
             meta = self.live_runs.get(run_id)
             if not meta:
@@ -1298,7 +1521,7 @@ class UserStore:
                 self.live_runs.pop(run_id, None)
                 return None, []
 
-            run_row = self.q1("SELECT id, conv_id, asst_msg_id FROM runs WHERE id=?", (run_id,))
+            run_row = self.q1("SELECT id, conv_id, asst_msg_id, started_at, created_at FROM runs WHERE id=?", (run_id,))
             if not run_row:
                 self.live_runs.pop(run_id, None)
                 engine.release(task_id)
@@ -1411,7 +1634,23 @@ class UserStore:
                 self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, meta["conv_id"]))
                 engine.release(task_id)
                 next_conv_to_start = meta["conv_id"]
+                t0 = snap.started_at or run_row.get("started_at") or run_row.get("created_at") or now
+                elapsed = max(0.0, float(now) - float(t0))
+                bark_payload = (
+                    meta["conv_id"],
+                    snap.status,
+                    content,
+                    list(artifacts_copy),
+                    [dict(c) for c in (snap.cards or [])],
+                    snap.error,
+                    elapsed,
+                )
 
+        if bark_payload is not None:
+            try:
+                self._dispatch_bark_for_run(*bark_payload)
+            except Exception:
+                log(traceback.format_exc())
         if next_conv_to_start:
             LOOP.call_soon_threadsafe(self.start_next, next_conv_to_start)
         return snap, artifacts_copy
@@ -2189,6 +2428,9 @@ PUBLIC_ROUTES = [
 ]
 ROUTES = [
     ("GET", re.compile(r"^/v2/me$"), "me"),
+    ("GET", re.compile(r"^/v2/notifications$"), "get_notifications"),
+    ("PATCH", re.compile(r"^/v2/notifications$"), "update_notifications"),
+    ("POST", re.compile(r"^/v2/notifications/test$"), "test_notification"),
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
@@ -2334,6 +2576,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_me(self, query):
         self._send(200, {"user": self.user.public_dict()})
+
+    def r_get_notifications(self, query):
+        self._send(200, {"notifications": self.store.get_notification_settings()})
+
+    def r_update_notifications(self, query):
+        code, resp = self.store.update_notification_settings(self._body())
+        self._send(code, resp)
+
+    def r_test_notification(self, query):
+        body = self._body()
+        code, resp = self.store.test_notification(
+            override_url=str(body.get("bark_url") or ""),
+            override_group=str(body.get("bark_group") or ""),
+        )
+        self._send(code, resp)
 
     def r_models(self, query):
         out = []

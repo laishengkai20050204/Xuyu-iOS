@@ -202,6 +202,36 @@ private struct MeResponseDTO: Decodable {
     let user: UserProfile
 }
 
+struct NotificationSettings: Codable, Equatable {
+    var barkEnabled: Bool
+    var barkURL: String
+    var barkGroup: String
+    var barkMinSeconds: Int
+
+    enum CodingKeys: String, CodingKey {
+        case barkEnabled = "bark_enabled"
+        case barkURL = "bark_url"
+        case barkGroup = "bark_group"
+        case barkMinSeconds = "bark_min_seconds"
+    }
+
+    static let empty = NotificationSettings(barkEnabled: false, barkURL: "", barkGroup: "絮语", barkMinSeconds: 0)
+}
+
+private struct NotificationRespDTO: Decodable {
+    let notifications: NotificationSettings
+}
+
+private struct NotificationTestBody: Encodable {
+    let bark_url: String
+    let bark_group: String
+}
+
+private struct NotificationTestRespDTO: Decodable {
+    let ok: Bool
+    let bark_url: String?
+}
+
 extension Conversation {
     fileprivate mutating func apply(_ d: ConversationDTO) {
         if let t = d.title, !t.isEmpty { title = t }
@@ -301,6 +331,20 @@ enum BackendAPI {
 
     static func me(config: APIConfig) async throws -> UserProfile {
         try await call("GET", "/me", config: config, as: MeResponseDTO.self).user
+    }
+
+    static func getNotifications(config: APIConfig) async throws -> NotificationSettings {
+        try await call("GET", "/notifications", config: config, as: NotificationRespDTO.self).notifications
+    }
+
+    static func updateNotifications(_ settings: NotificationSettings, config: APIConfig) async throws -> NotificationSettings {
+        let body = try JSONEncoder().encode(settings)
+        return try await call("PATCH", "/notifications", config: config, body: body, as: NotificationRespDTO.self).notifications
+    }
+
+    static func testNotification(barkURL: String, barkGroup: String, config: APIConfig) async throws -> String? {
+        let body = try JSONEncoder().encode(NotificationTestBody(bark_url: barkURL, bark_group: barkGroup))
+        return try await call("POST", "/notifications/test", config: config, body: body, as: NotificationTestRespDTO.self).bark_url
     }
 
     static func changePassword(oldPassword: String, newPassword: String, rotateToken: Bool, config: APIConfig) async throws -> (token: String, user: UserProfile) {

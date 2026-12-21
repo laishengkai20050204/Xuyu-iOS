@@ -142,6 +142,29 @@ struct RootView: View {
                 store.setActive(false)
             }
         }
+        .onOpenURL { url in
+            handleDeepLink(url)
+        }
+    }
+
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "xuyu" else { return }
+        let host = (url.host ?? "").lowercased()
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if host == "chat", let convID = parts.first, !convID.isEmpty {
+            showSettings = false
+            showAccountArtifacts = false
+            setDrawer(false)
+            store.select(convID)
+            Task {
+                await store.refreshList()
+                await store.reload(convID)
+            }
+        } else if host == "artifacts" {
+            showSettings = false
+            setDrawer(false)
+            showAccountArtifacts = true
+        }
     }
 
     private func setDrawer(_ open: Bool) {

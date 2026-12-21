@@ -13,6 +13,12 @@ struct SettingsScreen: View {
     @State private var showPasswordSheet = false
     @State private var confirmSignOut = false
 
+    @State private var notif = NotificationSettings.empty
+    @State private var notifLoaded = false
+    @State private var notifSaving = false
+    @State private var notifTesting = false
+    @State private var notifNote: (ok: Bool, text: String)?
+
     var body: some View {
         @Bindable var settings = settings
         NavigationStack {
@@ -170,6 +176,89 @@ struct SettingsScreen: View {
                     Text("温度越低回答越稳定，越高越发散。")
                 }
 
+                // Bark 后台完成通知
+                Section {
+                    Toggle(isOn: $notif.barkEnabled) {
+                        Label("任务完成推送（Bark）", systemImage: "bell.badge")
+                    }
+                    .tint(Theme.accent)
+                    .disabled(notifSaving)
+                    .onChange(of: notif.barkEnabled) { _, enabled in
+                        guard notifLoaded else { return }
+                        if !enabled {
+                            Task { await saveNotifications(silent: true) }
+                        } else if !notif.barkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Task { await saveNotifications(silent: false) }
+                        }
+                    }
+                    .listRowBackground(Theme.surface)
+
+                    TextField("Bark 地址（可粘贴整段 curl 或链接）", text: $notif.barkURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote)
+                        .listRowBackground(Theme.surface)
+
+                    HStack {
+                        Text("通知分组")
+                        Spacer()
+                        TextField("絮语", text: $notif.barkGroup)
+                            .multilineTextAlignment(.trailing)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .frame(maxWidth: 160)
+                    }
+                    .listRowBackground(Theme.surface)
+
+                    Picker("触发时机", selection: $notif.barkMinSeconds) {
+                        Text("每次回复完成都推").tag(0)
+                        Text("耗时超过 5 秒").tag(5)
+                        Text("耗时超过 15 秒").tag(15)
+                        Text("耗时超过 30 秒").tag(30)
+                        Text("耗时超过 60 秒").tag(60)
+                    }
+                    .listRowBackground(Theme.surface)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await saveNotifications(silent: false) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if notifSaving { ProgressView().controlSize(.small).tint(Theme.accent) }
+                                Text("保存通知配置")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .disabled(notifSaving || !settings.config.hasAccessCode)
+
+                        Divider().frame(height: 18)
+
+                        Button {
+                            Task { await sendTestBark() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if notifTesting { ProgressView().controlSize(.small).tint(Theme.accent) }
+                                Text("发测试推送")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .disabled(notifTesting || notif.barkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !settings.config.hasAccessCode)
+                    }
+                    .buttonStyle(.borderless)
+                    .listRowBackground(Theme.surface)
+
+                    if let notifNote {
+                        Label(notifNote.text, systemImage: notifNote.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(notifNote.ok ? .green : .red)
+                            .listRowBackground(Theme.surface)
+                    }
+                } header: {
+                    Text("消息通知")
+                } footer: {
+                    Text("每个账号独立配置。后台跑深度任务完成后自动经 Bark 推送提醒，点通知可直接跳回对应对话。")
+                }
+
                 // 高级与版本
                 Section {
                     DisclosureGroup("高级") {
@@ -228,7 +317,10 @@ struct SettingsScreen: View {
             .scrollDismissesKeyboard(.interactively)
             .onAppear {
                 codeDraft = settings.apiKey
-                Task { _ = try? await settings.refreshProfile() }
+                Task {
+                    _ = try? await settings.refreshProfile()
+                    await loadNotifications()
+                }
             }
             .sheet(isPresented: $showPasswordSheet) {
                 ChangePasswordSheet()
@@ -293,6 +385,51 @@ struct SettingsScreen: View {
             note = (true, String(format: "已连接（%.1f 秒）· 账号「%@」，共 %d 个模型", secs, user.displayName, list.count))
         } catch {
             note = (false, "连接失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func loadNotifications() async {
+        guard !Demo.isOn, settings.config.hasAccessCode else { return }
+        if let res = try? await BackendAPI.getNotifications(config: settings.config) {
+            notif = res
+            notifLoaded = true
+        }
+    }
+
+    private func saveNotifications(silent: Bool) async {
+        guard !Demo.isOn, settings.config.hasAccessCode else { return }
+        notifSaving = true
+        defer { notifSaving = false }
+        do {
+            let saved = try await BackendAPI.updateNotifications(notif, config: settings.config)
+            notif = saved
+            notifLoaded = true
+            if !silent {
+                Haptics.success()
+                notifNote = (true, saved.barkEnabled ? "已保存并开启 Bark 推送" : "已保存（当前已关闭推送）")
+            }
+        } catch {
+            notifNote = (false, error.localizedDescription)
+        }
+    }
+
+    private func sendTestBark() async {
+        guard !Demo.isOn, settings.config.hasAccessCode else { return }
+        notifTesting = true
+        defer { notifTesting = false }
+        do {
+            let cleanURL = try await BackendAPI.testNotification(
+                barkURL: notif.barkURL,
+                barkGroup: notif.barkGroup,
+                config: settings.config
+            )
+            if let cleanURL, !cleanURL.isEmpty {
+                notif.barkURL = cleanURL
+            }
+            Haptics.success()
+            notifNote = (true, "测试推送已发出，请查看手机通知栏")
+        } catch {
+            notifNote = (false, error.localizedDescription)
         }
     }
 }
