@@ -44,17 +44,10 @@ struct ChatScreen: View {
                     ScrollView {
                         if messages.isEmpty {
                             EmptyState(configured: settings.isConfigured,
-                                       openSettings: openSettings,
-                                       pick: { prompt in
-                                           guard !store.isBusy else { return }
-                                           Haptics.send()
-                                           inputFocused.wrappedValue = false
-                                           withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                                               store.send(prompt, config: settings.config)
-                                           }
-                                       })
+                                       openSettings: openSettings)
                                 .frame(maxWidth: .infinity)
-                                .padding(.top, 52)
+                                .containerRelativeFrame(.vertical, alignment: .center)
+                                .offset(y: -24)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     if inputFocused.wrappedValue {
@@ -347,25 +340,6 @@ struct ChatScreen: View {
 struct EmptyState: View {
     let configured: Bool
     let openSettings: () -> Void
-    let pick: (String) -> Void
-
-    private struct Starter: Identifiable {
-        let id = UUID()
-        let icon: String
-        let title: String
-        let prompt: String
-    }
-
-    private let starters: [Starter] = [
-        Starter(icon: "doc.text.magnifyingglass", title: "分析一份文件",
-                prompt: "我想发给你一份文件帮你分析，告诉我你想怎么处理就行。"),
-        Starter(icon: "chart.bar", title: "画图或导出表格",
-                prompt: "帮我整理一组数据，生成图表和表格文件，先问我数据源是什么。"),
-        Starter(icon: "pencil.and.scribble", title: "润色一段文字",
-                prompt: "帮我润色一段文字，让它更通顺自然。我接下来把文字发给你。"),
-        Starter(icon: "lightbulb", title: "讲清楚一个概念",
-                prompt: "用通俗的话给我讲清楚一个概念，先问我想了解哪个。")
-    ]
 
     private var greeting: String {
         let h = Calendar.current.component(.hour, from: Date())
@@ -379,12 +353,12 @@ struct EmptyState: View {
     }
 
     var body: some View {
-        VStack(spacing: 20) {
-            Mascot(size: 46)
+        VStack(spacing: 18) {
+            Mascot(size: 54)
                 .appearIn(delay: 0.0, offset: 6)
 
             Text(greeting)
-                .font(.system(size: 30, weight: .regular, design: .serif))
+                .font(.system(size: 28, weight: .regular, design: .serif))
                 .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.center)
                 .appearIn(delay: 0.05)
@@ -399,40 +373,9 @@ struct EmptyState: View {
                 }
                 .liquidGlassButton(prominent: true, circle: false)
                 .appearIn(delay: 0.12)
-            } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                          spacing: 10) {
-                    ForEach(Array(starters.enumerated()), id: \.element.title) { index, s in
-                        Button { pick(s.prompt) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: s.icon)
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(Theme.accent)
-                                    .frame(width: 20)
-                                Text(s.title)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .strokeBorder(Theme.hairline, lineWidth: 0.8)
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                        }
-                        .buttonStyle(PressableStyle(scale: 0.97))
-                        .appearIn(delay: 0.10 + Double(index) * 0.035)
-                    }
-                }
-                .padding(.top, 8)
             }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 24)
     }
 }
 

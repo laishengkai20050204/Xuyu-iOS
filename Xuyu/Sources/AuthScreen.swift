@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 暖纸陶土橘星芒风格账号登录与邀请码注册页：
+/// 深海靛青极简几何 L 风格账号登录与邀请码注册页：
 /// 默认普通账号密码登录，支持切换邀请码注册，底部折叠保留备用访问码与服务器地址设置。
 struct AuthScreen: View {
     enum Mode: String, CaseIterable, Identifiable {

@@ -290,7 +290,7 @@ struct AssistantBody: View {
     }
 }
 
-/// 底部轻量运行状态行：尚无步骤时呈柔和卡片，已有步骤时收束为极简星芒状态行
+/// 底部轻量运行状态行：尚无步骤时呈柔和卡片，已有步骤时收束为极简 L 徽标状态行
 struct LiveStatusBar: View {
     let label: String
     let stepCount: Int
