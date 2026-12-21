@@ -58,8 +58,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents, is_openai_model
-from engines._common import safe_urlopen, upstream_models, validate_url_target
+from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
+from engines._common import safe_urlopen, validate_url_target
 
 # 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)
@@ -929,6 +929,16 @@ class UserStore:
                 self.db.execute(f"ALTER TABLE artifacts ADD COLUMN {col} {typ}")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(scope, updated_at DESC)")
 
+        conv_cols = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
+        for col, typ in (
+            ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+            ("parent_conv_id", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in conv_cols:
+                self.db.execute(f"ALTER TABLE conversations ADD COLUMN {col} {typ}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_ephemeral ON conversations(ephemeral, updated_at DESC)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_conv_id)")
+
         msg_cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
         for col, typ in (
             ("attachments_json", "TEXT DEFAULT '[]'"),
@@ -1055,7 +1065,9 @@ class UserStore:
             return
         if elapsed < cfg["bark_min_seconds"]:
             return
-        conv = self.q1("SELECT title FROM conversations WHERE id=?", (conv_id,))
+        conv = self.q1("SELECT title, COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?", (conv_id,))
+        if conv and int(conv.get("ephemeral") or 0):
+            return
         conv_title = (conv["title"] if conv and conv.get("title") else "新对话").strip()[:36]
 
         open_form = next(
@@ -1314,9 +1326,28 @@ class UserStore:
                 pass
             self.x("DELETE FROM files WHERE id=?", (f["id"],))
 
+    def cleanup_ephemeral(self, max_age_s: int = 86400):
+        """自动回收超过生命周期的临时侧边对话及其工作区与底层状态。"""
+        cutoff = time.time() - max_age_s
+        stale = self.q(
+            """SELECT c.id FROM conversations c
+               WHERE COALESCE(c.ephemeral, 0) = 1
+                 AND c.updated_at < ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM runs r WHERE r.conv_id = c.id AND r.status IN ('running', 'queued')
+                 )""",
+            (cutoff,),
+        )
+        for row in stale:
+            try:
+                self.delete_conversation(row["id"])
+            except Exception as e:
+                log(f"[ephemeral] 清理过期临时对话 {row['id']} 失败：{e}")
+
     def maintenance(self):
-        """定期清理过期暂存文件并执行 WAL 被动 checkpoint，防止 -wal 文件持续膨胀。"""
+        """定期清理过期暂存文件与过期临时对话，并执行 WAL 被动 checkpoint。"""
         self.cleanup_staging()
+        self.cleanup_ephemeral()
         try:
             with self.lock:
                 self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -1851,6 +1882,41 @@ class UserStore:
                 for rev_val, aid in updated_ids:
                     self.db.execute("UPDATE artifacts SET seen_rev=? WHERE id=?", (rev_val, aid))
 
+        is_ephemeral = bool(conv and int(conv.get("ephemeral") or 0))
+        effective_system = run["system"] or ""
+        if is_ephemeral:
+            parent_cid = str((conv or {}).get("parent_conv_id") or "").strip()
+            ephemeral_parts = [
+                "当前是一次【临时侧边对话】（短生命周期小窗，与主对话共享智能体能力，但不进入主对话记录）。"
+                "请直接、简洁、清晰地回答用户当前的追问；如需联网搜索、查资料或执行工具，正常使用工具即可；不要将临时内容写入长期记忆。"
+            ]
+            if parent_cid and parent_cid != run["conv_id"]:
+                p_rows = self.q(
+                    "SELECT role, content FROM messages WHERE conv_id=? AND status IN ('done','stopped') "
+                    "AND content != '' ORDER BY ord DESC LIMIT 10",
+                    (parent_cid,),
+                )
+                if p_rows:
+                    budget = 10000
+                    buf: list[str] = []
+                    for r in reversed(p_rows):
+                        who = "用户" if r["role"] in ("user", "artifact_event") else "助手"
+                        txt = str(r["content"] or "").strip()
+                        if not txt:
+                            continue
+                        if len(txt) > 2200:
+                            txt = txt[:2200] + "…"
+                        line = f"{who}：{txt}"
+                        if budget - len(line) < 0:
+                            break
+                        budget -= len(line)
+                        buf.append(line)
+                    if buf:
+                        ephemeral_parts.append("【当前主对话只读上下文（仅供参考背景与指代，无需复述全文）】\n" + "\n\n".join(buf))
+            if effective_system:
+                ephemeral_parts.append(effective_system)
+            effective_system = "\n\n".join(ephemeral_parts)
+
         inp = AgentInput(
             session_key=f"{self.user_id}:{run['conv_id']}",
             title=conv["title"] if conv else "新对话",
@@ -1865,10 +1931,10 @@ class UserStore:
             outbox_dir=outbox,
             scratch_dir=scratch,
             account_artifacts_dir=self.account_artifacts_root,
-            system_prompt=run["system"] or "",
+            system_prompt=effective_system,
             effort=run.get("effort") or "",
             client_device=run.get("client_device") or "",
-            memory_path=self.memory_path,
+            memory_path="" if is_ephemeral else self.memory_path,
             asst_ord=int((asst or {"ord": 0})["ord"] or 0),
             history=self.history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
             prior_state=prior_state,
@@ -2213,6 +2279,10 @@ class UserStore:
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
         client_device = _norm_client_device(body.get("client_device"))
+        ephemeral = 1 if bool(body.get("ephemeral")) else 0
+        parent_conv_id = str(body.get("parent_conv_id") or "").strip()[:64] if ephemeral else ""
+        if parent_conv_id == conv_id:
+            parent_conv_id = ""
         att_ids = body.get("attachments") or []
         if not isinstance(att_ids, list):
             att_ids = []
@@ -2235,11 +2305,17 @@ class UserStore:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             if not conv:
                 self.db.execute(
-                    "INSERT INTO conversations(id, title, model, created_at, updated_at) VALUES(?,?,?,?,?)",
-                    (conv_id, self._conv_title(text, attachments), model, now, now),
+                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id) VALUES(?,?,?,?,?,?,?)",
+                    (conv_id, self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id),
                 )
             else:
-                self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+                if ephemeral and parent_conv_id and not (conv.get("parent_conv_id") or ""):
+                    self.db.execute(
+                        "UPDATE conversations SET model=?, updated_at=?, parent_conv_id=? WHERE id=?",
+                        (model, now, parent_conv_id, conv_id),
+                    )
+                else:
+                    self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
             busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
             status = "queued" if busy else "running"
             progress_init = "排队中，等待上一条完成…" if busy else "正在启动…"
@@ -2342,7 +2418,7 @@ class UserStore:
             """SELECT c.*,
                (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
                (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role != 'artifact_event' AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
-               FROM conversations c ORDER BY updated_at DESC LIMIT 500"""
+               FROM conversations c WHERE COALESCE(c.ephemeral, 0) = 0 ORDER BY updated_at DESC LIMIT 500"""
         )
         for r in rows:
             r["running"] = bool(r["running"])
@@ -2357,6 +2433,9 @@ class UserStore:
         return {"conversation": conv, "messages": [self.message_out(m) for m in msgs]}
 
     def delete_conversation(self, conv_id: str):
+        child_ephs = self.q("SELECT id FROM conversations WHERE parent_conv_id=? AND id != ?", (conv_id, conv_id))
+        for child in child_ephs:
+            self.delete_conversation(child["id"])
         runs = self.q("SELECT id FROM runs WHERE conv_id=?", (conv_id,))
         to_stop = []
         with self.lock:
@@ -2466,7 +2545,8 @@ class UserStore:
                            c.title, c.updated_at
                     FROM messages m
                     JOIN conversations c ON c.id = m.conv_id
-                    WHERE m.content != ''
+                    WHERE COALESCE(c.ephemeral, 0) = 0
+                      AND m.content != ''
                       AND m.status IN ('done', 'stopped')
                       AND ({joiner.join(msg_conds)}){excl_sql}
                     ORDER BY c.updated_at DESC, m.ord DESC
@@ -2477,7 +2557,8 @@ class UserStore:
             t_rows = self.q(
                 f"""SELECT c.id AS conv_id, c.title, c.updated_at
                     FROM conversations c
-                    WHERE ({joiner.join(title_conds)}){excl_sql}
+                    WHERE COALESCE(c.ephemeral, 0) = 0
+                      AND ({joiner.join(title_conds)}){excl_sql}
                     ORDER BY c.updated_at DESC
                     LIMIT 30""",
                 tuple(title_args + excl_args),
@@ -2560,7 +2641,7 @@ class UserStore:
                           (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role='user' AND m.content!='' ORDER BY m.ord ASC LIMIT 1) AS first_user,
                           (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role!='artifact_event' AND m.content!='' ORDER BY m.ord DESC LIMIT 1) AS last_preview
                    FROM conversations c
-                   WHERE c.id != ?
+                   WHERE COALESCE(c.ephemeral, 0) = 0 AND c.id != ?
                    ORDER BY c.updated_at DESC
                    LIMIT ?""",
                 (exclude_conv_id, lim),
@@ -2572,6 +2653,7 @@ class UserStore:
                           (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role='user' AND m.content!='' ORDER BY m.ord ASC LIMIT 1) AS first_user,
                           (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role!='artifact_event' AND m.content!='' ORDER BY m.ord DESC LIMIT 1) AS last_preview
                    FROM conversations c
+                   WHERE COALESCE(c.ephemeral, 0) = 0
                    ORDER BY c.updated_at DESC
                    LIMIT ?""",
                 (lim,),
@@ -2853,7 +2935,6 @@ ROUTES = [
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "legacy_events"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
-    ("POST", re.compile(r"^/v2/sidechat$"), "sidechat"),
 ]
 
 
@@ -3442,229 +3523,6 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(1.5)
             self.wfile.write(b": ping\n\n")
             self.wfile.flush()
-
-    def r_sidechat(self, query):
-        """轻量临时侧边对话（SSE 实时流式返回，不写库、不建工作区、不占主对话运行锁）。"""
-        body = self._body()
-        raw_msgs = body.get("messages")
-        if not isinstance(raw_msgs, list) or not raw_msgs:
-            return self._err(400, "请输入要询问的内容。")
-
-        clean_msgs: list[dict[str, str]] = []
-        for item in raw_msgs[-40:]:
-            if not isinstance(item, dict):
-                continue
-            role = str(item.get("role") or "").strip().lower()
-            content = str(item.get("content") or "").strip()
-            if role not in ("user", "assistant") or not content:
-                continue
-            clean_msgs.append({"role": role, "content": content[:24000]})
-        if not clean_msgs or clean_msgs[-1]["role"] != "user":
-            return self._err(400, "临时对话消息格式不对。")
-
-        raw_model = str(body.get("model") or "").strip()
-        for pfx in ("codex-agent/", "openai-agent/", "claude-agent/"):
-            if raw_model.startswith(pfx):
-                raw_model = raw_model[len(pfx):]
-                break
-        if not raw_model:
-            raw_model = (os.getenv("XUYU_DEFAULT_MODEL") or "").strip()
-        if not raw_model:
-            models = upstream_models()
-            raw_model = models[0] if models else "gpt-5.4"
-
-        conv_id = str(body.get("conv_id") or "").strip()
-        extra_sys = str(body.get("system") or "").strip()[:4000]
-
-        # 只读借用当前主对话最近几轮上下文（绝不写入或改动主对话）
-        main_ctx_lines: list[str] = []
-        if conv_id:
-            rows = self.store.q(
-                "SELECT role, content FROM messages WHERE conv_id=? AND status IN ('done','stopped') "
-                "AND content != '' ORDER BY ord DESC LIMIT 10",
-                (conv_id,),
-            )
-            if rows:
-                budget = 10000
-                buf: list[str] = []
-                for r in reversed(rows):
-                    who = "用户" if r["role"] in ("user", "artifact_event") else "助手"
-                    txt = str(r["content"] or "").strip()
-                    if not txt:
-                        continue
-                    if len(txt) > 2200:
-                        txt = txt[:2200] + "…"
-                    line = f"{who}：{txt}"
-                    if budget - len(line) < 0:
-                        break
-                    budget -= len(line)
-                    buf.append(line)
-                main_ctx_lines = buf
-
-        sys_parts = [
-            "你是「絮语」的临时侧边对话助手。用户正在主对话中阅读或讨论，现在打开侧边小窗向你单独追问。",
-            "要求：\n- 直接、简洁、清晰地回答用户当前在侧边小窗里提出的问题；\n- 若附带了主对话只读上下文，仅用于理解背景与指代，无需复述整段主对话；\n- 若用户引用了主对话中的片段，请重点围绕该片段解答。",
-        ]
-        if extra_sys:
-            sys_parts.append("用户自定义偏好：\n" + extra_sys)
-        if main_ctx_lines:
-            sys_parts.append("【当前主对话只读上下文】\n" + "\n\n".join(main_ctx_lines))
-        system_prompt = "\n\n".join(sys_parts)
-
-        use_openai = is_openai_model(raw_model)
-        if use_openai:
-            base = (os.getenv("OPENAI_BASE_URL") or os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
-            if base.endswith("/v1"):
-                base = base[:-3]
-            token = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
-            url = base + "/v1/responses"
-            payload = {
-                "model": raw_model,
-                "instructions": system_prompt,
-                "input": [{"role": m["role"], "content": m["content"]} for m in clean_msgs],
-                "stream": True,
-            }
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "User-Agent": "xuyu-backend",
-            }
-        else:
-            base = (os.getenv("ANTHROPIC_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.anthropic.com").rstrip("/")
-            if base.endswith("/v1"):
-                base = base[:-3]
-            token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-            url = base + "/v1/messages"
-            # Anthropic Messages API 要求首条为 user 且相邻角色交替
-            anth_msgs: list[dict[str, str]] = []
-            for m in clean_msgs:
-                if not anth_msgs and m["role"] != "user":
-                    continue
-                if anth_msgs and anth_msgs[-1]["role"] == m["role"]:
-                    anth_msgs[-1]["content"] += "\n\n" + m["content"]
-                else:
-                    anth_msgs.append({"role": m["role"], "content": m["content"]})
-            payload = {
-                "model": raw_model,
-                "max_tokens": 4096,
-                "system": system_prompt,
-                "messages": anth_msgs,
-                "stream": True,
-            }
-            headers = {
-                "x-api-key": token,
-                "Authorization": f"Bearer {token}",
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "User-Agent": "xuyu-backend",
-            }
-
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-
-        def emit(obj: dict):
-            self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
-            self.wfile.flush()
-
-        try:
-            self.wfile.write(b": ok\n\n")
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            return
-
-        sent_error = False
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", "ignore").strip()
-                    if not line or line.startswith(":") or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                    except Exception:
-                        continue
-                    if not isinstance(evt, dict):
-                        continue
-                    etype = evt.get("type") or ""
-                    if use_openai:
-                        if etype == "response.output_text.delta":
-                            delta = evt.get("delta") or ""
-                            if delta:
-                                emit({"type": "delta", "text": delta})
-                        elif etype in ("error", "response.failed"):
-                            err_obj = evt.get("error") or (evt.get("response") or {}).get("error") or {}
-                            msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)) or "模型调用失败。"
-                            emit({"type": "error", "message": msg})
-                            sent_error = True
-                            break
-                        elif etype == "response.completed":
-                            break
-                    else:
-                        if etype == "content_block_delta":
-                            delta_obj = evt.get("delta") or {}
-                            if isinstance(delta_obj, dict) and delta_obj.get("type") == "text_delta":
-                                txt = delta_obj.get("text") or ""
-                                if txt:
-                                    emit({"type": "delta", "text": txt})
-                        elif etype == "error":
-                            err_obj = evt.get("error") or {}
-                            msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)) or "模型调用失败。"
-                            emit({"type": "error", "message": msg})
-                            sent_error = True
-                            break
-                        elif etype == "message_stop":
-                            break
-        except (BrokenPipeError, ConnectionResetError):
-            return
-        except urllib.error.HTTPError as e:
-            body_err = ""
-            try:
-                body_err = e.read().decode("utf-8", "ignore")
-            except Exception:
-                pass
-            msg = f"上游请求失败（HTTP {e.code}）"
-            try:
-                j = json.loads(body_err)
-                m = (j.get("error") or {}).get("message") if isinstance(j.get("error"), dict) else j.get("message")
-                if m:
-                    msg = str(m)
-            except Exception:
-                if body_err:
-                    msg = f"{msg}：{body_err[:200]}"
-            try:
-                emit({"type": "error", "message": msg})
-            except Exception:
-                pass
-            sent_error = True
-        except Exception as e:
-            log(f"[sidechat] {type(e).__name__}: {e}")
-            try:
-                emit({"type": "error", "message": f"临时对话出错：{type(e).__name__}"})
-            except Exception:
-                pass
-            sent_error = True
-
-        if not sent_error:
-            try:
-                emit({"type": "done"})
-            except (BrokenPipeError, ConnectionResetError):
-                pass
 
     def do_GET(self):
         self._handle("GET")

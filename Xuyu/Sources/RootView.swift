@@ -198,7 +198,7 @@ struct RootView: View {
             } catch APIError.http(401, _) {
                 showSettings = false
                 panel = .none
-                sideStore.clearAll()
+                sideStore.clearAll(config: nil)
                 quotes.removeAll()
                 store.clearLocalSessionData()
                 settings.signOut(notice: "登录已失效或账号已停用，请重新登录。")
@@ -209,7 +209,7 @@ struct RootView: View {
         .onChange(of: settings.isSignedIn) { _, signedIn in
             if !signedIn {
                 panel = .none
-                sideStore.clearAll()
+                sideStore.clearAll(config: nil)
                 quotes.removeAll()
                 drafts.removeAll()
             }
@@ -293,7 +293,7 @@ struct RootView: View {
         withAnimation(.snappy(duration: 0.22)) {
             drafts.removeValue(forKey: "__new__")
             quotes.removeValue(forKey: "__new__")
-            sideStore.clear(for: "__new__")
+            sideStore.clear(for: "__new__", config: settings.config)
         }
     }
 

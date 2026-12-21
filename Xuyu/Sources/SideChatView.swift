@@ -1,58 +1,52 @@
 import Observation
 import SwiftUI
 
-// MARK: - 临时对话内存状态（跟随主对话隔离，不落盘、不污染主对话）
-
-struct SideChatMessage: Identifiable, Equatable {
-    enum Role: String, Equatable {
-        case user
-        case assistant
-    }
-
-    let id: UUID
-    let role: Role
-    var content: String
-    var isStreaming: Bool = false
-    var errorText: String? = nil
-
-    init(id: UUID = UUID(), role: Role, content: String, isStreaming: Bool = false, errorText: String? = nil) {
-        self.id = id
-        self.role = role
-        self.content = content
-        self.isStreaming = isStreaming
-        self.errorText = errorText
-    }
-}
+// MARK: - 临时智能体对话状态（与主对话共享智能体引擎 + 非流式 ETag 304 轮询，短生命周期不进历史列表）
 
 struct SideChatSession: Equatable {
-    var messages: [SideChatMessage] = []
+    var ephemeralConvID: String = SideChatSession.newEphemeralID()
+    var messages: [ChatMessage] = []
     var draft: String = ""
     var quotedText: String? = nil
-    var isStreaming: Bool = false
+    var stopping: Set<String> = []
+
+    var activeReply: ChatMessage? {
+        messages.last { $0.role == .assistant && $0.isActive }
+    }
+
+    var isBusy: Bool {
+        activeReply != nil
+    }
+
+    static func newEphemeralID() -> String {
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return "side_" + String(hex.prefix(14))
+    }
 }
 
 @MainActor
 @Observable
 final class SideChatStore {
     private var sessions: [String: SideChatSession] = [:]
-    @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    private(set) var updatePulse: Int = 0
+    @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
 
-    func session(for key: String) -> SideChatSession {
-        sessions[key] ?? SideChatSession()
-    }
-
-    func messages(for key: String) -> [SideChatMessage] {
+    func messages(for key: String) -> [ChatMessage] {
         sessions[key]?.messages ?? []
     }
 
-    func isStreaming(for key: String) -> Bool {
-        sessions[key]?.isStreaming ?? false
+    func isBusy(for key: String) -> Bool {
+        sessions[key]?.isBusy ?? false
+    }
+
+    func isStopping(_ messageID: String, for key: String) -> Bool {
+        sessions[key]?.stopping.contains(messageID) ?? false
     }
 
     func hasActivity(for key: String) -> Bool {
         guard let s = sessions[key] else { return false }
         let q = (s.quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return !s.messages.isEmpty || s.isStreaming || !q.isEmpty
+        return !s.messages.isEmpty || s.isBusy || !q.isEmpty
     }
 
     func draftBinding(for key: String) -> Binding<String> {
@@ -86,9 +80,9 @@ final class SideChatStore {
         sessions[key] = s
     }
 
-    func send(for key: String, conversationID: String?, config: APIConfig) {
+    func send(for key: String, parentConversationID: String?, config: APIConfig) {
         var s = sessions[key] ?? SideChatSession()
-        guard !s.isStreaming else { return }
+        guard !s.isBusy else { return }
 
         let rawDraft = s.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawQuote = (s.quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -105,88 +99,201 @@ final class SideChatStore {
             userText = rawDraft
         }
 
-        let userMsg = SideChatMessage(role: .user, content: userText)
-        let asstID = UUID()
-        let asstMsg = SideChatMessage(id: asstID, role: .assistant, content: "", isStreaming: true)
+        let userTempID = "side-u-" + UUID().uuidString
+        let asstTempID = "side-a-" + UUID().uuidString
+        let ephConvID = s.ephemeralConvID
+
+        let localUser = ChatMessage(
+            id: userTempID,
+            clientID: userTempID,
+            role: .user,
+            content: userText,
+            status: "done",
+            model: config.model
+        )
+        let localAsst = ChatMessage(
+            id: asstTempID,
+            clientID: asstTempID,
+            role: .assistant,
+            content: "",
+            status: "running",
+            model: config.model,
+            progress: RunProgress(label: "正在启动…", stepCount: 0, elapsedMs: 0)
+        )
 
         s.draft = ""
         s.quotedText = nil
-        s.messages.append(userMsg)
-        s.messages.append(asstMsg)
-        s.isStreaming = true
+        s.messages.append(localUser)
+        s.messages.append(localAsst)
         sessions[key] = s
+        updatePulse &+= 1
 
-        let payloadHistory: [SideChatTurnPayload] = s.messages
-            .filter { !$0.isStreaming && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { SideChatTurnPayload(role: $0.role.rawValue, content: $0.content) }
-
-        tasks[key]?.cancel()
-        tasks[key] = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             do {
-                try await BackendAPI.streamSideChat(
-                    conversationID: conversationID,
-                    messages: payloadHistory,
+                let res = try await BackendAPI.send(
+                    userText,
+                    attachments: [],
+                    referencedArtifactIDs: [],
+                    conversationID: ephConvID,
+                    ephemeral: true,
+                    parentConversationID: parentConversationID,
                     config: config
-                ) { [weak self] delta in
-                    self?.appendDelta(delta, messageID: asstID, key: key)
+                )
+                guard var cur = self.sessions[key], cur.ephemeralConvID == ephConvID else { return }
+                var srvUser = res.user
+                srvUser.clientID = userTempID
+                var srvAsst = res.assistant
+                srvAsst.clientID = asstTempID
+                if let ui = cur.messages.firstIndex(where: { $0.clientID == userTempID }) {
+                    cur.messages[ui] = srvUser
                 }
-                self.finish(messageID: asstID, key: key, error: nil)
-            } catch is CancellationError {
-                self.finish(messageID: asstID, key: key, error: nil)
+                if let ai = cur.messages.firstIndex(where: { $0.clientID == asstTempID }) {
+                    cur.messages[ai] = srvAsst
+                }
+                self.sessions[key] = cur
+                if let runID = srvAsst.runID, srvAsst.isActive {
+                    self.startPolling(
+                        key: key,
+                        ephemeralConvID: ephConvID,
+                        runID: runID,
+                        asstClientID: asstTempID,
+                        config: config
+                    )
+                }
             } catch {
-                self.finish(messageID: asstID, key: key, error: error.localizedDescription)
+                guard var cur = self.sessions[key], cur.ephemeralConvID == ephConvID else { return }
+                if let ai = cur.messages.firstIndex(where: { $0.clientID == asstTempID }) {
+                    cur.messages[ai].status = "error"
+                    cur.messages[ai].errorText = error.localizedDescription
+                }
+                self.sessions[key] = cur
+                self.updatePulse &+= 1
             }
         }
     }
 
-    func stop(for key: String) {
-        tasks[key]?.cancel()
-        tasks.removeValue(forKey: key)
-        guard var s = sessions[key] else { return }
-        s.isStreaming = false
-        for i in s.messages.indices where s.messages[i].isStreaming {
-            s.messages[i].isStreaming = false
-        }
+    func stop(for key: String, config: APIConfig) {
+        guard var s = sessions[key], let active = s.activeReply, let runID = active.runID else { return }
+        s.stopping.insert(active.id)
         sessions[key] = s
+        Task {
+            try? await BackendAPI.stop(runID: runID, config: config)
+        }
     }
 
-    func clear(for key: String) {
-        tasks[key]?.cancel()
-        tasks.removeValue(forKey: key)
-        sessions.removeValue(forKey: key)
+    func clear(for key: String, config: APIConfig?) {
+        pollers[key]?.task.cancel()
+        pollers.removeValue(forKey: key)
+        let old = sessions.removeValue(forKey: key)
+        if let ephID = old?.ephemeralConvID, let config, config.hasAccessCode, !(old?.messages.isEmpty ?? true) {
+            Task {
+                try? await BackendAPI.delete(ephID, config: config)
+            }
+        }
     }
 
-    func clearAll() {
-        for t in tasks.values { t.cancel() }
-        tasks.removeAll()
+    func clearAll(config: APIConfig?) {
+        for p in pollers.values { p.task.cancel() }
+        pollers.removeAll()
+        let olds = Array(sessions.values)
         sessions.removeAll()
-    }
-
-    private func appendDelta(_ delta: String, messageID: UUID, key: String) {
-        guard var s = sessions[key],
-              let idx = s.messages.firstIndex(where: { $0.id == messageID }) else { return }
-        s.messages[idx].content.append(delta)
-        sessions[key] = s
-    }
-
-    private func finish(messageID: UUID, key: String, error: String?) {
-        tasks.removeValue(forKey: key)
-        guard var s = sessions[key] else { return }
-        s.isStreaming = false
-        if let idx = s.messages.firstIndex(where: { $0.id == messageID }) {
-            s.messages[idx].isStreaming = false
-            if let error, !error.isEmpty {
-                s.messages[idx].errorText = error
-            } else if s.messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                s.messages.remove(at: idx)
+        if let config, config.hasAccessCode {
+            for s in olds where !s.messages.isEmpty {
+                let ephID = s.ephemeralConvID
+                Task {
+                    try? await BackendAPI.delete(ephID, config: config)
+                }
             }
         }
-        sessions[key] = s
+    }
+
+    // MARK: - 与主对话一致的轻量 ETag 304 快照轮询
+
+    private func startPolling(
+        key: String,
+        ephemeralConvID: String,
+        runID: String,
+        asstClientID: String,
+        config: APIConfig
+    ) {
+        pollers[key]?.task.cancel()
+        let token = UUID()
+        let task = Task { [weak self] in
+            var etag: String? = nil
+            var failures = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let result = try await BackendAPI.pollRun(runID: runID, etag: etag, config: config)
+                    failures = 0
+                    guard var cur = self.sessions[key], cur.ephemeralConvID == ephemeralConvID else { return }
+                    switch result {
+                    case .notModified:
+                        break
+                    case .active(let status, let progress, let trace, let artifacts, let cards, let nextEtag):
+                        etag = nextEtag ?? etag
+                        if let idx = cur.messages.firstIndex(where: { $0.clientID == asstClientID }) {
+                            var m = cur.messages[idx]
+                            let traceChanged = m.trace.count != trace.count || m.artifacts.count != artifacts.count || m.cards.count != cards.count
+                            m.status = status
+                            m.progress = progress
+                            m.trace = trace
+                            m.artifacts = artifacts
+                            m.cards = cards
+                            cur.messages[idx] = m
+                            self.sessions[key] = cur
+                            if traceChanged {
+                                self.updatePulse &+= 1
+                            }
+                        }
+                    case .finished(let status, let finalMsg, let error, _):
+                        if let idx = cur.messages.firstIndex(where: { $0.clientID == asstClientID }) {
+                            let oldID = cur.messages[idx].id
+                            if var m = finalMsg {
+                                m.clientID = asstClientID
+                                cur.messages[idx] = m
+                            } else {
+                                cur.messages[idx].status = status
+                                cur.messages[idx].errorText = error
+                            }
+                            cur.stopping.remove(oldID)
+                            if let newID = finalMsg?.id { cur.stopping.remove(newID) }
+                        }
+                        self.sessions[key] = cur
+                        self.updatePulse &+= 1
+                        if self.pollers[key]?.token == token {
+                            self.pollers.removeValue(forKey: key)
+                        }
+                        return
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    failures += 1
+                    if failures >= 16 {
+                        if var cur = self.sessions[key], cur.ephemeralConvID == ephemeralConvID,
+                           let idx = cur.messages.firstIndex(where: { $0.clientID == asstClientID }) {
+                            cur.messages[idx].status = "error"
+                            cur.messages[idx].errorText = error.localizedDescription
+                            self.sessions[key] = cur
+                            self.updatePulse &+= 1
+                        }
+                        if self.pollers[key]?.token == token {
+                            self.pollers.removeValue(forKey: key)
+                        }
+                        return
+                    }
+                }
+                let delayMs: UInt64 = failures == 0 ? 500 : min(UInt64(failures) * 1000, 4000)
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            }
+        }
+        pollers[key] = (token, task)
     }
 }
 
-// MARK: - 右侧滑出临时对话抽屉（未来可扩展为多功能右侧面板）
+// MARK: - 右侧滑出临时对话抽屉（与主对话共用智能体引擎与 AssistantBody 渲染）
 
 struct SideChatDrawer: View {
     @Environment(SettingsStore.self) private var settings
@@ -198,8 +305,8 @@ struct SideChatDrawer: View {
     let onClose: () -> Void
     let onSendToMainQuote: (String) -> Void
 
-    private var messages: [SideChatMessage] { sideStore.messages(for: sessionKey) }
-    private var isStreaming: Bool { sideStore.isStreaming(for: sessionKey) }
+    private var messages: [ChatMessage] { sideStore.messages(for: sessionKey) }
+    private var isBusy: Bool { sideStore.isBusy(for: sessionKey) }
     private var draftBinding: Binding<String> { sideStore.draftBinding(for: sessionKey) }
     private var quoteBinding: Binding<String?> { sideStore.quoteBinding(for: sessionKey) }
 
@@ -208,7 +315,7 @@ struct SideChatDrawer: View {
     }
 
     private var canSend: Bool {
-        !isStreaming && (!draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedQuote.isEmpty)
+        !isBusy && (!draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedQuote.isEmpty)
     }
 
     private var modelBadge: String {
@@ -242,13 +349,15 @@ struct SideChatDrawer: View {
                             if inputFocused.wrappedValue { inputFocused.wrappedValue = false }
                         }
                     } else {
-                        LazyVStack(alignment: .leading, spacing: 16) {
-                            ForEach(messages) { msg in
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            ForEach(messages, id: \.stableID) { msg in
                                 SideChatRow(
                                     message: msg,
+                                    isLast: msg.stableID == messages.last?.stableID,
+                                    isStopping: sideStore.isStopping(msg.id, for: sessionKey),
                                     onSendToMainQuote: onSendToMainQuote
                                 )
-                                .id(msg.id)
+                                .id(msg.stableID)
                             }
                             Color.clear.frame(height: 12).id("side-bottom")
                         }
@@ -269,13 +378,8 @@ struct SideChatDrawer: View {
                     },
                     onSideChat: nil
                 ))
-                .onChange(of: messages.count) { _, _ in
+                .onChange(of: sideStore.updatePulse) { _, _ in
                     withAnimation(.snappy(duration: 0.25)) {
-                        proxy.scrollTo("side-bottom", anchor: .bottom)
-                    }
-                }
-                .onChange(of: messages.last?.content.count ?? 0) { _, _ in
-                    if isStreaming {
                         proxy.scrollTo("side-bottom", anchor: .bottom)
                     }
                 }
@@ -307,7 +411,7 @@ struct SideChatDrawer: View {
                 Button {
                     Haptics.tap()
                     withAnimation(.snappy(duration: 0.2)) {
-                        sideStore.clear(for: sessionKey)
+                        sideStore.clear(for: sessionKey, config: settings.config)
                     }
                 } label: {
                     Image(systemName: "trash")
@@ -382,10 +486,10 @@ struct SideChatDrawer: View {
                     .padding(.leading, 14)
                     .padding(.vertical, 10)
 
-                if isStreaming {
+                if isBusy {
                     Button {
                         Haptics.tap()
-                        sideStore.stop(for: sessionKey)
+                        sideStore.stop(for: sessionKey, config: settings.config)
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 11, weight: .bold))
@@ -418,21 +522,27 @@ struct SideChatDrawer: View {
         .liquidGlassCard(cornerRadius: 22, focused: inputFocused.wrappedValue, interactive: false)
         .animation(.snappy(duration: 0.2), value: trimmedQuote.isEmpty)
         .animation(.snappy(duration: 0.2), value: canSend)
-        .animation(.snappy(duration: 0.2), value: isStreaming)
+        .animation(.snappy(duration: 0.2), value: isBusy)
     }
 
     private func triggerSend() {
         guard canSend else { return }
         Haptics.send()
         inputFocused.wrappedValue = false
-        sideStore.send(for: sessionKey, conversationID: conversationID, config: settings.config)
+        sideStore.send(for: sessionKey, parentConversationID: conversationID, config: settings.config)
     }
 }
 
 private struct SideChatRow: View {
-    let message: SideChatMessage
+    let message: ChatMessage
+    let isLast: Bool
+    let isStopping: Bool
     let onSendToMainQuote: (String) -> Void
     @State private var copied = false
+
+    private var copyText: String {
+        message.content.hiddenStripped
+    }
 
     var body: some View {
         if message.role == .user {
@@ -451,89 +561,61 @@ private struct SideChatRow: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if message.isStreaming {
-                    if message.content.isEmpty {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(Theme.accent)
-                            Text("正在思考…")
-                                .font(.footnote)
-                                .foregroundStyle(Theme.tertiaryInk)
-                        }
-                    } else {
-                        Text(message.content)
-                            .font(.system(size: 15.5))
-                            .foregroundStyle(Theme.ink)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    if !message.content.isEmpty {
-                        MarkdownText(text: message.content)
-                            .equatable()
-                    }
+                AssistantBody(message: message, stopping: isStopping)
 
-                    if let err = message.errorText, !err.isEmpty {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .padding(.top, 2)
-                            Text(err)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    if !message.content.isEmpty {
-                        HStack(spacing: 12) {
-                            Button {
-                                UIPasteboard.general.string = message.content
-                                Haptics.success()
-                                copied = true
-                                Task {
-                                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                                    copied = false
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 12, weight: .medium))
-                                    if copied {
-                                        Text("已复制")
-                                            .font(.caption2.weight(.medium))
-                                    }
-                                }
-                                .foregroundStyle(copied ? Theme.accent : Theme.tertiaryInk)
-                                .padding(.vertical, 3)
+                if !message.isActive && !copyText.isEmpty {
+                    HStack(spacing: 12) {
+                        Button {
+                            UIPasteboard.general.string = copyText
+                            Haptics.success()
+                            copied = true
+                            Task {
+                                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                                copied = false
                             }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Haptics.tap()
-                                onSendToMainQuote(message.content)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.uturn.left")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text("带回主对话")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 12, weight: .medium))
+                                if copied {
+                                    Text("已复制")
                                         .font(.caption2.weight(.medium))
                                 }
-                                .foregroundStyle(Theme.tertiaryInk)
-                                .padding(.vertical, 3)
                             }
-                            .buttonStyle(.plain)
-
-                            Spacer(minLength: 0)
+                            .foregroundStyle(copied ? Theme.accent : Theme.tertiaryInk)
+                            .padding(.vertical, 3)
                         }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.tap()
+                            onSendToMainQuote(copyText)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.uturn.left")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text("带回主对话")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(Theme.tertiaryInk)
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+
+                        if isLast, let summary = message.stats?.summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 0)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(.easeOut(duration: 0.24), value: message.status)
         }
     }
 }

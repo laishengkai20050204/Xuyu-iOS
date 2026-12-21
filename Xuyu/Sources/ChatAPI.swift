@@ -135,6 +135,8 @@ private struct SendBody: Encodable {
     let effort: String
     let referenced_artifacts: [String]?
     let client_device: String
+    let ephemeral: Bool?
+    let parent_conv_id: String?
 }
 
 private struct ArtifactStateBody: Encodable {
@@ -557,9 +559,11 @@ enum BackendAPI {
     }
 
     static func send(_ text: String, attachments: [String], referencedArtifactIDs: [String] = [],
-                     conversationID: String, config: APIConfig)
+                     conversationID: String, ephemeral: Bool = false,
+                     parentConversationID: String? = nil, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let device = await currentClientDevice()
+        let parentID = (ephemeral && parentConversationID?.isEmpty == false) ? parentConversationID : nil
         let body = try JSONEncoder().encode(SendBody(
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
@@ -567,7 +571,9 @@ enum BackendAPI {
             attachments: attachments,
             effort: config.effort,
             referenced_artifacts: referencedArtifactIDs.isEmpty ? nil : referencedArtifactIDs,
-            client_device: device))
+            client_device: device,
+            ephemeral: ephemeral ? true : nil,
+            parent_conv_id: parentID))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
@@ -773,78 +779,4 @@ extension BackendAPI {
         guard let list = try? JSONDecoder().decode(ModelListV2.self, from: data) else { throw APIError.badResponse }
         return list.data
     }
-
-    static func streamSideChat(
-        conversationID: String?,
-        messages: [SideChatTurnPayload],
-        config: APIConfig,
-        onDelta: @escaping @MainActor (String) -> Void
-    ) async throws {
-        guard config.hasAccessCode else { throw APIError.notConfigured }
-        var req = URLRequest(url: try url("/sidechat", config: config))
-        req.httpMethod = "POST"
-        req.timeoutInterval = 180
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
-                     forHTTPHeaderField: "Authorization")
-        let body = SideChatReqBody(
-            model: config.model.trimmingCharacters(in: .whitespaces),
-            conv_id: (conversationID?.isEmpty == false) ? conversationID : nil,
-            system: config.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            messages: messages
-        )
-        req.httpBody = try JSONEncoder().encode(body)
-
-        let (bytes, response) = try await ChatAPI.session.bytes(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            var raw = Data()
-            for try await b in bytes {
-                raw.append(b)
-                if raw.count > 16_384 { break }
-            }
-            throw APIError.http(http.statusCode, String(decoding: raw, as: UTF8.self))
-        }
-
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("data:") else { continue }
-            let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            guard !jsonStr.isEmpty, jsonStr != "[DONE]",
-                  let data = jsonStr.data(using: .utf8),
-                  let evt = try? JSONDecoder().decode(SideChatEventDTO.self, from: data) else { continue }
-            switch evt.type {
-            case "delta":
-                if let t = evt.text, !t.isEmpty {
-                    await onDelta(t)
-                }
-            case "error":
-                throw APIError.server(evt.message ?? "临时对话出错。")
-            case "done":
-                return
-            default:
-                break
-            }
-        }
-    }
-}
-
-struct SideChatTurnPayload: Encodable {
-    let role: String
-    let content: String
-}
-
-private struct SideChatReqBody: Encodable {
-    let model: String
-    let conv_id: String?
-    let system: String
-    let messages: [SideChatTurnPayload]
-}
-
-private struct SideChatEventDTO: Decodable {
-    let type: String
-    let text: String?
-    let message: String?
 }
