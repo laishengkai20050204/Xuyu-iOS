@@ -74,7 +74,7 @@ enum MathFormatter {
 
         // 1. 黑板粗体 \mathbb{R} -> ℝ
         s = replaceBraceCommand(s, command: "\\mathbb") { inner in
-            String(inner.map { blackboard[$0].map(String.init) ?? String($0) }.joined())
+            inner.map { blackboard[$0] ?? String($0) }.joined()
         }
 
         // 2. 剥掉纯样式包装命令 \text{...} \mathrm{...} \mathbf{...} 等
