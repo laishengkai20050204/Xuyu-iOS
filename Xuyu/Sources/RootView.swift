@@ -93,7 +93,7 @@ struct RootView: View {
                         .onTapGesture { setDrawer(false) }
                 }
             }
-            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenWidth: geo.size.width, screenHeight: geo.size.height))
+            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenHeight: geo.size.height))
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
@@ -171,15 +171,15 @@ struct RootView: View {
         }
     }
 
-    private func drawerGesture(drawerWidth: CGFloat, screenWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
+    private func drawerGesture(drawerWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > abs(dy) * 1.45 else { return }
                 if !drawerOpen {
-                    // 从左半屏（避开底部输入栏）向右滑动即可 1:1 拖出左侧抽屉，避免在右半屏滑宽表格/代码块时误触
-                    guard value.startLocation.x < screenWidth * 0.48,
+                    // 仅从屏幕左边缘 36pt（避开底部输入栏）向右滑动时 1:1 拖出抽屉，避免与内联幻灯片左右翻页、宽表格横向滚动冲突
+                    guard value.startLocation.x < 36,
                           value.startLocation.y < screenHeight - 115,
                           dx > 0 else { return }
                     if inputFocused { inputFocused = false }
@@ -204,7 +204,7 @@ struct RootView: View {
                 let velocity = value.predictedEndTranslation.width
                 let horizontal = abs(dx) > abs(dy) * 1.2
                 if !drawerOpen {
-                    if horizontal && value.startLocation.x < screenWidth * 0.48 && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
+                    if horizontal && value.startLocation.x < 36 && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
                         setDrawer(true)
                     } else {
                         setDrawer(false)

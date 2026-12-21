@@ -338,6 +338,9 @@ enum ToolStyle {
     static func icon(_ name: String) -> String {
         let n = name.lowercased()
         if n == "mcp__xuyu__web_search" { return "globe" }
+        if n == "mcp__xuyu__search_conversations" { return "magnifyingglass" }
+        if n == "mcp__xuyu__recent_conversations" { return "clock.arrow.circlepath" }
+        if n == "mcp__xuyu__read_conversation" { return "text.book.closed" }
         if n == "mcp__xuyu__read_workspace_file" { return "doc.text" }
         if n == "mcp__xuyu__write_outbox_file" { return "square.and.pencil" }
         if n == "mcp__xuyu__emit_artifact" { return "paperclip" }
@@ -372,6 +375,9 @@ enum ToolStyle {
         case "task", "agent": return "子任务"
         case "toolsearch": return "找工具"
         case "mcp__xuyu__web_search": return "搜索网页"
+        case "mcp__xuyu__search_conversations": return "搜索历史对话"
+        case "mcp__xuyu__recent_conversations": return "查看最近对话"
+        case "mcp__xuyu__read_conversation": return "读取历史对话"
         case "mcp__xuyu__read_workspace_file": return "读工作区文件"
         case "mcp__xuyu__write_outbox_file": return "写产物文件"
         case "mcp__xuyu__list_tasks": return "查看任务"

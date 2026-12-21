@@ -275,7 +275,7 @@ struct ArtifactsListView: View {
     }
 }
 
-// MARK: - 分层内联渲染 HTML & SVG 工件卡片（消息流直接显示 + 自动测高 + 超长渐隐展开 + 离屏释放内存）
+// MARK: - 完全内联渲染 HTML & SVG 工件卡片（按真实内容高度自然展开 + 离屏释放内存）
 
 struct InlineWebArtifactCard: View {
     let file: FileAttachment
@@ -291,11 +291,12 @@ struct InlineWebArtifactCard: View {
     @State private var syncBadge = false
 
     private var minHeight: CGFloat { file.isSVG ? 140 : 180 }
-    private var maxHeight: CGFloat { file.isSVG ? 340 : 380 }
+    // 放开高度让移动端微应用、幻灯片等完整展开，仅保留极端超长页的安全兜底上限
+    private var maxHeight: CGFloat { file.isSVG ? 1000 : 1600 }
 
     private var clampedHeight: CGFloat {
         if measuredHeight <= 0 {
-            return file.isSVG ? 210 : 250
+            return file.isSVG ? 220 : 320
         }
         return min(max(measuredHeight, minHeight), maxHeight)
     }
@@ -388,8 +389,8 @@ struct InlineWebArtifactCard: View {
                 .fill(Theme.hairline)
                 .frame(height: 0.6)
 
-            // 内联渲染视口（滚出屏幕自动释放 WKWebView 内存，滚回即用缓存秒加载）
-            ZStack(alignment: .bottom) {
+            // 内联渲染视口（按页面真实高度完整展示，滚出屏幕自动释放 WKWebView 内存，滚回秒恢复）
+            ZStack {
                 Theme.background
 
                 if let url = localURL {
@@ -399,10 +400,11 @@ struct InlineWebArtifactCard: View {
                             inlineHTML: file.isSVG ? svgWrappedInline(url) : nil,
                             artifact: file.isInteractive ? file : nil,
                             inlineMode: true,
+                            allowInternalScroll: isOverflowing,
                             onHeightChange: { h in
                                 guard h > 24 else { return }
-                                if abs(h - measuredHeight) > 6 {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                if abs(h - measuredHeight) > 4 {
+                                    withAnimation(.easeOut(duration: 0.2)) {
                                         measuredHeight = h
                                     }
                                 }
@@ -446,45 +448,6 @@ struct InlineWebArtifactCard: View {
                             .foregroundStyle(Theme.tertiaryInk)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-
-                // 内容超出内联上限高度时，底部显示柔和渐隐 + 展开完整交互按钮
-                if isOverflowing, let url = localURL {
-                    ZStack(alignment: .bottom) {
-                        LinearGradient(
-                            stops: [
-                                .init(color: Theme.background.opacity(0.0), location: 0.0),
-                                .init(color: Theme.background.opacity(0.86), location: 0.65),
-                                .init(color: Theme.background, location: 1.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 68)
-                        .allowsHitTesting(false)
-
-                        Button {
-                            Haptics.tap()
-                            onExpand(url)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(file.isHTML ? "展开完整交互" : "查看大图")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                            }
-                            .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(Theme.hairline, lineWidth: 0.8)
-                            }
-                            .shadow(color: Theme.shadow, radius: 6, y: 2)
-                        }
-                        .buttonStyle(PressableStyle(scale: 0.96))
-                        .padding(.bottom, 10)
-                    }
                 }
             }
             .frame(height: clampedHeight)
@@ -1480,6 +1443,7 @@ private struct LocalWebContentView: UIViewRepresentable {
     let inlineHTML: String?
     let artifact: FileAttachment?
     var inlineMode: Bool = false
+    var allowInternalScroll: Bool = false
     var onHeightChange: ((CGFloat) -> Void)? = nil
     let onStateChange: ([String: JSONValue]) -> Void
     let onSubmit: ([String: JSONValue], String?) -> Void
@@ -1732,19 +1696,45 @@ private struct LocalWebContentView: UIViewRepresentable {
             """
             ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
-        // 3. 内联模式高度自适应监测（通知 SwiftUI 动态撑开或显示超长渐隐）
+        // 3. 内联模式高度自适应监测（解除 100vh 撑高死循环，精确测量并上报真实内容高度）
         if inlineMode {
             let resizeJS = """
             (function() {
               var lastH = 0;
               var timer = null;
+              function ensureInlineCSS() {
+                if (document.getElementById('xuyu-inline-fit')) return;
+                var host = document.head || document.documentElement;
+                if (!host) return;
+                var st = document.createElement('style');
+                st.id = 'xuyu-inline-fit';
+                st.textContent = 'html, body { height: auto !important; min-height: 0 !important; }';
+                host.appendChild(st);
+              }
+              function measureHeight() {
+                var body = document.body;
+                if (!body) return 0;
+                var maxBottom = 0;
+                var kids = body.children;
+                for (var i = 0; i < kids.length; i++) {
+                  var el = kids[i];
+                  var cs = window.getComputedStyle(el);
+                  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.position === 'fixed') continue;
+                  var r = el.getBoundingClientRect();
+                  var mb = parseFloat(cs.marginBottom) || 0;
+                  var b = r.bottom + (window.scrollY || 0) + mb;
+                  if (b > maxBottom) maxBottom = b;
+                }
+                var pb = parseFloat(window.getComputedStyle(body).paddingBottom) || 0;
+                var contentH = maxBottom > 0 ? Math.ceil(maxBottom + pb) : 0;
+                var bodyH = Math.ceil(Math.max(body.offsetHeight || 0, body.getBoundingClientRect().height || 0));
+                return Math.max(contentH, bodyH);
+              }
               function report() {
                 try {
-                  var body = document.body;
-                  var doc = document.documentElement;
-                  if (!body || !doc) return;
-                  var h = Math.max(body.scrollHeight || 0, body.offsetHeight || 0, doc.scrollHeight || 0);
-                  if (h > 20 && Math.abs(h - lastH) > 4) {
+                  ensureInlineCSS();
+                  var h = measureHeight();
+                  if (h > 20 && Math.abs(h - lastH) > 3) {
                     lastH = h;
                     window.webkit.messageHandlers.xuyuBridge.postMessage({ type: 'resize', height: h });
                   }
@@ -1752,12 +1742,13 @@ private struct LocalWebContentView: UIViewRepresentable {
               }
               function schedule() {
                 if (timer) clearTimeout(timer);
-                timer = setTimeout(report, 140);
+                timer = setTimeout(report, 100);
               }
               window.addEventListener('DOMContentLoaded', function() {
+                ensureInlineCSS();
                 report();
-                setTimeout(report, 260);
-                setTimeout(report, 700);
+                setTimeout(report, 220);
+                setTimeout(report, 650);
                 if (typeof ResizeObserver !== 'undefined' && document.body) {
                   try { new ResizeObserver(schedule).observe(document.body); } catch (e) {}
                 }
@@ -1780,8 +1771,8 @@ private struct LocalWebContentView: UIViewRepresentable {
         web.backgroundColor = bg
         web.scrollView.backgroundColor = bg
         if inlineMode {
-            web.scrollView.isScrollEnabled = false
-            web.scrollView.bounces = false
+            web.scrollView.isScrollEnabled = allowInternalScroll
+            web.scrollView.bounces = allowInternalScroll
         }
         if let html = inlineHTML {
             web.loadHTMLString(html, baseURL: fileURL?.deletingLastPathComponent())
@@ -1800,8 +1791,8 @@ private struct LocalWebContentView: UIViewRepresentable {
         uiView.backgroundColor = bg
         uiView.scrollView.backgroundColor = bg
         if inlineMode {
-            uiView.scrollView.isScrollEnabled = false
-            uiView.scrollView.bounces = false
+            uiView.scrollView.isScrollEnabled = allowInternalScroll
+            uiView.scrollView.bounces = allowInternalScroll
         }
         if context.coordinator.lastTheme != themeName {
             context.coordinator.lastTheme = themeName
