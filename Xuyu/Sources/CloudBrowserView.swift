@@ -7,6 +7,9 @@ struct CloudBrowserView: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var isCompactHeight: Bool { verticalSizeClass == .compact }
 
     @State private var image: UIImage?
     @State private var frameSeq: Int = 0
@@ -32,12 +35,10 @@ struct CloudBrowserView: View {
 
     @State private var tapIndicator: CGPoint?
     @State private var tapPulse = false
-    @State private var lastScrollTranslation: CGSize = .zero
-    @State private var pendingScrollDX: CGFloat = 0
-    @State private var pendingScrollDY: CGFloat = 0
-    @State private var lastScrollSentAt: Date = .distantPast
-    @State private var dragStartTime: Date?
-    @State private var isDraggingScroll = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var isRemoteScrollMode = false
+    @State private var zoomRequestID = 0
+    @State private var requestedZoomScale: CGFloat = 1.0
 
     private var desktopBrowserURL: URL {
         if let raw = URL(string: settings.baseURL),
@@ -72,16 +73,16 @@ struct CloudBrowserView: View {
             VStack(spacing: 0) {
                 topBar
                     .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
+                    .padding(.top, isCompactHeight ? 4 : 8)
+                    .padding(.bottom, isCompactHeight ? 6 : 10)
 
                 viewportArea
                     .padding(.horizontal, 12)
 
                 bottomBar
                     .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
+                    .padding(.top, isCompactHeight ? 6 : 10)
+                    .padding(.bottom, isCompactHeight ? 4 : 10)
             }
         }
         .sheet(isPresented: $showTabsSheet) {
@@ -247,13 +248,49 @@ struct CloudBrowserView: View {
                     }
 
                 if let img = image {
-                    let rect = aspectFitRect(imageSize: img.size, in: geo.size)
                     ZStack(alignment: .topLeading) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
+                        ZoomableBrowserCanvas(
+                            image: img,
+                            frameWidth: frameWidth,
+                            frameHeight: frameHeight,
+                            isKeyboardActive: isEditingURL || inputFieldFocused,
+                            isRemoteScrollMode: isRemoteScrollMode,
+                            zoomRequestID: zoomRequestID,
+                            requestedZoomScale: requestedZoomScale,
+                            onDismissKeyboard: {
+                                if isEditingURL {
+                                    urlFieldFocused = false
+                                    withAnimation(.snappy(duration: 0.2)) { isEditingURL = false }
+                                }
+                                if inputFieldFocused {
+                                    inputFieldFocused = false
+                                }
+                            },
+                            onTap: { u, v, localPoint in
+                                showTapRipple(at: localPoint)
+                                Haptics.soft()
+                                sendAction([
+                                    "action": .string("tap"),
+                                    "u": .number(Double(u)),
+                                    "v": .number(Double(v))
+                                ])
+                            },
+                            onScroll: { u, v, dx, dy in
+                                sendAction([
+                                    "action": .string("scroll"),
+                                    "u": .number(Double(u)),
+                                    "v": .number(Double(v)),
+                                    "delta_x": .number(Double(dx)),
+                                    "delta_y": .number(Double(dy))
+                                ])
+                            },
+                            onZoomChanged: { scale in
+                                zoomScale = scale
+                                if scale <= 1.02 && isRemoteScrollMode {
+                                    isRemoteScrollMode = false
+                                }
+                            }
+                        )
 
                         if let pt = tapIndicator {
                             Circle()
@@ -269,60 +306,10 @@ struct CloudBrowserView: View {
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                if isEditingURL || inputFieldFocused { return }
-                                if dragStartTime == nil {
-                                    dragStartTime = Date()
-                                    lastScrollTranslation = .zero
-                                    isDraggingScroll = false
-                                }
-                                let dist = hypot(value.translation.width, value.translation.height)
-                                if dist >= 10 {
-                                    isDraggingScroll = true
-                                    let stepX = value.translation.width - lastScrollTranslation.width
-                                    let stepY = value.translation.height - lastScrollTranslation.height
-                                    lastScrollTranslation = value.translation
-                                    let scaleX = rect.width > 0 ? CGFloat(max(frameWidth, 1)) / rect.width : 1
-                                    let scaleY = rect.height > 0 ? CGFloat(max(frameHeight, 1)) / rect.height : 1
-                                    pendingScrollDX += -stepX * scaleX
-                                    pendingScrollDY += -stepY * scaleY
-                                    flushScrollIfNeeded(at: value.location, in: rect)
-                                }
-                            }
-                            .onEnded { value in
-                                defer {
-                                    dragStartTime = nil
-                                    isDraggingScroll = false
-                                    lastScrollTranslation = .zero
-                                }
-                                if isEditingURL {
-                                    urlFieldFocused = false
-                                    withAnimation(.snappy(duration: 0.2)) { isEditingURL = false }
-                                    return
-                                }
-                                if inputFieldFocused {
-                                    inputFieldFocused = false
-                                    return
-                                }
-                                if isDraggingScroll {
-                                    flushScrollIfNeeded(at: value.location, in: rect, force: true)
-                                    return
-                                }
-                                guard rect.contains(value.location) else { return }
-                                let u = max(0, min(1, (value.location.x - rect.minX) / max(rect.width, 1)))
-                                let v = max(0, min(1, (value.location.y - rect.minY) / max(rect.height, 1)))
-                                showTapRipple(at: value.location)
-                                Haptics.soft()
-                                sendAction([
-                                    "action": .string("tap"),
-                                    "u": .number(Double(u)),
-                                    "v": .number(Double(v))
-                                ])
-                            }
-                    )
+                    .overlay(alignment: .bottomTrailing) {
+                        zoomControlsOverlay
+                            .padding(10)
+                    }
                 } else if let err = errorMessage {
                     VStack(spacing: 12) {
                         Image(systemName: "globe")
@@ -378,6 +365,54 @@ struct CloudBrowserView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+        }
+    }
+
+    private var zoomControlsOverlay: some View {
+        AdaptiveGlassContainer(spacing: 6) {
+            if zoomScale <= 1.05 {
+                Button {
+                    Haptics.selection()
+                    requestedZoomScale = 2.2
+                    zoomRequestID += 1
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 20, height: 20)
+                }
+                .liquidGlassButton(circle: true)
+                .accessibilityLabel("放大画面")
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        Haptics.selection()
+                        isRemoteScrollMode.toggle()
+                    } label: {
+                        Image(systemName: "arrow.up.and.down")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(isRemoteScrollMode ? Theme.onAccent : Theme.ink)
+                            .frame(width: 20, height: 20)
+                    }
+                    .liquidGlassButton(prominent: isRemoteScrollMode, circle: true)
+                    .accessibilityLabel(isRemoteScrollMode ? "切换回平移画面" : "切换为滚动网页")
+
+                    Button {
+                        Haptics.selection()
+                        isRemoteScrollMode = false
+                        requestedZoomScale = 1.0
+                        zoomRequestID += 1
+                    } label: {
+                        Text(String(format: "%.1f×", zoomScale))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: 20)
+                    }
+                    .liquidGlassButton()
+                    .accessibilityLabel("重置缩放")
+                }
+            }
         }
     }
 
@@ -660,6 +695,9 @@ struct CloudBrowserView: View {
         }
         if resetFrame {
             frameSeq = 0
+            isRemoteScrollMode = false
+            requestedZoomScale = 1.0
+            zoomRequestID += 1
         }
         Task { @MainActor in
             isActing = true
@@ -676,26 +714,6 @@ struct CloudBrowserView: View {
         }
     }
 
-    private func flushScrollIfNeeded(at point: CGPoint, in rect: CGRect, force: Bool = false) {
-        let now = Date()
-        guard force || now.timeIntervalSince(lastScrollSentAt) >= 0.09 else { return }
-        let dx = pendingScrollDX
-        let dy = pendingScrollDY
-        guard abs(dx) >= 1.5 || abs(dy) >= 1.5 else { return }
-        pendingScrollDX = 0
-        pendingScrollDY = 0
-        lastScrollSentAt = now
-        let u = max(0, min(1, (point.x - rect.minX) / max(rect.width, 1)))
-        let v = max(0, min(1, (point.y - rect.minY) / max(rect.height, 1)))
-        sendAction([
-            "action": .string("scroll"),
-            "u": .number(Double(u)),
-            "v": .number(Double(v)),
-            "delta_x": .number(Double(dx)),
-            "delta_y": .number(Double(dy))
-        ])
-    }
-
     private func showTapRipple(at point: CGPoint) {
         tapPulse = false
         tapIndicator = point
@@ -710,16 +728,6 @@ struct CloudBrowserView: View {
         }
     }
 
-    private func aspectFitRect(imageSize: CGSize, in bounds: CGSize) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return CGRect(origin: .zero, size: bounds)
-        }
-        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
-        let w = imageSize.width * scale
-        let h = imageSize.height * scale
-        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
-    }
-
     private func friendlyError(_ error: Error) -> String {
         switch error {
         case APIError.http(403, _):
@@ -730,6 +738,219 @@ struct CloudBrowserView: View {
             return "请先登录账号"
         default:
             return "连接云浏览器失败，请稍后重试"
+        }
+    }
+}
+
+// MARK: - 原生 UIKit 缩放与平移画布
+
+private final class BrowserZoomScrollView: UIScrollView {
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
+private struct ZoomableBrowserCanvas: UIViewRepresentable {
+    let image: UIImage
+    let frameWidth: Int
+    let frameHeight: Int
+    let isKeyboardActive: Bool
+    let isRemoteScrollMode: Bool
+    let zoomRequestID: Int
+    let requestedZoomScale: CGFloat
+    let onDismissKeyboard: () -> Void
+    let onTap: (_ u: CGFloat, _ v: CGFloat, _ localPoint: CGPoint) -> Void
+    let onScroll: (_ u: CGFloat, _ v: CGFloat, _ dx: CGFloat, _ dy: CGFloat) -> Void
+    let onZoomChanged: (_ scale: CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> BrowserZoomScrollView {
+        let scrollView = BrowserZoomScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 5.0
+        scrollView.bouncesZoom = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.backgroundColor = .clear
+
+        let imageView = UIImageView(image: image)
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = true
+        scrollView.addSubview(imageView)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        scrollView.addGestureRecognizer(tap)
+
+        let remotePan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRemotePan(_:)))
+        remotePan.maximumNumberOfTouches = 1
+        remotePan.delegate = context.coordinator
+        scrollView.addGestureRecognizer(remotePan)
+
+        let coord = context.coordinator
+        coord.scrollView = scrollView
+        coord.imageView = imageView
+        coord.remotePan = remotePan
+        coord.lastZoomRequestID = zoomRequestID
+
+        scrollView.onLayout = { [weak coord] in
+            coord?.updateImageLayoutIfNeeded(force: false)
+            coord?.centerImage()
+        }
+
+        scrollView.isScrollEnabled = false
+        coord.updateImageLayoutIfNeeded(force: true)
+        coord.centerImage()
+        return scrollView
+    }
+
+    func updateUIView(_ scrollView: BrowserZoomScrollView, context: Context) {
+        let coord = context.coordinator
+        coord.parent = self
+        if let imageView = coord.imageView, imageView.image !== image {
+            imageView.image = image
+        }
+        coord.updateImageLayoutIfNeeded(force: false)
+        scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !isRemoteScrollMode
+
+        if coord.lastZoomRequestID != zoomRequestID {
+            coord.lastZoomRequestID = zoomRequestID
+            let clamped = min(max(requestedZoomScale, scrollView.minimumZoomScale), scrollView.maximumZoomScale)
+            scrollView.setZoomScale(clamped, animated: true)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var parent: ZoomableBrowserCanvas
+        weak var scrollView: BrowserZoomScrollView?
+        weak var imageView: UIImageView?
+        weak var remotePan: UIPanGestureRecognizer?
+
+        private var lastBoundsSize: CGSize = .zero
+        private var lastImageSize: CGSize = .zero
+        var lastZoomRequestID: Int = 0
+
+        private var pendingDX: CGFloat = 0
+        private var pendingDY: CGFloat = 0
+        private var lastScrollSentAt: Date = .distantPast
+
+        init(parent: ZoomableBrowserCanvas) {
+            self.parent = parent
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerImage()
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode
+            parent.onZoomChanged(scrollView.zoomScale)
+        }
+
+        func updateImageLayoutIfNeeded(force: Bool) {
+            guard let scrollView, let imageView else { return }
+            let bounds = scrollView.bounds.size
+            let imgSize = parent.image.size
+            guard bounds.width > 0, bounds.height > 0, imgSize.width > 0, imgSize.height > 0 else { return }
+
+            if !force && bounds == lastBoundsSize && imgSize == lastImageSize {
+                return
+            }
+
+            let prevZoom = scrollView.zoomScale
+            lastBoundsSize = bounds
+            lastImageSize = imgSize
+
+            let scale = min(bounds.width / imgSize.width, bounds.height / imgSize.height)
+            let fitSize = CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
+
+            scrollView.setZoomScale(1.0, animated: false)
+            imageView.frame = CGRect(origin: .zero, size: fitSize)
+            scrollView.contentSize = fitSize
+            if prevZoom > 1.02 && !force {
+                let restored = min(max(prevZoom, scrollView.minimumZoomScale), scrollView.maximumZoomScale)
+                scrollView.setZoomScale(restored, animated: false)
+            }
+            centerImage()
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode
+        }
+
+        func centerImage() {
+            guard let scrollView else { return }
+            let bounds = scrollView.bounds.size
+            let content = scrollView.contentSize
+            let offsetX = max(0, (bounds.width - content.width) * 0.5)
+            let offsetY = max(0, (bounds.height - content.height) * 0.5)
+            scrollView.contentInset = UIEdgeInsets(top: offsetY, left: offsetX, bottom: offsetY, right: offsetX)
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === remotePan, let scrollView else { return true }
+            return !parent.isKeyboardActive && (scrollView.zoomScale <= 1.02 || parent.isRemoteScrollMode)
+        }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended, let scrollView, let imageView else { return }
+            if parent.isKeyboardActive {
+                parent.onDismissKeyboard()
+                return
+            }
+            let pt = gr.location(in: imageView)
+            guard imageView.bounds.width > 0, imageView.bounds.height > 0, imageView.bounds.contains(pt) else { return }
+            let u = max(0, min(1, pt.x / imageView.bounds.width))
+            let v = max(0, min(1, pt.y / imageView.bounds.height))
+            let localPt = gr.location(in: scrollView)
+            let viewportPt = CGPoint(x: localPt.x - scrollView.contentOffset.x, y: localPt.y - scrollView.contentOffset.y)
+            parent.onTap(u, v, viewportPt)
+        }
+
+        @objc func handleRemotePan(_ gr: UIPanGestureRecognizer) {
+            guard let scrollView, let imageView else { return }
+            switch gr.state {
+            case .began:
+                pendingDX = 0
+                pendingDY = 0
+                gr.setTranslation(.zero, in: scrollView)
+            case .changed:
+                let step = gr.translation(in: scrollView)
+                gr.setTranslation(.zero, in: scrollView)
+                let shownW = max(imageView.frame.width, 1)
+                let shownH = max(imageView.frame.height, 1)
+                let scaleX = CGFloat(max(parent.frameWidth, 1)) / shownW
+                let scaleY = CGFloat(max(parent.frameHeight, 1)) / shownH
+                pendingDX += -step.x * scaleX
+                pendingDY += -step.y * scaleY
+                flushScroll(gr: gr, imageView: imageView, force: false)
+            case .ended, .cancelled:
+                flushScroll(gr: gr, imageView: imageView, force: true)
+            default:
+                break
+            }
+        }
+
+        private func flushScroll(gr: UIPanGestureRecognizer, imageView: UIImageView, force: Bool) {
+            let now = Date()
+            guard force || now.timeIntervalSince(lastScrollSentAt) >= 0.08 else { return }
+            let dx = pendingDX
+            let dy = pendingDY
+            guard abs(dx) >= 1.5 || abs(dy) >= 1.5 else { return }
+            pendingDX = 0
+            pendingDY = 0
+            lastScrollSentAt = now
+            let pt = gr.location(in: imageView)
+            let u = max(0, min(1, pt.x / max(imageView.bounds.width, 1)))
+            let v = max(0, min(1, pt.y / max(imageView.bounds.height, 1)))
+            parent.onScroll(u, v, dx, dy)
         }
     }
 }

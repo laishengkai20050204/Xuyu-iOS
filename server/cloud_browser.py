@@ -294,8 +294,8 @@ class CloudBrowserManager:
                 "Page.startScreencast",
                 {
                     "format": "jpeg",
-                    "quality": 76,
-                    "maxWidth": 1280,
+                    "quality": 82,
+                    "maxWidth": 1920,
                     "maxHeight": 2000,
                     "everyNthFrame": 1,
                 },
@@ -349,7 +349,7 @@ class CloudBrowserManager:
             pass
         res = await self._cdp_unlocked(
             "Page.captureScreenshot",
-            {"format": "jpeg", "quality": 76},
+            {"format": "jpeg", "quality": 82},
             timeout=6.0,
         )
         b64 = res.get("data") or ""
