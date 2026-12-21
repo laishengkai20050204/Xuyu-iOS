@@ -29,7 +29,7 @@ else:
     ipa = f"{base}/releases/download/{a.tag}/Xuyu.ipa"
 now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
 notes = a.commit_msg or f"构建 {a.build}"
-desc = "一个简洁的 AI 聊天 App，连接任何 OpenAI 兼容接口。对话只保存在手机上。"
+desc = "极简多引擎 AI 智能体客户端，支持多账号云端同步、工具调用与交互式产物。"
 
 version = {
     "version": a.version,

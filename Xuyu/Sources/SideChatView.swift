@@ -734,7 +734,7 @@ struct SideChatDrawer: View {
                                                     .tint(.white)
                                             } else if item.failed {
                                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .fill(Color.red.opacity(0.45))
+                                                    .fill(Theme.destructive.opacity(0.55))
                                                 Image(systemName: "exclamationmark.triangle.fill")
                                                     .font(.caption2)
                                                     .foregroundStyle(.white)

@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import struct
 import sys
@@ -1352,10 +1353,31 @@ class UserStore:
             except Exception as e:
                 log(f"[ephemeral] 清理过期临时对话 {row['id']} 失败：{e}")
 
+    def cleanup_codex_tmp(self, max_age_sec: int = 3600):
+        """清理超时的 Codex 插件克隆临时目录，防止磁盘累积（保留活跃 plugins/ 与 plugins.sha）。"""
+        tmp_dir = os.path.join(self.root_dir, ".codex-xuyu", ".tmp")
+        if not os.path.isdir(tmp_dir):
+            return
+        cutoff = time.time() - max_age_sec
+        try:
+            for name in os.listdir(tmp_dir):
+                if not name.startswith("plugins-clone-"):
+                    continue
+                path = os.path.join(tmp_dir, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        shutil.rmtree(path, ignore_errors=True)
+                        log(f"[codex] user={self.user_id} 已清理超时临时克隆目录 {name}")
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def maintenance(self):
-        """定期清理过期暂存文件与过期临时对话，并执行 WAL 被动 checkpoint。"""
+        """定期清理过期暂存文件、过期临时对话及 Codex 克隆残留，并执行 WAL 被动 checkpoint。"""
         self.cleanup_staging()
         self.cleanup_ephemeral()
+        self.cleanup_codex_tmp()
         try:
             with self.lock:
                 self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -2097,6 +2119,11 @@ class UserStore:
                 next_conv_to_start = meta["conv_id"]
                 t0 = snap.started_at or run_row.get("started_at") or run_row.get("created_at") or now
                 elapsed = max(0.0, float(now) - float(t0))
+                log(
+                    f"[run] user={self.user_id} run={run_id} engine={engine.id} "
+                    f"model={run_row.get('model') or ''} status={snap.status} "
+                    f"elapsed_ms={int(elapsed * 1000)} steps={len(steps)} err={snap.error or '-'}"
+                )
                 bark_payload = (
                     meta["conv_id"],
                     snap.status,
@@ -3307,7 +3334,6 @@ ROUTES = [
     ("DELETE", re.compile(rf"^/v2/schedules/{ID_RE}$"), "delete_schedule"),
     ("POST", re.compile(rf"^/v2/schedules/{ID_RE}/run$"), "run_schedule"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
-    ("GET", re.compile(rf"^/v2/runs/{ID_RE}/events$"), "legacy_events"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
 ]
 
@@ -3895,37 +3921,6 @@ class Handler(BaseHTTPRequestHandler):
             extra_headers={"ETag": etag},
         )
 
-    def r_legacy_events(self, run_id, query):
-        st = self.store
-        if not st.q1("SELECT id FROM runs WHERE id=?", (run_id,)):
-            return self._err(404, "没有这条任务。")
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.wfile.write(b": ok\n\n")
-        self.wfile.flush()
-        for _ in range(300):
-            st.sync_run(run_id)
-            run = st.q1("SELECT status, error, asst_msg_id FROM runs WHERE id=?", (run_id,))
-            if not run or run["status"] not in ("running", "queued"):
-                status = run["status"] if run else "done"
-                err = run["error"] if run else None
-                msg = st.q1("SELECT content FROM messages WHERE id=?", (run["asst_msg_id"],)) if run else None
-                if msg and msg.get("content"):
-                    ev1 = json.dumps({"seq": 1, "type": "content", "data": {"text": msg["content"]}}, ensure_ascii=False)
-                    self.wfile.write(f"data: {ev1}\n\n".encode())
-                ev2 = json.dumps({"seq": 2, "type": "end", "data": {"status": status, "error": err}}, ensure_ascii=False)
-                self.wfile.write(f"data: {ev2}\n\n".encode())
-                self.wfile.flush()
-                return
-            time.sleep(1.5)
-            self.wfile.write(b": ping\n\n")
-            self.wfile.flush()
-
     def do_GET(self):
         self._handle("GET")
 
@@ -3950,5 +3945,34 @@ if __name__ == "__main__":
         st = get_store(u.id)
         st.maintenance()
         st.recover_after_restart()
-    ThreadingHTTPServer.daemon_threads = True
-    ThreadingHTTPServer(LISTEN, Handler).serve_forever()
+    httpd = ThreadingHTTPServer(LISTEN, Handler)
+    httpd.daemon_threads = True
+    _shutting_down = threading.Event()
+
+    def _on_signal(signum, _frame):
+        if _shutting_down.is_set():
+            return
+        _shutting_down.set()
+        log(f"[server] 收到停机信号（{signum}），正在优雅退出…")
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        try:
+            LOOP.call_soon_threadsafe(LOOP.stop)
+        except Exception:
+            pass
+        with _stores_lock:
+            stores_snapshot = list(STORES.values())
+        for st in stores_snapshot:
+            try:
+                with st.lock:
+                    st.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    st.db.close()
+            except Exception as e:
+                log(f"[db] user={st.user_id} 退出清理提示：{e}")
+        log("[server] 已优雅退出。")

@@ -62,7 +62,7 @@ struct SettingsScreen: View {
                             } label: {
                                 navRow(
                                     icon: "puzzlepiece.extension.fill",
-                                    tint: .indigo,
+                                    tint: Theme.accent,
                                     title: "自定义 MCP",
                                     subtitle: enabledMCPCount > 0 ? "已启用 \(enabledMCPCount) 个" : (mcpServers.isEmpty ? "未配置" : "共 \(mcpServers.count) 个")
                                 )
@@ -77,7 +77,7 @@ struct SettingsScreen: View {
                             } label: {
                                 navRow(
                                     icon: "bell.badge.fill",
-                                    tint: .orange,
+                                    tint: Theme.accent,
                                     title: "消息通知（Bark）",
                                     subtitle: notif.barkEnabled ? "已开启" : "未开启"
                                 )
@@ -92,7 +92,7 @@ struct SettingsScreen: View {
                             } label: {
                                 navRow(
                                     icon: "clock.badge.checkmark",
-                                    tint: .mint,
+                                    tint: Theme.accent,
                                     title: "定时任务",
                                     subtitle: "定时执行与推送"
                                 )
@@ -118,7 +118,7 @@ struct SettingsScreen: View {
                             } label: {
                                 navRow(
                                     icon: "network",
-                                    tint: .teal,
+                                    tint: Theme.accent,
                                     title: "服务器与高级",
                                     subtitle: settings.isConfigured ? "已连接" : "待配置"
                                 )
@@ -143,7 +143,7 @@ struct SettingsScreen: View {
                             Text("退出登录 / 切换账号")
                                 .font(.system(size: 15, weight: .medium))
                         }
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Theme.destructive)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 13)
                         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -424,7 +424,7 @@ private struct ModelAndChatSettingsView: View {
                 if let statusNote {
                     Label(statusNote.text, systemImage: statusNote.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.footnote)
-                        .foregroundStyle(statusNote.ok ? .green : .red)
+                        .foregroundStyle(statusNote.ok ? Theme.success : Theme.destructive)
                         .listRowBackground(Theme.surface)
                 }
             }
@@ -561,7 +561,7 @@ private struct NotificationSettingsView: View {
                 if let note {
                     Label(note.text, systemImage: note.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.footnote)
-                        .foregroundStyle(note.ok ? .green : .red)
+                        .foregroundStyle(note.ok ? Theme.success : Theme.destructive)
                         .listRowBackground(Theme.surface)
                 }
             }
@@ -691,7 +691,7 @@ private struct ConnectionAdvancedView: View {
                 if let note {
                     Label(note.text, systemImage: note.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.footnote)
-                        .foregroundStyle(note.ok ? .green : .red)
+                        .foregroundStyle(note.ok ? Theme.success : Theme.destructive)
                         .textSelection(.enabled)
                         .listRowBackground(Theme.surface)
                 }
@@ -785,7 +785,7 @@ private struct ChangePasswordSheet: View {
                     if !confirmPassword.isEmpty && confirmPassword != newPassword {
                         Text("两次输入的新密码不一致")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .listRowBackground(Theme.surface)
                     }
                 } header: {
@@ -802,7 +802,7 @@ private struct ChangePasswordSheet: View {
                     Section {
                         Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .listRowBackground(Theme.surface)
                     }
                 }

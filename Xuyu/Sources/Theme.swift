@@ -14,6 +14,10 @@ enum Theme {
     static let accentSoft = dynamic(light: (0.925, 0.925, 0.914), dark: (0.141, 0.141, 0.153))
     /// 删除警示红（克制纯正的深红：#C83232 / #E54D4D）
     static let destructive = dynamic(light: (0.784, 0.196, 0.196), dark: (0.898, 0.302, 0.302))
+    /// 柔和成功绿（低饱和鼠尾草绿，不破坏黑白极简基调）
+    static let success = dynamic(light: (0.180, 0.490, 0.357), dark: (0.361, 0.722, 0.541))
+    /// 柔和提醒琥珀（低饱和暖琥珀）
+    static let warning = dynamic(light: (0.722, 0.478, 0.118), dark: (0.878, 0.643, 0.294))
 
     private static func dynamic(light: (CGFloat, CGFloat, CGFloat),
                                 dark: (CGFloat, CGFloat, CGFloat)) -> Color {

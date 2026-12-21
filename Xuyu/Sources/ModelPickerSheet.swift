@@ -148,7 +148,7 @@ struct ModelAndEffortSheet: View {
                     if let refreshError {
                         Label(refreshError, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .padding(.horizontal, 4)
                     }
 

@@ -167,7 +167,7 @@ struct MCPSettingsView: View {
                         if !item.allowed {
                             Text("权限受限")
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Theme.warning)
                         }
                     }
                     Text(item.endpointSummary)
@@ -193,10 +193,10 @@ struct MCPSettingsView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Theme.success)
                         Text("已连通 · 发现 \(testRes.toolCount) 个工具（\(testRes.elapsedMs) ms）")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Theme.success)
                     }
                     if !testRes.tools.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -217,7 +217,7 @@ struct MCPSettingsView: View {
             } else if let testErr {
                 Label(testErr, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.destructive)
                     .lineLimit(3)
             }
 
@@ -491,13 +491,13 @@ private struct MCPEditorSheet: View {
                     if let testInfo {
                         Label(testInfo.text, systemImage: testInfo.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.footnote)
-                            .foregroundStyle(testInfo.ok ? .green : .red)
+                            .foregroundStyle(testInfo.ok ? Theme.success : Theme.destructive)
                             .listRowBackground(Theme.surface)
                     }
                     if let errorMsg {
                         Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .listRowBackground(Theme.surface)
                     }
                 }
@@ -653,7 +653,7 @@ private struct MCPImportSheet: View {
                 if let feedback {
                     Label(feedback.text, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.footnote)
-                        .foregroundStyle(feedback.ok ? .green : .red)
+                        .foregroundStyle(feedback.ok ? Theme.success : Theme.destructive)
                 }
             }
             .padding(16)

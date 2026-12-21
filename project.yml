@@ -31,7 +31,7 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: 用麦克风把你说的话转成文字发给 AI。
         NSSpeechRecognitionUsageDescription: 把你说的话识别成文字，填进输入框。

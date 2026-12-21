@@ -303,7 +303,7 @@ private struct ScheduleEditorSheet: View {
                     Section {
                         Text(errorMsg)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .listRowBackground(Theme.surface)
                     }
                 }

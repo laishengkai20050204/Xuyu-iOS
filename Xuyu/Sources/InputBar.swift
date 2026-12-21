@@ -523,7 +523,7 @@ struct InputBar: View {
                 case .failed:
                     Text("上传失败")
                         .font(.system(size: 10))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Theme.destructive)
                 }
             }
 

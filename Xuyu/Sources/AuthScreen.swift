@@ -159,7 +159,7 @@ struct AuthScreen: View {
                                     if !confirmPassword.isEmpty && confirmPassword != password {
                                         Text("两次输入的密码不一致")
                                             .font(.caption)
-                                            .foregroundStyle(.red)
+                                            .foregroundStyle(Theme.destructive)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .padding(.leading, 6)
                                     }
@@ -170,17 +170,17 @@ struct AuthScreen: View {
                                 HStack(alignment: .top, spacing: 7) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.footnote)
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(Theme.destructive)
                                         .padding(.top, 1)
                                     Text(errorMessage)
                                         .font(.footnote)
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(Theme.destructive)
                                         .multilineTextAlignment(.leading)
                                     Spacer(minLength: 0)
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 9)
-                                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .background(Theme.destructive.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             }
 
                             Button {
