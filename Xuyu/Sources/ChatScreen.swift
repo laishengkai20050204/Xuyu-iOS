@@ -219,69 +219,59 @@ struct ChatScreen: View {
                 }
 
                 ToolbarItem(placement: .principal) {
-                    VStack(spacing: 1) {
-                        Menu {
-                            if store.current != nil {
-                                Button {
-                                    newTitle = store.current?.title ?? ""
-                                    renaming = true
-                                } label: { Label("重命名对话", systemImage: "pencil") }
-                                Button {
-                                    UIPasteboard.general.string = transcript()
-                                    Haptics.success()
-                                } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
-                                Divider()
-                                Button(role: .destructive) {
-                                    if let id = store.currentID { store.delete(id) }
-                                } label: { Label("删除这个对话", systemImage: "trash") }
-                                Divider()
-                            }
-                            if !settings.knownModels.isEmpty {
-                                ForEach(settings.modelGroups, id: \.0) { group, items in
-                                    Section(group) {
-                                        ForEach(Array(items.prefix(8))) { m in
-                                            Button {
-                                                Haptics.selection()
-                                                settings.model = m.id
-                                            } label: {
-                                                if m.id == settings.model {
-                                                    Label(m.label, systemImage: "checkmark")
-                                                } else {
-                                                    Text(m.label)
-                                                }
+                    Menu {
+                        if store.current != nil {
+                            Button {
+                                newTitle = store.current?.title ?? ""
+                                renaming = true
+                            } label: { Label("重命名对话", systemImage: "pencil") }
+                            Button {
+                                UIPasteboard.general.string = transcript()
+                                Haptics.success()
+                            } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
+                            Divider()
+                            Button(role: .destructive) {
+                                if let id = store.currentID { store.delete(id) }
+                            } label: { Label("删除这个对话", systemImage: "trash") }
+                            Divider()
+                        }
+                        if !settings.knownModels.isEmpty {
+                            ForEach(settings.modelGroups, id: \.0) { group, items in
+                                Section(group) {
+                                    ForEach(Array(items.prefix(8))) { m in
+                                        Button {
+                                            Haptics.selection()
+                                            settings.model = m.id
+                                        } label: {
+                                            if m.id == settings.model {
+                                                Label(m.label, systemImage: "checkmark")
+                                            } else {
+                                                Text(m.label)
                                             }
                                         }
                                     }
                                 }
-                                Divider()
                             }
-                            Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(headerTitle)
-                                    .font(store.current == nil
-                                          ? .system(size: 18, weight: .medium, design: .serif)
-                                          : .system(size: 16, weight: .medium))
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(Theme.tertiaryInk)
-                            }
-                            .frame(maxWidth: 210)
+                            Divider()
                         }
-                        .buttonStyle(.plain)
-
-                        if let activity = store.activity {
-                            Text(activity)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Theme.accent)
+                        Button { openSettings() } label: { Label("全部模型和设置", systemImage: "gearshape") }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(headerTitle)
+                                .font(store.current == nil
+                                      ? .system(size: 18, weight: .medium, design: .serif)
+                                      : .system(size: 16, weight: .medium))
+                                .foregroundStyle(Theme.ink)
                                 .lineLimit(1)
-                                .shimmer(true)
-                                .transition(.opacity)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
                     }
-                    .animation(.easeOut(duration: 0.2), value: store.activity)
+                    .buttonStyle(.plain)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
