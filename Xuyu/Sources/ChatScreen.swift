@@ -5,8 +5,11 @@ struct ChatScreen: View {
     @Environment(SettingsStore.self) private var settings
 
     @Binding var draft: String
+    @Binding var quotedText: String?
     var inputFocused: FocusState<Bool>.Binding
+    let hasSideChatActivity: Bool
     let openDrawer: () -> Void
+    let openSideChat: (String?) -> Void
     let openSettings: () -> Void
     let onNewChat: () -> Void
 
@@ -83,6 +86,20 @@ struct ChatScreen: View {
                         }
                     }
                     .animation(.spring(response: 0.36, dampingFraction: 0.86), value: messages.isEmpty)
+                    .environment(\.textSelectionActions, TextSelectionActions(
+                        onQuote: { snippet in
+                            withAnimation(.snappy(duration: 0.22)) {
+                                quotedText = snippet
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 80_000_000)
+                                inputFocused.wrappedValue = true
+                            }
+                        },
+                        onSideChat: { snippet in
+                            openSideChat(snippet)
+                        }
+                    ))
                     .softScrollEdge([.top, .bottom])
                     .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
                     .overlay(alignment: .bottom) {
@@ -144,7 +161,7 @@ struct ChatScreen: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                InputBar(text: $draft, focused: inputFocused, openSettings: openSettings)
+                InputBar(text: $draft, quotedText: $quotedText, focused: inputFocused, openSettings: openSettings)
                     .padding(.horizontal, 14)
                     .padding(.top, 6)
                     .padding(.bottom, 8)
@@ -238,8 +255,8 @@ struct ChatScreen: View {
                     .animation(.easeOut(duration: 0.2), value: store.activity)
                 }
 
-                if !messages.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !messages.isEmpty {
                         Button {
                             Haptics.selection()
                             onNewChat()
@@ -250,6 +267,24 @@ struct ChatScreen: View {
                         }
                         .accessibilityLabel("新建对话")
                     }
+
+                    Button {
+                        Haptics.tap()
+                        openSideChat(nil)
+                    } label: {
+                        Image(systemName: "sidebar.trailing")
+                            .font(.system(size: 16.5, weight: .regular))
+                            .foregroundStyle(Theme.ink)
+                            .overlay(alignment: .topTrailing) {
+                                if hasSideChatActivity {
+                                    Circle()
+                                        .fill(Theme.accent)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: 4, y: -3)
+                                }
+                            }
+                    }
+                    .accessibilityLabel("临时对话")
                 }
             }
             .alert("重命名对话", isPresented: $renaming) {

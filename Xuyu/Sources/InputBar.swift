@@ -13,6 +13,7 @@ struct InputBar: View {
     @StateObject private var speech = SpeechRecognizer()
 
     @Binding var text: String
+    @Binding var quotedText: String?
     var focused: FocusState<Bool>.Binding
     let openSettings: () -> Void
 
@@ -29,8 +30,12 @@ struct InputBar: View {
         uploads.compactMap(\.uploaded)
     }
 
+    private var trimmedQuote: String {
+        (quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var canSend: Bool {
-        !hasUploading && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty)
+        !hasUploading && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty || !trimmedQuote.isEmpty)
     }
 
     private var showStop: Bool { store.isBusy && !canSend }
@@ -42,13 +47,22 @@ struct InputBar: View {
     }
 
     private var hasTopBarChips: Bool {
-        !uploads.isEmpty || !store.referencedArtifacts.isEmpty
+        !uploads.isEmpty || !store.referencedArtifacts.isEmpty || !trimmedQuote.isEmpty
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // 0. 划词引用预览条（点 × 可清除）
+            if !trimmedQuote.isEmpty {
+                quoteBanner(trimmedQuote)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, uploads.isEmpty && store.referencedArtifacts.isEmpty ? 2 : 0)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // 1. 待上传附件与关联账号工件横滑条（仅在有内容时显示）
-            if hasTopBarChips {
+            if !uploads.isEmpty || !store.referencedArtifacts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(store.referencedArtifacts) { art in
@@ -59,7 +73,7 @@ struct InputBar: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.top, 12)
+                    .padding(.top, trimmedQuote.isEmpty ? 12 : 8)
                     .padding(.bottom, 4)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -93,6 +107,7 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: showStop)
         .animation(.snappy(duration: 0.24), value: uploads.count)
         .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
+        .animation(.snappy(duration: 0.24), value: trimmedQuote.isEmpty)
         .animation(.easeOut(duration: 0.2), value: speech.isRecording)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .sheet(isPresented: $showModelSheet) {
@@ -323,13 +338,53 @@ struct InputBar: View {
         Haptics.send()
         dismissKeyboard()
 
-        let payloadText = text
+        let rawBody = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = trimmedQuote
+        let payloadText: String
+        if !quote.isEmpty {
+            let quotedBlock = quote
+                .components(separatedBy: .newlines)
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+            payloadText = rawBody.isEmpty ? quotedBlock : "\(quotedBlock)\n\n\(rawBody)"
+        } else {
+            payloadText = text
+        }
         let payloadAtts = readyAttachments
         withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
             text = ""
+            quotedText = nil
             uploads.removeAll()
             store.send(payloadText, attachments: payloadAtts, config: settings.config)
         }
+    }
+
+    private func quoteBanner(_ quote: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Capsule()
+                .fill(Theme.accent)
+                .frame(width: 2.5, height: 24)
+            Text(quote)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.secondaryInk)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                Haptics.tap()
+                withAnimation(.snappy(duration: 0.2)) {
+                    quotedText = nil
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除引用")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func referencedArtifactChip(_ art: AccountArtifact) -> some View {

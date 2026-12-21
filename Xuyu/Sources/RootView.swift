@@ -1,17 +1,26 @@
 import SwiftUI
 
 struct RootView: View {
+    private enum SidePanel: Equatable {
+        case none
+        case leftHistory
+        case rightSide
+    }
+
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var drawerOpen = false
+    @State private var sideStore = SideChatStore()
+    @State private var panel: SidePanel = .none
     @State private var showSettings = false
     @State private var showAccountArtifacts = false
     @State private var dragTranslation: CGFloat = 0
     @State private var crossedThreshold = false
     @State private var drafts: [String: String] = [:]
+    @State private var quotes: [String: String] = [:]
     @FocusState private var inputFocused: Bool
+    @FocusState private var sideInputFocused: Bool
 
     private var activeDraftKey: String { store.currentID ?? "__new__" }
 
@@ -23,6 +32,20 @@ struct RootView: View {
                     drafts.removeValue(forKey: activeDraftKey)
                 } else {
                     drafts[activeDraftKey] = newValue
+                }
+            }
+        )
+    }
+
+    private var activeQuote: Binding<String?> {
+        Binding(
+            get: { quotes[activeDraftKey] },
+            set: { newValue in
+                let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if trimmed.isEmpty {
+                    quotes.removeValue(forKey: activeDraftKey)
+                } else {
+                    quotes[activeDraftKey] = trimmed
                 }
             }
         )
@@ -43,57 +66,104 @@ struct RootView: View {
 
     private var mainWorkspace: some View {
         GeometryReader { geo in
-            let drawerWidth = min(geo.size.width * 0.82, 316)
-            let rawOffset = (drawerOpen ? drawerWidth : 0) + dragTranslation
-            let clampedOffset = min(max(rawOffset, 0), drawerWidth)
-            let progress = drawerWidth > 0 ? clampedOffset / drawerWidth : 0
+            let leftWidth = min(geo.size.width * 0.82, 316)
+            let rightWidth = min(geo.size.width * 0.88, 360)
+            let baseOffset: CGFloat = {
+                switch panel {
+                case .none: return 0
+                case .leftHistory: return leftWidth
+                case .rightSide: return -rightWidth
+                }
+            }()
+            let rawOffset = baseOffset + dragTranslation
+            let clampedOffset: CGFloat = {
+                switch panel {
+                case .leftHistory: return min(max(rawOffset, 0), leftWidth)
+                case .rightSide: return min(max(rawOffset, -rightWidth), 0)
+                case .none: return min(max(rawOffset, -rightWidth), leftWidth)
+                }
+            }()
+            let leftProgress = leftWidth > 0 ? max(0, clampedOffset) / leftWidth : 0
+            let rightProgress = rightWidth > 0 ? max(0, -clampedOffset) / rightWidth : 0
+            let anyProgress = max(leftProgress, rightProgress)
 
             ZStack(alignment: .leading) {
                 // 左侧滑出历史抽屉（与主对话画布 1:1 联滑）
                 HistoryDrawer(
                     onSelect: { id in
                         store.select(id)
-                        setDrawer(false)
+                        setPanel(.none)
                     },
                     onNewChat: {
                         startFreshChat()
-                        setDrawer(false)
+                        setPanel(.none)
                     },
                     onOpenAccountArtifacts: {
-                        setDrawer(false)
+                        setPanel(.none)
                         showAccountArtifacts = true
                     },
                     onOpenSettings: {
-                        setDrawer(false)
+                        setPanel(.none)
                         showSettings = true
                     }
                 )
-                .frame(width: drawerWidth)
-                .offset(x: clampedOffset - drawerWidth)
-                .allowsHitTesting(progress > 0.01)
+                .frame(width: leftWidth)
+                .offset(x: clampedOffset - leftWidth)
+                .allowsHitTesting(leftProgress > 0.01)
 
-                // 主对话界面：向右滑动时整个会话栏 1:1 跟着一起右滑
+                // 右侧滑出临时对话抽屉（与主对话画布对称 1:1 联滑，未来可扩展更多右侧功能）
+                SideChatDrawer(
+                    sideStore: sideStore,
+                    sessionKey: activeDraftKey,
+                    conversationID: store.currentID,
+                    inputFocused: $sideInputFocused,
+                    onClose: { setPanel(.none) },
+                    onSendToMainQuote: { text in
+                        quotes[activeDraftKey] = text
+                        setPanel(.none)
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 240_000_000)
+                            inputFocused = true
+                        }
+                    }
+                )
+                .frame(width: rightWidth)
+                .offset(x: geo.size.width + clampedOffset)
+                .allowsHitTesting(rightProgress > 0.01)
+                .opacity(rightProgress > 0.001 ? 1 : 0)
+
+                // 主对话界面：左右滑动时整个会话栏 1:1 跟着联滑
                 ChatScreen(
                     draft: activeDraft,
+                    quotedText: activeQuote,
                     inputFocused: $inputFocused,
-                    openDrawer: { setDrawer(true) },
+                    hasSideChatActivity: sideStore.hasActivity(for: activeDraftKey),
+                    openDrawer: { setPanel(.leftHistory) },
+                    openSideChat: { snippet in openSideChat(with: snippet) },
                     openSettings: { openSettingsSheet() },
                     onNewChat: { startFreshChat() }
                 )
                 .offset(x: clampedOffset)
-                .shadow(color: .black.opacity(0.14 * progress), radius: 16, x: -4)
-                .allowsHitTesting(!drawerOpen)
+                .shadow(color: .black.opacity(0.14 * anyProgress), radius: 16, x: clampedOffset >= 0 ? -4 : 4)
+                .allowsHitTesting(panel == .none)
 
-                // 抽屉展开时覆盖在右移对话上的轻暗遮罩（随会话一起右移，轻点即收回）
-                if progress > 0.001 {
+                // 任意侧边抽屉展开时覆盖在主对话上的轻暗遮罩（随会话联滑，轻点即收回）
+                if anyProgress > 0.001 {
                     Color.black
-                        .opacity(0.24 * progress)
+                        .opacity(0.24 * anyProgress)
                         .ignoresSafeArea()
                         .offset(x: clampedOffset)
-                        .onTapGesture { setDrawer(false) }
+                        .onTapGesture { setPanel(.none) }
                 }
             }
-            .simultaneousGesture(drawerGesture(drawerWidth: drawerWidth, screenHeight: geo.size.height))
+            .simultaneousGesture(
+                drawerGesture(
+                    leftWidth: leftWidth,
+                    rightWidth: rightWidth,
+                    screenWidth: geo.size.width,
+                    screenHeight: geo.size.height
+                )
+            )
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
@@ -127,11 +197,21 @@ struct RootView: View {
                 store.connect(settings.config)
             } catch APIError.http(401, _) {
                 showSettings = false
-                drawerOpen = false
+                panel = .none
+                sideStore.clearAll()
+                quotes.removeAll()
                 store.clearLocalSessionData()
                 settings.signOut(notice: "登录已失效或账号已停用，请重新登录。")
             } catch {
                 store.connect(settings.config)
+            }
+        }
+        .onChange(of: settings.isSignedIn) { _, signedIn in
+            if !signedIn {
+                panel = .none
+                sideStore.clearAll()
+                quotes.removeAll()
+                drafts.removeAll()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -154,7 +234,7 @@ struct RootView: View {
         if host == "chat", let convID = parts.first, !convID.isEmpty {
             showSettings = false
             showAccountArtifacts = false
-            setDrawer(false)
+            setPanel(.none)
             store.select(convID)
             Task {
                 await store.refreshList()
@@ -162,14 +242,19 @@ struct RootView: View {
             }
         } else if host == "artifacts" {
             showSettings = false
-            setDrawer(false)
+            setPanel(.none)
             showAccountArtifacts = true
         }
     }
 
-    private func setDrawer(_ open: Bool) {
-        if open {
+    private func setPanel(_ target: SidePanel) {
+        if target != .none {
             inputFocused = false
+        }
+        if target != .rightSide {
+            sideInputFocused = false
+        }
+        if target == .leftHistory {
             Task {
                 await store.refreshList()
                 await store.refreshAccountArtifacts()
@@ -177,13 +262,29 @@ struct RootView: View {
         }
         crossedThreshold = false
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-            drawerOpen = open
+            panel = target
             dragTranslation = 0
+        }
+    }
+
+    private func openSideChat(with snippet: String?) {
+        inputFocused = false
+        let cleaned = snippet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleaned.isEmpty {
+            sideStore.setQuote(cleaned, for: activeDraftKey)
+        }
+        setPanel(.rightSide)
+        if !cleaned.isEmpty {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                sideInputFocused = true
+            }
         }
     }
 
     private func openSettingsSheet() {
         inputFocused = false
+        sideInputFocused = false
         showSettings = true
     }
 
@@ -191,31 +292,60 @@ struct RootView: View {
         store.startNewConversation()
         withAnimation(.snappy(duration: 0.22)) {
             drafts.removeValue(forKey: "__new__")
+            quotes.removeValue(forKey: "__new__")
+            sideStore.clear(for: "__new__")
         }
     }
 
-    private func drawerGesture(drawerWidth: CGFloat, screenHeight: CGFloat) -> some Gesture {
+    private func drawerGesture(
+        leftWidth: CGFloat,
+        rightWidth: CGFloat,
+        screenWidth: CGFloat,
+        screenHeight: CGFloat
+    ) -> some Gesture {
         DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > abs(dy) * 1.45 else { return }
-                if !drawerOpen {
-                    // 仅从屏幕左边缘 36pt（避开底部输入栏）向右滑动时 1:1 拖出抽屉，避免与内联幻灯片左右翻页、宽表格横向滚动冲突
-                    guard value.startLocation.x < 36,
-                          value.startLocation.y < screenHeight - 115,
-                          dx > 0 else { return }
-                    if inputFocused { inputFocused = false }
+
+                switch panel {
+                case .none:
+                    guard value.startLocation.y < screenHeight - 115 else { return }
+                    if value.startLocation.x < 36, dx > 0 {
+                        // 左边缘向右滑：1:1 拖出历史抽屉
+                        if inputFocused { inputFocused = false }
+                        dragTranslation = dx
+                        if dx > leftWidth * 0.26 && !crossedThreshold {
+                            crossedThreshold = true
+                            Haptics.selection()
+                        }
+                    } else if value.startLocation.x > screenWidth - 36, dx < 0 {
+                        // 右边缘向左滑：1:1 拖出右侧临时对话抽屉
+                        if inputFocused { inputFocused = false }
+                        dragTranslation = dx
+                        if -dx > rightWidth * 0.24 && !crossedThreshold {
+                            crossedThreshold = true
+                            Haptics.selection()
+                        }
+                    }
+
+                case .leftHistory:
+                    // 展开时只在右侧露出的会话区响应左滑收回，把抽屉内左滑留给列表行删除/重命名
+                    guard dx < 0, value.startLocation.x >= leftWidth - 24 else { return }
                     dragTranslation = dx
-                    if dx > drawerWidth * 0.26 && !crossedThreshold {
+                    if dx < -leftWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
-                } else if dx < 0 {
-                    // 展开时只在右侧露出的会话区响应左滑收回，把抽屉内的左滑完全让给列表行删除/重命名
-                    guard value.startLocation.x >= drawerWidth - 24 else { return }
+
+                case .rightSide:
+                    // 展开时只在左侧露出的会话边缘响应右滑收回，不干扰右侧抽屉内的划词与滚动
+                    let peekRight = screenWidth - rightWidth + 24
+                    guard dx > 0, value.startLocation.x <= peekRight else { return }
+                    if sideInputFocused { sideInputFocused = false }
                     dragTranslation = dx
-                    if dx < -drawerWidth * 0.24 && !crossedThreshold {
+                    if dx > rightWidth * 0.24 && !crossedThreshold {
                         crossedThreshold = true
                         Haptics.selection()
                     }
@@ -226,18 +356,33 @@ struct RootView: View {
                 let dy = value.translation.height
                 let velocity = value.predictedEndTranslation.width
                 let horizontal = abs(dx) > abs(dy) * 1.2
-                if !drawerOpen {
-                    if horizontal && value.startLocation.x < 36 && value.startLocation.y < screenHeight - 115 && (dx > drawerWidth * 0.26 || velocity > 220) {
-                        setDrawer(true)
+
+                switch panel {
+                case .none:
+                    let inVerticalZone = value.startLocation.y < screenHeight - 115
+                    if horizontal && inVerticalZone && value.startLocation.x < 36 && (dx > leftWidth * 0.26 || velocity > 220) {
+                        setPanel(.leftHistory)
+                    } else if horizontal && inVerticalZone && value.startLocation.x > screenWidth - 36 && (dx < -rightWidth * 0.24 || velocity < -220) {
+                        setPanel(.rightSide)
                     } else {
-                        setDrawer(false)
+                        setPanel(.none)
                     }
-                } else {
-                    let onChatPeek = value.startLocation.x >= drawerWidth - 24
-                    if horizontal && onChatPeek && (dx < -drawerWidth * 0.24 || velocity < -220) {
-                        setDrawer(false)
+
+                case .leftHistory:
+                    let onChatPeek = value.startLocation.x >= leftWidth - 24
+                    if horizontal && onChatPeek && (dx < -leftWidth * 0.24 || velocity < -220) {
+                        setPanel(.none)
                     } else {
-                        setDrawer(true)
+                        setPanel(.leftHistory)
+                    }
+
+                case .rightSide:
+                    let peekRight = screenWidth - rightWidth + 24
+                    let onChatPeek = value.startLocation.x <= peekRight
+                    if horizontal && onChatPeek && (dx > rightWidth * 0.24 || velocity > 220) {
+                        setPanel(.none)
+                    } else {
+                        setPanel(.rightSide)
                     }
                 }
             }
@@ -245,7 +390,7 @@ struct RootView: View {
 
     private func runDemo() async {
         func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
-        drawerOpen = false
+        panel = .none
         showSettings = false
         await wait(4)
         for ch in Demo.question {
@@ -257,11 +402,11 @@ struct RootView: View {
         drafts.removeValue(forKey: activeDraftKey)
         await wait(12)
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-            drawerOpen = true
+            panel = .leftHistory
         }
         await wait(3)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) {
-            drawerOpen = false
+            panel = .none
         }
         showSettings = true
         await wait(3)

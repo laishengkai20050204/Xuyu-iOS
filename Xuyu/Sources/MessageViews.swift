@@ -24,25 +24,19 @@ struct MessageRow: View, Equatable {
                         UserAttachmentsView(attachments: message.attachments)
                     }
                     if !message.content.isEmpty {
-                        Text(message.content)
-                            .font(.system(size: 16))
-                            .foregroundStyle(Theme.ink)
-                            .lineSpacing(3)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 10)
-                            .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            .contextMenu {
-                                copyButton(message.content)
-                                if let onEditUserMessage {
-                                    Button {
-                                        Haptics.tap()
-                                        onEditUserMessage(message.content)
-                                    } label: {
-                                        Label("重新编辑", systemImage: "pencil")
-                                    }
-                                }
+                        SelectableTextView(
+                            plainText: message.content,
+                            font: .systemFont(ofSize: 16),
+                            color: Theme.ink,
+                            lineSpacing: 3,
+                            fillsWidth: false,
+                            onEditMessage: onEditUserMessage.map { handler in
+                                { handler(message.content) }
                             }
+                        )
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 10)
+                        .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
                 }
             }
@@ -51,9 +45,6 @@ struct MessageRow: View, Equatable {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 AssistantBody(message: message, stopping: isStopping)
-                    .contextMenu {
-                        if !copyText.isEmpty { copyButton(copyText) }
-                    }
 
                 if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty || message.status == "error" || message.status == "stopped") {
                     MessageActions(
@@ -71,13 +62,6 @@ struct MessageRow: View, Equatable {
 
     private var copyText: String {
         message.content.hiddenStripped
-    }
-
-    private func copyButton(_ text: String) -> some View {
-        Button {
-            UIPasteboard.general.string = text.hiddenStripped
-            Haptics.success()
-        } label: { Label("复制", systemImage: "doc.on.doc") }
     }
 }
 
@@ -821,24 +805,31 @@ struct MarkdownBlockView: View, Equatable {
     var body: some View {
         switch block {
         case .heading(_, let level, let content):
-            Text(MarkdownText.inlineAttributed(content))
-                .font(headingFont(level))
-                .foregroundStyle(Theme.ink)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, level <= 2 ? 6 : 3)
+            SelectableTextView(
+                markdownAttributed: MarkdownText.inlineAttributed(content),
+                rawText: content,
+                font: headingUIFont(level),
+                color: Theme.ink,
+                lineSpacing: 3,
+                fillsWidth: true
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, level <= 2 ? 6 : 3)
 
         case .quote(_, let content):
-            Text(MarkdownText.inlineAttributed(content))
-                .font(.system(size: 15.5))
-                .foregroundStyle(Theme.secondaryInk)
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(Theme.accent.opacity(0.65)).frame(width: 2.5)
-                }
+            SelectableTextView(
+                markdownAttributed: MarkdownText.inlineAttributed(content),
+                rawText: content,
+                font: .systemFont(ofSize: 15.5),
+                color: Theme.secondaryInk,
+                lineSpacing: 4,
+                fillsWidth: true
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                Capsule().fill(Theme.accent.opacity(0.65)).frame(width: 2.5)
+            }
 
         case .divider:
             Rectangle()
@@ -850,23 +841,26 @@ struct MarkdownBlockView: View, Equatable {
             MarkdownTable(headers: headers, aligns: aligns, rows: rows)
 
         case .paragraph(_, let content):
-            Text(MarkdownText.paragraphAttributed(content))
-                .font(.system(size: 16.5))
-                .foregroundStyle(Theme.ink)
-                .lineSpacing(5)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            SelectableTextView(
+                markdownAttributed: MarkdownText.paragraphAttributed(content),
+                rawText: content,
+                font: .systemFont(ofSize: 16.5),
+                color: Theme.ink,
+                lineSpacing: 5,
+                fillsWidth: true
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
 
         case .code(_, let lang, let code):
             CodeBlock(language: lang, code: code)
         }
     }
 
-    private func headingFont(_ level: Int) -> Font {
+    private func headingUIFont(_ level: Int) -> UIFont {
         switch level {
-        case 1: return .system(size: 21, weight: .semibold, design: .serif)
-        case 2: return .system(size: 18.5, weight: .semibold)
-        default: return .system(size: 16.5, weight: .semibold)
+        case 1: return .xuyuSerif(size: 21, weight: .semibold)
+        case 2: return .systemFont(ofSize: 18.5, weight: .semibold)
+        default: return .systemFont(ofSize: 16.5, weight: .semibold)
         }
     }
 }
@@ -1006,12 +1000,15 @@ struct CodeBlock: View {
                 .frame(height: 0.5)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.system(size: 13.5, design: .monospaced))
-                    .foregroundStyle(Theme.ink)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(12)
+                SelectableTextView(
+                    plainText: code,
+                    font: .monospacedSystemFont(ofSize: 13.5, weight: .regular),
+                    color: Theme.ink,
+                    lineSpacing: 3,
+                    fillsWidth: false,
+                    wrapsLines: false
+                )
+                .padding(12)
             }
         }
         .background(Theme.codeBlock)
