@@ -64,6 +64,9 @@ PRIMARY = {
     "WebSearch": "query", "web_search": "query", "WebFetch": "url", "Task": "description", "Agent": "description",
     "Skill": "skill",
     "mcp__xuyu__web_search": "query",
+    "mcp__xuyu__search_conversations": "query",
+    "mcp__xuyu__recent_conversations": "limit",
+    "mcp__xuyu__read_conversation": "conversation",
     "mcp__xuyu__read_workspace_file": "file_path",
     "mcp__xuyu__write_outbox_file": "filename",
     "mcp__xuyu__emit_artifact": "title",
@@ -78,6 +81,9 @@ TOOL_LABELS = {
     "websearch": "搜索网页", "web_search": "搜索网页", "webfetch": "打开网页", "grep": "查找", "glob": "查找文件",
     "todowrite": "待办清单", "task": "子任务", "agent": "子任务", "toolsearch": "找工具",
     "mcp__xuyu__web_search": "搜索网页",
+    "mcp__xuyu__search_conversations": "搜索历史对话",
+    "mcp__xuyu__recent_conversations": "查看最近对话",
+    "mcp__xuyu__read_conversation": "读取历史对话",
     "mcp__xuyu__read_workspace_file": "读工作区文件",
     "mcp__xuyu__write_outbox_file": "写产物文件",
     "mcp__xuyu__list_tasks": "查看任务",
@@ -567,6 +573,80 @@ class ClaudeSDKAgent(AgentEngine):
                 return {"content": [{"type": "text", "text": "当前未接入任务查询。"}]}
             return {"content": [{"type": "text", "text": inspector.task_detail(user_id=inp.user_id, key=str(args.get("conversation", "")))}]}
 
+        cur_conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+
+        @tool(
+            "search_conversations",
+            "按关键词搜索当前账号下其他历史对话的标题与消息内容（支持空格分隔多词），返回命中的对话 ID、时间与上下文片段。",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词（支持空格分隔多个词）"},
+                    "limit": {"type": "integer", "description": "返回对话条数上限，默认 8，最大 15"},
+                },
+                "required": ["query"],
+            },
+        )
+        async def search_conversations(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入历史对话查询。"}]}
+            q = str(args.get("query") or "").strip()
+            lim = args.get("limit", 8)
+            res = inspector.search_conversations(
+                user_id=inp.user_id,
+                query=q,
+                limit=lim,
+                exclude_conv_id=cur_conv_id,
+            )
+            return {"content": [{"type": "text", "text": res}]}
+
+        @tool(
+            "recent_conversations",
+            "按最近更新时间倒序列出当前账号下的其他最近历史对话（含标题、conv_id、时间、消息数与摘要）。",
+            {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "返回对话数量，默认 10，最大 25"},
+                },
+            },
+        )
+        async def recent_conversations(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入历史对话查询。"}]}
+            lim = args.get("limit", 10)
+            res = inspector.recent_conversations(
+                user_id=inp.user_id,
+                limit=lim,
+                exclude_conv_id=cur_conv_id,
+            )
+            return {"content": [{"type": "text", "text": res}]}
+
+        @tool(
+            "read_conversation",
+            "分页读取当前账号下指定历史对话的具体消息与产物列表。先用 search_conversations 或 recent_conversations 定位，再用本工具精读上下文。",
+            {
+                "type": "object",
+                "properties": {
+                    "conversation": {"type": "string", "description": "目标对话的 conv_id 或标题关键词"},
+                    "offset": {"type": "integer", "description": "从第几条消息开始读取（0-based，默认 0）"},
+                    "limit": {"type": "integer", "description": "本次读取条数（默认 12，最大 30）"},
+                    "from_end": {"type": "boolean", "description": "设为 true 时直接读取该对话最后 limit 条消息"},
+                },
+                "required": ["conversation"],
+            },
+        )
+        async def read_conversation(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入历史对话查询。"}]}
+            res = inspector.read_conversation(
+                user_id=inp.user_id,
+                conversation=str(args.get("conversation") or ""),
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 12),
+                from_end=bool(args.get("from_end", False)),
+            )
+            return {"content": [{"type": "text", "text": res}]}
+
         @tool(
             "emit_artifact",
             "向用户的 iPhone 手机端直接交付一个文件产物（图片、图表 PNG/JPG、SVG、Excel、PDF、Word、单文件交互式 HTML、音视频、压缩包等）。"
@@ -826,6 +906,9 @@ class ClaudeSDKAgent(AgentEngine):
 
         tool_list = [
             web_search,
+            search_conversations,
+            recent_conversations,
+            read_conversation,
             list_tasks,
             task_detail,
             emit_artifact,
@@ -964,6 +1047,7 @@ class ClaudeSDKAgent(AgentEngine):
             "      * 若用户要修改/升级某个已有账号工件的界面或功能，请先读取其源码与最新 state，把新版文件写到 outbox 后调用 emit_artifact(..., scope=\"account\", artifact_id=\"原ID\")，系统会自动原地升级界面并 100% 保留用户已保存的状态数据！",
             "  - 如需回查会话工件或账号工件的最新状态与源码路径，可调用 mcp__xuyu__read_artifact_state。",
             "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
+            "跨对话检索规范：当用户提及“之前聊过 / 上次 / 昨天 / 另一个对话里 / 帮我翻一下之前写的…”等历史会话内容时，主动调用 mcp__xuyu__search_conversations（按关键词搜索）或 mcp__xuyu__recent_conversations（按时间回溯），定位到目标 conv_id 后再调用 mcp__xuyu__read_conversation 分页读取具体细节，不要凭空猜测。",
             "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
             f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
         ])
