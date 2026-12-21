@@ -243,6 +243,28 @@ private struct NotificationTestRespDTO: Decodable {
     let bark_url: String?
 }
 
+struct MCPOAuthStatus: Codable, Equatable, Hashable {
+    var status: String          // authorized / expired / none
+    var hasRefreshToken: Bool
+    var expiresAt: Double?
+    var authorizedAt: Double?
+    var clientID: String
+    var scope: String
+    var hasClientSecret: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, scope
+        case hasRefreshToken = "has_refresh_token"
+        case expiresAt = "expires_at"
+        case authorizedAt = "authorized_at"
+        case clientID = "client_id"
+        case hasClientSecret = "has_client_secret"
+    }
+
+    var isAuthorized: Bool { status == "authorized" }
+    var isExpired: Bool { status == "expired" }
+}
+
 struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
     var id: String
     var name: String
@@ -254,9 +276,10 @@ struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
     var env: [String: String]
     var enabled: Bool
     var allowed: Bool
+    var oauth: MCPOAuthStatus?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, transport, url, headers, command, args, env, enabled, allowed
+        case id, name, transport, url, headers, command, args, env, enabled, allowed, oauth
     }
 
     init(id: String = "",
@@ -268,7 +291,8 @@ struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
          args: [String] = [],
          env: [String: String] = [:],
          enabled: Bool = true,
-         allowed: Bool = true) {
+         allowed: Bool = true,
+         oauth: MCPOAuthStatus? = nil) {
         self.id = id
         self.name = name
         self.transport = transport
@@ -279,6 +303,7 @@ struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
         self.env = env
         self.enabled = enabled
         self.allowed = allowed
+        self.oauth = oauth
     }
 
     init(from decoder: Decoder) throws {
@@ -293,6 +318,7 @@ struct MCPServerItem: Identifiable, Codable, Equatable, Hashable {
         env = (try? c.decodeIfPresent([String: String].self, forKey: .env)) ?? [:]
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
         allowed = (try? c.decodeIfPresent(Bool.self, forKey: .allowed)) ?? true
+        oauth = try? c.decodeIfPresent(MCPOAuthStatus.self, forKey: .oauth)
     }
 
     var transportBadge: String {
@@ -360,6 +386,18 @@ private struct MCPUpsertBody: Encodable {
     let args: [String]?
     let env: [String: String]?
     let enabled: Bool
+    let oauth_client_id: String?
+    let oauth_client_secret: String?
+    let oauth_scope: String?
+}
+
+private struct MCPOAuthStartBody: Encodable {
+    let public_api_base: String?
+}
+
+private struct MCPOAuthStartResp: Decodable {
+    let authorize_url: String
+    let redirect_uri: String?
 }
 
 extension Conversation {
@@ -484,7 +522,11 @@ enum BackendAPI {
         return (res.data, res.allow_stdio ?? false)
     }
 
-    static func createMCP(_ item: MCPServerItem, config: APIConfig) async throws -> MCPServerItem {
+    static func createMCP(_ item: MCPServerItem,
+                          oauthClientID: String? = nil,
+                          oauthClientSecret: String? = nil,
+                          oauthScope: String? = nil,
+                          config: APIConfig) async throws -> MCPServerItem {
         let body = try JSONEncoder().encode(MCPUpsertBody(
             name: item.name,
             transport: item.transport,
@@ -493,12 +535,19 @@ enum BackendAPI {
             command: item.transport == "stdio" ? item.command : nil,
             args: item.transport == "stdio" ? item.args : nil,
             env: item.transport == "stdio" ? item.env : nil,
-            enabled: item.enabled
+            enabled: item.enabled,
+            oauth_client_id: item.transport == "stdio" ? nil : oauthClientID,
+            oauth_client_secret: item.transport == "stdio" ? nil : oauthClientSecret,
+            oauth_scope: item.transport == "stdio" ? nil : oauthScope
         ))
         return try await call("POST", "/mcp", config: config, body: body, as: MCPOneDTO.self).server
     }
 
-    static func updateMCP(_ item: MCPServerItem, config: APIConfig) async throws -> MCPServerItem {
+    static func updateMCP(_ item: MCPServerItem,
+                          oauthClientID: String? = nil,
+                          oauthClientSecret: String? = nil,
+                          oauthScope: String? = nil,
+                          config: APIConfig) async throws -> MCPServerItem {
         let body = try JSONEncoder().encode(MCPUpsertBody(
             name: item.name,
             transport: item.transport,
@@ -507,9 +556,29 @@ enum BackendAPI {
             command: item.transport == "stdio" ? item.command : nil,
             args: item.transport == "stdio" ? item.args : nil,
             env: item.transport == "stdio" ? item.env : nil,
-            enabled: item.enabled
+            enabled: item.enabled,
+            oauth_client_id: item.transport == "stdio" ? nil : oauthClientID,
+            oauth_client_secret: item.transport == "stdio" ? nil : oauthClientSecret,
+            oauth_scope: item.transport == "stdio" ? nil : oauthScope
         ))
         return try await call("PATCH", "/mcp/\(item.id)", config: config, body: body, as: MCPOneDTO.self).server
+    }
+
+    static func startMCPOAuth(id: String, config: APIConfig) async throws -> URL {
+        var apiBase: String? = config.v1Root
+        if let b = apiBase, b.hasSuffix("/v1") {
+            apiBase = String(b.dropLast(3))
+        }
+        let body = try JSONEncoder().encode(MCPOAuthStartBody(public_api_base: apiBase))
+        let res = try await call("POST", "/mcp/\(id)/oauth/start", config: config, body: body, as: MCPOAuthStartResp.self)
+        guard let url = URL(string: res.authorize_url) else {
+            throw APIError.badResponse
+        }
+        return url
+    }
+
+    static func revokeMCPOAuth(id: String, config: APIConfig) async throws -> MCPServerItem {
+        return try await call("POST", "/mcp/\(id)/oauth/revoke", config: config, body: Data("{}".utf8), as: MCPOneDTO.self).server
     }
 
     static func deleteMCP(id: String, config: APIConfig) async throws {
@@ -534,7 +603,10 @@ enum BackendAPI {
             command: item.transport == "stdio" ? item.command : nil,
             args: item.transport == "stdio" ? item.args : nil,
             env: item.transport == "stdio" ? item.env : nil,
-            enabled: item.enabled
+            enabled: item.enabled,
+            oauth_client_id: nil,
+            oauth_client_secret: nil,
+            oauth_scope: nil
         ))
         return try await call("POST", "/mcp/test", config: config, body: body, as: MCPTestResult.self)
     }

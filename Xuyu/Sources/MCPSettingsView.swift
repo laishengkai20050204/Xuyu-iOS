@@ -1,3 +1,4 @@
+import AuthenticationServices
 import SwiftUI
 
 // MARK: - 自定义 MCP 服务管理页（按账号隔离，支持 HTTP / SSE / Stdio、连通测试与 JSON 一键导入）
@@ -10,6 +11,7 @@ struct MCPSettingsView: View {
 
     @State private var loading = false
     @State private var testingIDs: Set<String> = []
+    @State private var authorizingIDs: Set<String> = []
     @State private var testResults: [String: MCPTestResult] = [:]
     @State private var testErrors: [String: String] = [:]
     @State private var editingServer: MCPServerItem?
@@ -168,6 +170,22 @@ struct MCPSettingsView: View {
                             Text("权限受限")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(Theme.warning)
+                        } else if item.transport != "stdio" {
+                            if item.oauth?.isAuthorized == true {
+                                Text("已授权")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Theme.success)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.success.opacity(0.12), in: Capsule())
+                            } else if item.oauth?.isExpired == true {
+                                Text("授权过期")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Theme.warning)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.warning.opacity(0.12), in: Capsule())
+                            }
                         }
                     }
                     Text(item.endpointSummary)
@@ -243,6 +261,55 @@ struct MCPSettingsView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(testing || !item.allowed)
+
+                if item.transport != "stdio" {
+                    let authorizing = authorizingIDs.contains(item.id)
+                    if item.oauth?.isAuthorized == true {
+                        Menu {
+                            Button {
+                                Task { await runOAuth(item) }
+                            } label: {
+                                Label("重新授权", systemImage: "arrow.clockwise")
+                            }
+                            Button(role: .destructive) {
+                                Task { await revokeOAuth(item) }
+                            } label: {
+                                Label("断开 OAuth 授权", systemImage: "xmark.circle")
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if authorizing {
+                                    ProgressView().controlSize(.mini).tint(Theme.success)
+                                } else {
+                                    Image(systemName: "person.badge.key.fill")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                Text(authorizing ? "授权中…" : "OAuth")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundStyle(Theme.success)
+                        }
+                        .disabled(authorizing)
+                    } else {
+                        Button {
+                            Task { await runOAuth(item) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if authorizing {
+                                    ProgressView().controlSize(.mini).tint(Theme.accent)
+                                } else {
+                                    Image(systemName: "person.badge.key")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                Text(authorizing ? "授权中…" : "OAuth 授权")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundStyle(item.oauth?.isExpired == true ? Theme.warning : Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(authorizing)
+                    }
+                }
 
                 Button {
                     editingServer = item
@@ -336,6 +403,44 @@ struct MCPSettingsView: View {
             testErrors[item.id] = error.localizedDescription
         }
     }
+
+    private func runOAuth(_ item: MCPServerItem) async {
+        authorizingIDs.insert(item.id)
+        testErrors.removeValue(forKey: item.id)
+        defer { authorizingIDs.remove(item.id) }
+        do {
+            let authURL = try await BackendAPI.startMCPOAuth(id: item.id, config: settings.config)
+            let callbackURL = try await WebAuthSessionHelper.authenticate(url: authURL, callbackScheme: "xuyu")
+            let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
+            let status = comps?.queryItems?.first(where: { $0.name == "status" })?.value ?? ""
+            let msg = comps?.queryItems?.first(where: { $0.name == "message" })?.value ?? ""
+            if status == "ok" {
+                Haptics.success()
+                await reload()
+                if let updated = servers.first(where: { $0.id == item.id }) {
+                    await runTest(updated)
+                }
+            } else {
+                alertMsg = msg.isEmpty ? "OAuth 授权未完成，请重试。" : msg
+            }
+        } catch let e as ASWebAuthenticationSessionError where e.code == .canceledLogin {
+            return
+        } catch {
+            alertMsg = error.localizedDescription
+        }
+    }
+
+    private func revokeOAuth(_ item: MCPServerItem) async {
+        Haptics.tap()
+        do {
+            let updated = try await BackendAPI.revokeMCPOAuth(id: item.id, config: settings.config)
+            upsertLocal(updated)
+            testResults.removeValue(forKey: item.id)
+            testErrors.removeValue(forKey: item.id)
+        } catch {
+            alertMsg = error.localizedDescription
+        }
+    }
 }
 
 // MARK: - 新建 / 编辑单个 MCP 弹窗
@@ -356,6 +461,10 @@ private struct MCPEditorSheet: View {
     @State private var argsText: String
     @State private var envText: String
     @State private var enabled: Bool
+    @State private var oauthClientID: String
+    @State private var oauthClientSecret = ""
+    @State private var oauthScope: String
+    @State private var showOAuthAdvanced = false
 
     @State private var saving = false
     @State private var testing = false
@@ -375,6 +484,8 @@ private struct MCPEditorSheet: View {
         _argsText = State(initialValue: item.args.joined(separator: " "))
         _envText = State(initialValue: item.env.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: "\n"))
         _enabled = State(initialValue: item.enabled)
+        _oauthClientID = State(initialValue: item.oauth?.clientID ?? "")
+        _oauthScope = State(initialValue: item.oauth?.scope ?? "")
     }
 
     private var draftItem: MCPServerItem {
@@ -473,6 +584,26 @@ private struct MCPEditorSheet: View {
                     } header: {
                         Text("请求头 Headers（选填）")
                     }
+
+                    Section {
+                        DisclosureGroup("OAuth 高级参数（选填，留空自动发现与注册）", isExpanded: $showOAuthAdvanced) {
+                            TextField("Client ID（选填）", text: $oauthClientID)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.footnote, design: .monospaced))
+                            SecureField(existing?.oauth?.hasClientSecret == true ? "已保存 Secret，留空保持不变" : "Client Secret（选填）", text: $oauthClientSecret)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.footnote, design: .monospaced))
+                            TextField("Scope（空格分隔，选填）", text: $oauthScope)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.footnote, design: .monospaced))
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .listRowBackground(Theme.surface)
+                    }
                 }
 
                 Section {
@@ -568,10 +699,28 @@ private struct MCPEditorSheet: View {
         defer { saving = false }
         do {
             let saved: MCPServerItem
+            let cid = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let csec = oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sc = oauthScope.trimmingCharacters(in: .whitespacesAndNewlines)
+            let passCID: String? = (transport == "stdio") ? nil : (cid == (existing?.oauth?.clientID ?? "") ? nil : cid)
+            let passCSec: String? = (transport == "stdio" || csec.isEmpty) ? nil : csec
+            let passScope: String? = (transport == "stdio") ? nil : (sc == (existing?.oauth?.scope ?? "") ? nil : sc)
             if existing != nil {
-                saved = try await BackendAPI.updateMCP(draftItem, config: settings.config)
+                saved = try await BackendAPI.updateMCP(
+                    draftItem,
+                    oauthClientID: passCID,
+                    oauthClientSecret: passCSec,
+                    oauthScope: passScope,
+                    config: settings.config
+                )
             } else {
-                saved = try await BackendAPI.createMCP(draftItem, config: settings.config)
+                saved = try await BackendAPI.createMCP(
+                    draftItem,
+                    oauthClientID: cid.isEmpty ? nil : cid,
+                    oauthClientSecret: passCSec,
+                    oauthScope: sc.isEmpty ? nil : sc,
+                    config: settings.config
+                )
             }
             Haptics.success()
             onSaved(saved)

@@ -258,6 +258,9 @@ struct RootView: View {
             showSettings = false
             setPanel(.none)
             showAccountArtifacts = true
+        } else if host == "mcp-oauth" {
+            // 由 ASWebAuthenticationSession 直接捕获回调；若外部浏览器打开则安全回到当前界面
+            return
         } else if host == "ask" {
             // 供 iOS 快捷指令 / 系统分享菜单调用：xuyu://ask?text=...(&side=1)
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)

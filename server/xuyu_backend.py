@@ -62,6 +62,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
 from engines._common import safe_urlopen, validate_url_target
+from mcp_oauth import (
+    consume_pending_state,
+    exchange_code_for_token,
+    oauth_public_dto,
+    refresh_oauth_token,
+    render_callback_html,
+    start_oauth_flow,
+)
 
 # 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)
@@ -402,6 +410,33 @@ def normalize_mcp_payload(body: dict, tools_mode: str, existing: dict | None = N
         cfg: dict = {"url": url}
         if headers:
             cfg["headers"] = headers
+        oauth = dict(ex_cfg.get("oauth")) if isinstance(ex_cfg.get("oauth"), dict) else {}
+        old_url = str(ex_cfg.get("url") or "").strip()
+        if old_url and old_url != url:
+            for k in ("access_token", "refresh_token", "expires_at", "authorized_at", "authorization_endpoint", "token_endpoint", "registration_endpoint", "issuer", "resource"):
+                oauth.pop(k, None)
+        if "oauth_client_id" in body:
+            cid = str(body.get("oauth_client_id") or "").strip()
+            if cid:
+                oauth["client_id"] = cid
+                oauth["manual_client"] = True
+            else:
+                oauth.pop("client_id", None)
+                oauth["manual_client"] = False
+        if "oauth_client_secret" in body:
+            csec = str(body.get("oauth_client_secret") or "").strip()
+            if csec:
+                oauth["client_secret"] = csec
+        if body.get("oauth_clear_secret"):
+            oauth.pop("client_secret", None)
+        if "oauth_scope" in body:
+            sc = str(body.get("oauth_scope") or "").strip()
+            if sc:
+                oauth["scope"] = sc
+            else:
+                oauth.pop("scope", None)
+        if oauth:
+            cfg["oauth"] = oauth
     else:
         command = str(body.get("command") if "command" in body else ex_cfg.get("command", "")).strip()
         if not command:
@@ -501,6 +536,11 @@ async def probe_mcp_server(transport: str, cfg: dict, allow_private: bool = Fals
         if hasattr(e, "exceptions") and getattr(e, "exceptions"):
             first = e.exceptions[0]
             msg = str(first).strip() or type(first).__name__
+        if transport in ("http", "sse") and re.search(r"\b401\b|unauthorized|invalid_token", msg, re.I):
+            return False, {
+                "error": {"message": "MCP 需要 OAuth 授权（401），请点击卡片上的「OAuth 授权」完成登录。"},
+                "needs_oauth": True,
+            }
         return False, {"error": {"message": f"MCP 连接失败：{msg[:220]}"}}
 
 
@@ -1149,6 +1189,7 @@ class UserStore:
             "env": cfg.get("env") or {},
             "enabled": bool(row.get("enabled", 1)),
             "allowed": allowed,
+            "oauth": oauth_public_dto(cfg.get("oauth")),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1284,12 +1325,126 @@ class UserStore:
             "data": self.list_mcp_servers(tools_mode),
         }
 
+    def resolve_mcp_headers(self, row: dict, cfg: dict, allow_private: bool = False) -> dict[str, str]:
+        """合并手动 Headers 与 OAuth access_token；令牌即将过期时自动 refresh 并回写 SQLite。"""
+        headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items() if str(k).strip()}
+        oauth = cfg.get("oauth")
+        if not isinstance(oauth, dict) or not str(oauth.get("access_token") or "").strip():
+            return headers
+        has_manual_auth = any(k.lower() == "authorization" for k in headers)
+        if has_manual_auth:
+            return headers
+
+        exp = oauth.get("expires_at")
+        try:
+            exp_ts = float(exp) if exp is not None else None
+        except (TypeError, ValueError):
+            exp_ts = None
+
+        if exp_ts is not None and exp_ts <= time.time() + 90 and oauth.get("refresh_token"):
+            refreshed = refresh_oauth_token(oauth, allow_private=allow_private)
+            if refreshed:
+                new_cfg = dict(cfg)
+                new_cfg["oauth"] = refreshed
+                oauth = refreshed
+                with self.lock:
+                    self.db.execute(
+                        "UPDATE mcp_servers SET config_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(new_cfg, ensure_ascii=False), time.time(), row["id"]),
+                    )
+                log(f"[mcp-oauth] user={self.user_id} mcp={row['name']} 已自动刷新 access_token")
+
+        tok = str(oauth.get("access_token") or "").strip()
+        tok_type = str(oauth.get("token_type") or "Bearer").strip() or "Bearer"
+        if tok:
+            headers["Authorization"] = f"{tok_type} {tok}"
+        return headers
+
+    def start_mcp_oauth(self, mid: str, tools_mode: str, public_api_base: str) -> tuple[int, dict]:
+        row = self.q1("SELECT * FROM mcp_servers WHERE id=?", (mid,))
+        if not row:
+            return 404, {"error": {"message": "没有这个 MCP 配置。"}}
+        if row["transport"] not in ("http", "sse"):
+            return 400, {"error": {"message": "仅远程 HTTP / SSE MCP 支持 OAuth 授权。"}}
+        cfg = _loads_json(row.get("config_json"), {})
+        url = str(cfg.get("url") or "").strip()
+        if not url:
+            return 400, {"error": {"message": "请先填写远程 MCP 地址。"}}
+        base = public_api_base.rstrip("/")
+        redirect_uri = f"{base}/v2/mcp/oauth/callback"
+        allow_priv = (tools_mode == "full")
+        try:
+            auth_url, updated_oauth = start_oauth_flow(
+                user_id=self.user_id,
+                mcp_id=mid,
+                mcp_url=url,
+                existing_oauth=cfg.get("oauth"),
+                redirect_uri=redirect_uri,
+                allow_private=allow_priv,
+            )
+        except ValueError as e:
+            return 400, {"error": {"message": str(e)}}
+        new_cfg = dict(cfg)
+        new_cfg["oauth"] = updated_oauth
+        with self.lock:
+            self.db.execute(
+                "UPDATE mcp_servers SET config_json=?, updated_at=? WHERE id=?",
+                (json.dumps(new_cfg, ensure_ascii=False), time.time(), mid),
+            )
+        return 200, {"authorize_url": auth_url, "redirect_uri": redirect_uri}
+
+    def complete_mcp_oauth(self, mid: str, token_data: dict, pending: dict) -> tuple[bool, str]:
+        with self.lock:
+            row = self.q1("SELECT * FROM mcp_servers WHERE id=?", (mid,))
+            if not row:
+                return False, ""
+            cfg = _loads_json(row.get("config_json"), {})
+            oauth = dict(cfg.get("oauth")) if isinstance(cfg.get("oauth"), dict) else {}
+            oauth.update({
+                "client_id": pending.get("client_id") or oauth.get("client_id") or "",
+                "client_secret": pending.get("client_secret") or oauth.get("client_secret") or "",
+                "redirect_uri": pending.get("redirect_uri") or oauth.get("redirect_uri") or "",
+                "issuer": pending.get("issuer") or oauth.get("issuer") or "",
+                "resource": pending.get("resource") or oauth.get("resource") or "",
+                "authorization_endpoint": pending.get("authorization_endpoint") or oauth.get("authorization_endpoint") or "",
+                "token_endpoint": pending.get("token_endpoint") or oauth.get("token_endpoint") or "",
+                "registration_endpoint": pending.get("registration_endpoint") or oauth.get("registration_endpoint") or "",
+            })
+            oauth.update(token_data)
+            cfg["oauth"] = oauth
+            self.db.execute(
+                "UPDATE mcp_servers SET config_json=?, updated_at=? WHERE id=?",
+                (json.dumps(cfg, ensure_ascii=False), time.time(), mid),
+            )
+            return True, row["name"]
+
+    def revoke_mcp_oauth(self, mid: str, tools_mode: str) -> tuple[int, dict]:
+        with self.lock:
+            row = self.q1("SELECT * FROM mcp_servers WHERE id=?", (mid,))
+            if not row:
+                return 404, {"error": {"message": "没有这个 MCP 配置。"}}
+            cfg = _loads_json(row.get("config_json"), {})
+            oauth = dict(cfg.get("oauth")) if isinstance(cfg.get("oauth"), dict) else {}
+            for k in ("access_token", "refresh_token", "expires_at", "authorized_at"):
+                oauth.pop(k, None)
+            if oauth:
+                cfg["oauth"] = oauth
+            else:
+                cfg.pop("oauth", None)
+            self.db.execute(
+                "UPDATE mcp_servers SET config_json=?, updated_at=? WHERE id=?",
+                (json.dumps(cfg, ensure_ascii=False), time.time(), mid),
+            )
+            updated = dict(self.db.execute("SELECT * FROM mcp_servers WHERE id=?", (mid,)).fetchone())
+        return 200, {"server": self._mcp_dto(updated, tools_mode)}
+
     def enabled_mcp_configs(self, tools_mode: str) -> dict[str, dict]:
         rows = self.q("SELECT * FROM mcp_servers WHERE enabled=1 ORDER BY created_at ASC")
+        allow_priv = (tools_mode == "full")
         out: dict[str, dict] = {}
         for r in rows:
             t = r["transport"]
-            if t == "stdio" and tools_mode != "full":
+            if t == "stdio" and not allow_priv:
                 continue
             cfg = _loads_json(r.get("config_json"), {})
             if t in ("http", "sse"):
@@ -1297,8 +1452,9 @@ class UserStore:
                 if not url:
                     continue
                 entry: dict = {"type": t, "url": url}
-                if cfg.get("headers"):
-                    entry["headers"] = cfg["headers"]
+                headers = self.resolve_mcp_headers(r, cfg, allow_private=allow_priv)
+                if headers:
+                    entry["headers"] = headers
                 out[r["name"]] = entry
             elif t == "stdio":
                 cmd = str(cfg.get("command") or "").strip()
@@ -3360,6 +3516,7 @@ ID_RE = r"([A-Za-z0-9_-]{6,64})"
 PUBLIC_ROUTES = [
     ("POST", re.compile(r"^/v2/auth/login$"), "auth_login"),
     ("POST", re.compile(r"^/v2/auth/register$"), "auth_register"),
+    ("GET", re.compile(r"^/v2/mcp/oauth/callback$"), "mcp_oauth_callback"),
 ]
 ROUTES = [
     ("GET", re.compile(r"^/v2/me$"), "me"),
@@ -3373,6 +3530,8 @@ ROUTES = [
     ("PATCH", re.compile(rf"^/v2/mcp/{ID_RE}$"), "update_mcp"),
     ("DELETE", re.compile(rf"^/v2/mcp/{ID_RE}$"), "delete_mcp"),
     ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/test$"), "test_mcp"),
+    ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/oauth/start$"), "mcp_oauth_start"),
+    ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/oauth/revoke$"), "mcp_oauth_revoke"),
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
@@ -3580,12 +3739,83 @@ class Handler(BaseHTTPRequestHandler):
         row = self.store.q1("SELECT * FROM mcp_servers WHERE id=?", (mcp_id,))
         if not row:
             return self._err(404, "没有这个 MCP 配置。")
-        if row["transport"] == "stdio" and self.user.tools_mode != "full":
+        allow_priv = (self.user.tools_mode == "full")
+        if row["transport"] == "stdio" and not allow_priv:
             return self._err(403, "当前账号为安全模式，无法运行本地 Stdio MCP。")
         cfg = _loads_json(row.get("config_json"), {})
-        fut = submit_coro(probe_mcp_server(row["transport"], cfg, allow_private=(self.user.tools_mode == "full")))
+        if row["transport"] in ("http", "sse"):
+            probe_cfg = dict(cfg)
+            probe_cfg["headers"] = self.store.resolve_mcp_headers(row, cfg, allow_private=allow_priv)
+        else:
+            probe_cfg = cfg
+        fut = submit_coro(probe_mcp_server(row["transport"], probe_cfg, allow_private=allow_priv))
         ok, resp = fut.result(timeout=18)
         self._send(200 if ok else 502, resp)
+
+    def _send_html(self, code: int, html_body: str):
+        body = html_body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def r_mcp_oauth_start(self, mcp_id, query):
+        body = self._body()
+        default_base = os.getenv("XUYU_PUBLIC_API_BASE", "https://rakazo.laiapi.cn:8443/xuyu/api").strip()
+        req_base = str(body.get("public_api_base") or "").strip()
+        public_base = req_base if req_base.lower().startswith(("https://", "http://")) else default_base
+        code, resp = self.store.start_mcp_oauth(mcp_id, self.user.tools_mode, public_base)
+        self._send(code, resp)
+
+    def r_mcp_oauth_revoke(self, mcp_id, query):
+        code, resp = self.store.revoke_mcp_oauth(mcp_id, self.user.tools_mode)
+        self._send(code, resp)
+
+    def r_mcp_oauth_callback(self, query):
+        def _param(k: str) -> str:
+            vals = query.get(k) or []
+            return str(vals[0]).strip() if vals else ""
+
+        err = _param("error")
+        err_desc = _param("error_description")
+        state = _param("state")
+        code = _param("code")
+
+        if err:
+            msg = f"授权被拒绝：{err_desc or err}"
+            deep = f"xuyu://mcp-oauth?status=error&message={quote(msg)}"
+            return self._send_html(200, render_callback_html(False, deep, "授权未完成", msg))
+
+        pending = consume_pending_state(state)
+        if not pending:
+            msg = "授权会话已过期或无效，请回到絮语重试。"
+            deep = f"xuyu://mcp-oauth?status=error&message={quote(msg)}"
+            return self._send_html(400, render_callback_html(False, deep, "授权已过期", msg))
+
+        if not code:
+            msg = "授权服务器未返回授权码（code）。"
+            deep = f"xuyu://mcp-oauth?status=error&message={quote(msg)}"
+            return self._send_html(400, render_callback_html(False, deep, "授权失败", msg))
+
+        try:
+            token_data = exchange_code_for_token(pending, code, allow_private=bool(pending.get("allow_private")))
+        except ValueError as e:
+            msg = str(e)
+            deep = f"xuyu://mcp-oauth?status=error&mcp_id={quote(pending['mcp_id'])}&message={quote(msg)}"
+            return self._send_html(502, render_callback_html(False, deep, "令牌交换失败", msg))
+
+        st = get_store(pending["user_id"])
+        ok, name = st.complete_mcp_oauth(pending["mcp_id"], token_data, pending)
+        if not ok:
+            msg = "对应的 MCP 配置已被删除。"
+            deep = f"xuyu://mcp-oauth?status=error&message={quote(msg)}"
+            return self._send_html(404, render_callback_html(False, deep, "配置不存在", msg))
+
+        log(f"[mcp-oauth] user={pending['user_id']} mcp={name} ({pending['mcp_id']}) 授权成功")
+        deep = f"xuyu://mcp-oauth?status=ok&mcp_id={quote(pending['mcp_id'])}"
+        return self._send_html(200, render_callback_html(True, deep, "授权成功", f"「{name}」已连接，正在返回絮语…"))
 
     def r_test_mcp_draft(self, query):
         body = self._body()
