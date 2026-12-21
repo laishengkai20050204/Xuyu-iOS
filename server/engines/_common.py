@@ -1,0 +1,686 @@
+"""三套智能体引擎（codex-sdk / openai-sdk / claude-sdk）共享基础设施。
+
+集中维护：
+- 全局共享并发信号量（防止 3.6GB 宿主机上多引擎叠加超发子进程）；
+- 带锁的上游模型缓存与 OpenAI/GPT 默认模型置顶排序；
+- SSRF URL 防护（兼容本机 Mihomo 198.18.0.0/15 Fake-IP 域名解析，同时拦截元数据/回环/私网地址）；
+- 统一系统提示词构造、跨引擎增量历史桥接、以及 emit_artifact / emit_card / ask_user /
+  read_artifact_state / MEMORY.md 纯业务构建函数，杜绝三引擎协议漂移。
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import shlex
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from typing import Any
+from urllib.parse import urlsplit
+
+from . import AgentInput, ArtifactRef, is_openai_model
+
+WORKDIR = os.getenv("CLAUDE_WORKDIR") or os.path.expanduser("~")
+MAX_CONCURRENT = int(os.getenv("XUYU_CLAUDE_MAX", "2"))
+EFFORT = os.getenv("XUYU_CLAUDE_EFFORT", "high")
+FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
+MAX_RUNTIME = int(os.getenv("XUYU_MAX_RUNTIME", "7200"))
+SEARCH_MODEL = os.getenv("XUYU_SEARCH_MODEL", "gpt-6.2-sol")
+SEARCH_FALLBACK_MODEL = os.getenv("XUYU_SEARCH_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+HISTORY_CHARS = 60000
+
+_sem_lock = threading.Lock()
+_sem_by_loop: dict[int, asyncio.Semaphore] = {}
+
+
+def get_global_semaphore() -> asyncio.Semaphore:
+    """返回当前事件循环下所有引擎共享的全局并发信号量。"""
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    with _sem_lock:
+        sem = _sem_by_loop.get(key)
+        if sem is None:
+            # 防止测试创建大量短命循环时字典膨胀
+            if len(_sem_by_loop) > 8:
+                _sem_by_loop.clear()
+            sem = asyncio.Semaphore(MAX_CONCURRENT)
+            _sem_by_loop[key] = sem
+        return sem
+
+
+# ---- 文本与路径小工具 ----
+
+def short(s: Any, n: int) -> str:
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def is_within_dir(path: str, base_dir: str) -> bool:
+    if not path or not base_dir:
+        return False
+    rp = os.path.realpath(path)
+    rb = os.path.realpath(base_dir)
+    return rp == rb or rp.startswith(rb + os.sep)
+
+
+_BASH_WRAPPER_RE = re.compile(r"^(?:/usr/bin/|/bin/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+(.+)$", re.S)
+
+
+def strip_bash_wrapper(cmd: str) -> str:
+    """剥掉 Codex 常见的 `/bin/bash -lc ...` 外壳，让手机端步骤条更简洁。"""
+    s = (cmd or "").strip()
+    try:
+        parts = shlex.split(s)
+        if len(parts) == 3 and os.path.basename(parts[0]) in ("bash", "sh", "zsh", "dash") and re.fullmatch(r"-[a-zA-Z]*c", parts[1]):
+            return parts[2].strip() or s
+    except ValueError:
+        pass
+    m = _BASH_WRAPPER_RE.match(s)
+    if m:
+        rest = m.group(1).strip()
+        if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"'):
+            return rest[1:-1].strip() or s
+        return rest or s
+    return s
+
+
+# ---- 上游模型缓存（带锁，避免并发冷缓存雪崩） ----
+
+_models_lock = threading.Lock()
+_models_cache: dict[str, Any] = {"at": 0.0, "list": []}
+NOT_CHAT = re.compile(r"image|banana|video|[itr]2v|kling|seedance|^wan\d|happyhorse|auto-review|embed|tts|whisper", re.I)
+NOT_WORKING = re.compile(r"^grok-|-\d{6}$", re.I)
+NOT_WORKING_IDS = {
+    "MiniMax-H3", "gpt-5.5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+    "gemini-3.8-flash-high", "gemini-4-argon", "minimax-m3.1-flash",
+}
+
+
+def upstream_models() -> list[str]:
+    now = time.time()
+    if now - _models_cache["at"] < 600 and _models_cache["list"]:
+        return list(_models_cache["list"])
+    with _models_lock:
+        if time.time() - _models_cache["at"] < 600 and _models_cache["list"]:
+            return list(_models_cache["list"])
+        base = (os.getenv("ANTHROPIC_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+        ids: list[str] = []
+        try:
+            req = urllib.request.Request(
+                base + "/v1/models?limit=1000",
+                headers={
+                    "x-api-key": token,
+                    "Authorization": f"Bearer {token}",
+                    "anthropic-version": "2023-06-01",
+                    "User-Agent": "xuyu-backend",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+            ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+            ids = [i for i in ids if not NOT_CHAT.search(i) and not NOT_WORKING.search(i) and i not in NOT_WORKING_IDS]
+        except Exception as e:
+            print(f"[models] 读取上游模型列表失败：{type(e).__name__}", flush=True)
+        if ids:
+            _models_cache["at"] = time.time()
+            _models_cache["list"] = ids
+            return list(ids)
+        return list(_models_cache["list"])
+
+
+def order_openai_models() -> tuple[list[str], str]:
+    """返回排序后的 GPT/o 模型列表（默认模型置顶）与默认模型 ID。"""
+    ids = [m for m in upstream_models() if is_openai_model(m)]
+    default = (os.getenv("XUYU_DEFAULT_MODEL") or "").strip()
+    if default and default in ids:
+        rest = sorted([m for m in ids if m != default], reverse=True)
+        return [default] + rest, default
+    ids.sort(reverse=True)
+    return ids, default
+
+
+# ---- SSRF 防护（兼容本机 Mihomo Fake-IP 198.18.0.0/15） ----
+
+_ALWAYS_BLOCKED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),   # AWS/GCP/腾讯云元数据与链路本地
+    ipaddress.ip_network("224.0.0.0/4"),      # 组播
+    ipaddress.ip_network("240.0.0.0/4"),      # 保留
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+_PRIVATE_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),      # 回环
+    ipaddress.ip_network("10.0.0.0/8"),       # RFC1918
+    ipaddress.ip_network("172.16.0.0/12"),    # RFC1918
+    ipaddress.ip_network("192.168.0.0/16"),   # RFC1918
+    ipaddress.ip_network("100.64.0.0/10"),    # CGNAT / 内网隧道
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),         # IPv6 ULA
+)
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+_BLOCKED_HOST_EXACT = {
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.tencentyun.com",
+    "instance-data",
+}
+
+
+def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool, is_literal: bool) -> str | None:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    for net in _ALWAYS_BLOCKED_NETS:
+        if ip_obj in net:
+            return f"拒绝访问受限地址（{ip_obj}）。"
+    if not allow_private:
+        for net in _PRIVATE_NETS:
+            if ip_obj in net:
+                return f"安全模式下禁止访问本机或内网地址（{ip_obj}）。"
+        # 直接填写裸 Fake-IP 拒绝；但域名经本机代理 DNS 解析落入 198.18.0.0/15 允许放行
+        if is_literal and ip_obj in _FAKE_IP_NET:
+            return f"安全模式下禁止访问保留网段地址（{ip_obj}）。"
+    return None
+
+
+def validate_url_target(url: str, *, allow_private: bool = False) -> tuple[bool, str]:
+    """校验出站 URL，拦截云元数据地址；safe 模式额外拦截回环与私网地址。"""
+    u = (url or "").strip()
+    p = urlsplit(u)
+    if p.scheme.lower() not in ("http", "https"):
+        return False, "URL 必须以 http:// 或 https:// 开头。"
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "URL 缺少有效主机名。"
+
+    if host in ("metadata.google.internal", "metadata.goog", "metadata.tencentyun.com", "instance-data"):
+        return False, f"拒绝访问云元数据主机（{host}）。"
+
+    if not allow_private:
+        if host in _BLOCKED_HOST_EXACT or host.endswith((".localhost", ".local", ".internal")):
+            return False, f"安全模式下禁止访问本机或内网主机（{host}）。"
+
+    # 若主机本身是 IP 字面量，直接校验
+    try:
+        lit_ip = ipaddress.ip_address(host)
+    except ValueError:
+        lit_ip = None
+
+    if lit_ip is not None:
+        err = _check_ip(lit_ip, allow_private=allow_private, is_literal=True)
+        return (False, err) if err else (True, "")
+
+    port = p.port or (443 if p.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        # 代理环境下极少数域名仅在远端解析；已排除本地/元数据域名，放行给代理
+        return True, ""
+    except Exception as e:
+        return False, f"解析主机失败：{e}"
+
+    for info in infos:
+        addr_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr_str.split("%", 1)[0])
+        except ValueError:
+            continue
+        err = _check_ip(ip_obj, allow_private=allow_private, is_literal=False)
+        if err:
+            return False, err
+    return True, ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_private: bool = False):
+        super().__init__()
+        self.allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, err = validate_url_target(newurl, allow_private=self.allow_private)
+        if not ok:
+            raise urllib.error.URLError(err)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def safe_urlopen(req: urllib.request.Request, *, timeout: float = 18.0, allow_private: bool = False):
+    ok, err = validate_url_target(req.full_url, allow_private=allow_private)
+    if not ok:
+        raise ValueError(err)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_private=allow_private))
+    return opener.open(req, timeout=timeout)
+
+
+def fetch_url_text(url: str, *, allow_private: bool = False) -> str:
+    u = (url or "").strip()
+    ok, err = validate_url_target(u, allow_private=allow_private)
+    if not ok:
+        return err
+    req = urllib.request.Request(
+        u,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) XuyuAgent/2.7",
+            "Accept": "text/html,application/json,text/plain,*/*",
+        },
+    )
+    try:
+        with safe_urlopen(req, timeout=18, allow_private=allow_private) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            raw = resp.read(200_000)
+            text = raw.decode("utf-8", errors="replace")
+            if "html" in ctype.lower():
+                text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
+                text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
+                text = re.sub(r"<[^>]+>", " ", text)
+                text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > 20000:
+                text = text[:20000] + "\n…（正文已截断）"
+            return text or "（页面内容为空）"
+    except urllib.error.HTTPError as e:
+        return f"抓取网页失败：HTTP {e.code}"
+    except Exception as e:
+        return f"抓取网页失败：{type(e).__name__}: {e}"
+
+
+# ---- 跨引擎增量历史桥接 ----
+
+def format_missed_history(history: list[dict], synced_ord: int | None, char_budget: int = 24000) -> str:
+    """当用户中途切换引擎再切回原引擎时，把中间缺失的对话轮次格式化为桥接上下文。"""
+    if not synced_ord or synced_ord <= 0 or not history:
+        return ""
+    missed = [m for m in history if int(m.get("ord") or 0) > synced_ord and (m.get("content") or "").strip()]
+    if not missed:
+        return ""
+    selected: list[str] = []
+    total = 0
+    for m in reversed(missed):
+        c = (m.get("content") or "").strip()
+        total += len(c)
+        if total > char_budget and selected:
+            break
+        selected.append(f"{'用户' if m.get('role') == 'user' else '助手'}：{c}")
+    if not selected:
+        return ""
+    return (
+        "[此前你暂停期间，用户在本对话中使用其他模型进行了以下补充交流，请无缝衔接上下文]\n\n"
+        + "\n\n".join(reversed(selected))
+        + "\n\n---"
+    )
+
+
+# ---- 统一系统提示词 ----
+
+def build_system_instructions(
+    inp: AgentInput,
+    *,
+    engine_kind: str,
+    others_brief: str = "",
+    skipped_mcp_notes: list[str] | None = None,
+) -> str:
+    """三引擎统一的系统指令构造器（engine_kind: 'claude' | 'codex' | 'openai'）。"""
+    is_safe = (inp.tools_mode == "safe")
+    tp = "mcp__xuyu__" if engine_kind == "claude" else ""
+    fetch_tool = "WebFetch" if engine_kind == "claude" else "fetch_url"
+
+    dev = (inp.client_device or "").strip().lower()
+    if dev == "desktop":
+        device_line = (
+            "当前用户设备：电脑端（Desktop 宽屏）。回复与 HTML/SVG 工件可充分利用宽屏空间，"
+            "适度使用多栏看板、横向对比卡片或宽表格。"
+        )
+    elif dev == "pad":
+        device_line = (
+            "当前用户设备：平板端（iPad 中等屏幕）。回复与 HTML/SVG 工件建议使用紧凑两栏或自适应布局，"
+            "兼顾触控点击面积与信息密度。"
+        )
+    else:
+        device_line = (
+            "当前用户设备：手机端（iPhone 竖屏窄屏）。回复与 HTML/SVG 工件请优先移动端单列紧凑排版，"
+            "避免超过 4 列的宽表格与过长单行代码；交互式 HTML 与 SVG 会在消息流中直接内联渲染（也可点击全屏），"
+            "请确保在 340px~390px 窄屏宽度下触控顺手、无横向溢出、核心内容首屏可见。"
+        )
+
+    lines = [
+        "你在「絮语」里和用户对话。絮语是用户自己的跨端个人智能体工作台，回复支持清晰的 Markdown（标题、表格、代码块），直奔重点。",
+        device_line,
+        f"这是对话「{inp.title}」。",
+        f"本对话专属工作区目录：{inp.workspace_dir}",
+        f"  - 用户上传的附件存放于：{inp.inbox_dir}",
+        f"  - 你生成的交付文件请放到：{inp.outbox_dir}",
+    ]
+    if is_safe:
+        lines.append(
+            "当前账号处于安全工作区模式：不能执行宿主机命令或访问工作区以外的系统文件。"
+            f"读取用户上传的文件请用 {tp}read_workspace_file；生成 HTML/SVG/CSV/MD/代码等交付文件请用 {tp}write_outbox_file，"
+            f"再用 {tp}emit_artifact 交付给用户。"
+        )
+    else:
+        lines.append(f"  - 临时脚本可放 {inp.scratch_dir}")
+        if engine_kind == "codex":
+            host_tools = "完整的终端命令与文件读写/补丁编辑权限（Codex 运行时）"
+            check_hint = "主动执行命令或读取文件"
+        elif engine_kind == "claude":
+            host_tools = "完整的 Bash、Read、Edit、Write 等本机工具权限"
+            check_hint = "主动调用 Bash / Read 等工具"
+        else:
+            host_tools = "完整的 bash、read_file、write_file、edit_file 等本机工具权限"
+            check_hint = "主动调用 bash / read_file"
+        lines.append(
+            f"【完整宿主机权限】你直接运行在用户自己的这台 Ubuntu 服务器上，拥有{host_tools}。"
+            "凡涉及查询本机运行中的进程、systemd 服务、监听端口、日志、项目目录（如 /home/ubuntu、/opt、/var 等）或文件状态的问题，"
+            f"必须{check_hint}实地检查后再回答，禁止凭空猜测或声称自己无法查看服务器进程或文件。"
+        )
+
+    lines.extend([
+        "双向 Artifact 与交互提问规范：",
+        f"  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 {tp}emit_artifact。",
+        "  - 【硬性规则·工件浅色/深色双主题适配】凡是生成 HTML、SVG 或代码块内可视化工件，必须同时完整适配浅色与深色两套模式，严禁写死纯白背景（#fff）或仅在浅色下可见的深色文字/边框！",
+        "      * App 渲染工件时会严格跟随软件当前的浅色/深色外观，自动设置 prefers-color-scheme、html[data-theme=\"light\"|\"dark\"]、html.dark、window.xuyu.theme（并支持 window.xuyu.onThemeChange(fn) 实时切换回调）；",
+        "      * App 已预注入与絮语暖纸风格一致的 CSS 变量：--xuyu-bg、--xuyu-surface、--xuyu-surface-subtle、--xuyu-ink、--xuyu-secondary-ink、--xuyu-tertiary-ink、--xuyu-border、--xuyu-accent、--xuyu-accent-soft；",
+        "      * 编写 HTML/SVG 时必须声明 <meta name=\"color-scheme\" content=\"light dark\">，优先直接使用上述 --xuyu-* CSS 变量，并对自定义配色同时用 @media (prefers-color-scheme: dark) 与 html[data-theme=\"dark\"] 双重覆盖；若使用 Canvas/Chart.js/ECharts 等脚本绘图，必须读取 window.xuyu.theme 并注册 window.xuyu.onThemeChange(theme => ...) 动态重绘。",
+        "      * 若 HTML 工件内嵌了 <iframe> 映射外部 Web 应用，请给 iframe 容器设置合理的最小高度（如 min-height: 560px，且在全屏下可占满剩余高度），避免在消息流内联渲染时塌陷到默认 150px。",
+        "  - 编写交互式 HTML 页面时，App 会自动注入 window.xuyu 桥接对象，并自动监听页面内带 name/id/data-xuyu-key 的表单控件变更实时同步到服务器：",
+        "      * window.xuyu.state：服务器上保存的最新状态对象（页面重开自动恢复并回填表单）；",
+        "      * window.xuyu.setState(obj)：自定义状态变更时调用，350ms 防抖静默同步到服务器，下一轮你能直接看到；",
+        "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，静默落库并立刻带着最新状态唤醒你继续执行（聊天界面不产生多余气泡）。",
+        f"  - 遇到核心指标或可勾选待办清单时，调用 {tp}emit_card（checklist 的勾选状态会自动实时同步给你）。",
+        f"  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 {tp}ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑；用户点选提交后你会直接收到最新状态并无缝接话，不要向用户复述原始 JSON。",
+        "  - 会话工件 vs 账号工件（scope 解耦）：",
+        "      * 默认 scope=\"session\"（随本对话存在、删对话即清理），适合临时分析图表、提问表单（ask_user）、一次性报告；",
+        "      * 若用户明确想要一个可反复使用的长期微应用/追踪面板/常驻待办清单，或要求保存到「我的工件」，请设 scope=\"account\"；",
+        f"      * 若用户要修改/升级某个已有账号工件的界面或功能，请先读取其源码与最新 state，把新版文件写到 outbox 后调用 {tp}emit_artifact(..., scope=\"account\", artifact_id=\"原ID\")，系统会自动原地升级界面并 100% 保留用户已保存的状态数据！",
+        f"  - 如需回查会话工件或账号工件的最新状态与源码路径，可调用 {tp}read_artifact_state。",
+        f"联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 {tp}web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 {fetch_tool} 抓取。",
+        f"跨对话检索规范：当用户提及“之前聊过 / 上次 / 昨天 / 另一个对话里 / 帮我翻一下之前写的…”等历史会话内容时，主动调用 {tp}search_conversations（按关键词搜索）或 {tp}recent_conversations（按时间回溯），定位到目标 conv_id 后再调用 {tp}read_conversation 分页读取具体细节，不要凭空猜测。",
+        f"想知道有哪些后台任务在跑，用 {tp}list_tasks 和 {tp}task_detail 查看，不要猜。",
+        f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
+    ])
+    if inp.custom_mcp_servers:
+        names = "、".join(sorted(inp.custom_mcp_servers.keys()))
+        lines.append(f"【用户已启用的自定义 MCP 服务】{names}（可直接调用这些服务暴露的工具完成任务）。")
+    if skipped_mcp_notes:
+        lines.extend(skipped_mcp_notes)
+    if inp.account_artifacts_catalog:
+        cat_lines = ["【当前账号的常驻工作台工件目录（按需用 read_artifact_state 读取最新状态或源码路径）】"]
+        for a in inp.account_artifacts_catalog[:40]:
+            desc = f" — {a['description']}" if a.get("description") else ""
+            cat_lines.append(
+                f"- 「{a.get('title') or a.get('id')}」 id={a['id']} ({a.get('kind')}, v{a.get('content_rev', 1)}, state_rev={a.get('state_rev', 1)}){desc}"
+            )
+        lines.append("\n".join(cat_lines))
+    if inp.memory_path and os.path.isfile(inp.memory_path):
+        try:
+            mem = open(inp.memory_path, encoding="utf-8").read().strip()
+            if mem:
+                lines.append("【跨对话长期记忆（MEMORY.md）】\n" + mem[:8000])
+        except Exception:
+            pass
+    lines.append(f"长期记忆规范：如用户明确让你记住偏好、约定或长期背景，调用 {tp}update_memory 维护 MEMORY.md。")
+    if others_brief:
+        lines.append("当前其他后台任务：\n" + others_brief)
+    if inp.system_prompt:
+        lines.append(inp.system_prompt)
+    return "\n".join(lines)
+
+
+# ---- 三引擎统一的 Xuyu 业务工具纯函数（消除协议差异） ----
+
+def build_emit_artifact_ref(
+    inp: AgentInput,
+    *,
+    file_path: str,
+    title: str = "",
+    kind: str = "",
+    mode: str = "",
+    scope: str = "session",
+    artifact_id: str = "",
+    description: str = "",
+) -> tuple[ArtifactRef | None, str]:
+    """解析并校验 emit_artifact 参数，返回 (ArtifactRef | None, 反馈文案)。"""
+    is_safe = (inp.tools_mode == "safe")
+    raw_path = (file_path or "").strip()
+    t_title = (title or "").strip()
+    t_kind = (kind or "").strip().lower()
+    t_mode = (mode or "").strip().lower()
+    t_scope = (scope or "session").strip().lower()
+    target_aid = (artifact_id or "").strip()
+    t_desc = (description or "").strip()[:120]
+    if t_mode not in ("static", "synced", "prompt"):
+        t_mode = ""
+    if t_scope not in ("session", "account"):
+        t_scope = "account" if target_aid else "session"
+    if target_aid:
+        t_scope = "account"
+    if not raw_path:
+        return None, "登记产物失败：file_path 不能为空。"
+
+    candidates = [raw_path]
+    if not os.path.isabs(raw_path):
+        candidates = [
+            os.path.join(inp.outbox_dir, raw_path),
+            os.path.join(inp.workspace_dir, raw_path),
+        ]
+        if not is_safe:
+            candidates.append(os.path.abspath(raw_path))
+    resolved = next((p for p in candidates if os.path.isfile(p)), None)
+    if not resolved:
+        return None, f"登记产物失败：找不到文件 {raw_path}"
+    if is_safe and not is_within_dir(resolved, inp.workspace_dir):
+        return None, "登记产物失败：受限模式下只能交付当前对话工作区内的文件。"
+
+    resolved = os.path.abspath(resolved)
+    size = os.path.getsize(resolved)
+    ref = ArtifactRef(
+        path=resolved,
+        title=t_title or os.path.basename(resolved),
+        kind=t_kind or None,
+        mode=t_mode,
+        scope=t_scope,
+        artifact_id=target_aid,
+        description=t_desc,
+    )
+    scope_note = (
+        f"已原地升级账号工作台工件 {target_aid}（历史状态已保留）"
+        if target_aid
+        else ("已发布到账号工作台（常驻独立保存）" if t_scope == "account" else "已登记会话产物")
+    )
+    return ref, f"{scope_note}：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。用户端将直接展示。"
+
+
+def build_card_dict(
+    *,
+    title: str = "摘要",
+    card_type: str = "key_value",
+    items_json: str = "[]",
+    scope: str = "session",
+    artifact_id: str = "",
+) -> tuple[dict | None, str]:
+    """统一构造 emit_card 结构化卡片，确保 checklist 勾选键三引擎 100% 一致。"""
+    ctype = (card_type or "key_value").strip().lower()
+    if ctype not in ("metrics", "key_value", "checklist"):
+        ctype = "key_value"
+    clean_title = (title or "摘要").strip()[:60] or "摘要"
+    c_scope = (scope or "session").strip().lower()
+    target_aid = (artifact_id or "").strip()
+    if c_scope not in ("session", "account"):
+        c_scope = "account" if target_aid else "session"
+    if target_aid:
+        c_scope = "account"
+    try:
+        items = json.loads((items_json or "[]").strip())
+    except Exception as e:
+        return None, f"添加卡片失败：items_json 解析失败（{e}）。"
+    if not isinstance(items, list) or not items:
+        return None, "添加卡片失败：items_json 必须是非空 JSON 数组。"
+
+    norm: list[dict[str, Any]] = []
+    checked_init: dict[str, bool] = {}
+    for it in items[:30]:
+        if not isinstance(it, dict):
+            continue
+        lbl = str(it.get("label") or "")[:80]
+        val = str(it.get("value"))[:120] if it.get("value") is not None else None
+        det = str(it.get("detail"))[:200] if it.get("detail") is not None else None
+        chk = bool(it.get("checked")) if "checked" in it else None
+        norm.append({
+            "label": lbl,
+            "value": val,
+            "detail": det,
+            "tone": str(it.get("tone")).lower() if it.get("tone") is not None else None,
+            "checked": chk,
+        })
+        if ctype == "checklist":
+            item_key = lbl + "|" + (val or "") + "|" + (det or "")
+            checked_init[item_key] = bool(chk)
+
+    if not norm:
+        return None, "添加卡片失败：没有解析到有效条目。"
+
+    mode = "synced" if ctype == "checklist" else "static"
+    card = {
+        "id": target_aid or ("c_" + uuid.uuid4().hex[:10]),
+        "type": ctype,
+        "mode": mode,
+        "scope": c_scope,
+        "status": "open",
+        "title": clean_title,
+        "items": norm,
+        "state": {"checked": checked_init} if ctype == "checklist" else {},
+        "state_rev": 1,
+    }
+    note = "已更新账号工作台卡片" if target_aid else ("已发布到账号工作台卡片" if c_scope == "account" else "已添加卡片")
+    return card, f"{note}「{clean_title}」（id={card['id']}，{len(norm)} 项）。"
+
+
+def build_ask_user_card(
+    *,
+    title: str = "请确认以下信息",
+    fields_json: str = "[]",
+    description: str = "",
+    submit_label: str = "提交并继续",
+) -> tuple[dict | None, str]:
+    """统一构造 ask_user 原生提问表单卡片（c_ 前缀 + items=[]）。"""
+    clean_title = (title or "请确认以下信息").strip()[:60] or "请确认以下信息"
+    desc = (description or "").strip()[:240]
+    sub_lbl = (submit_label or "提交并继续").strip()[:24] or "提交并继续"
+    try:
+        fields = json.loads((fields_json or "[]").strip())
+    except Exception as e:
+        return None, f"创建提问表单失败：fields_json 解析失败（{e}）。"
+    if not isinstance(fields, list) or not fields:
+        return None, "创建提问表单失败：fields_json 必须是非空 JSON 数组。"
+
+    norm_fields: list[dict[str, Any]] = []
+    init_state: dict[str, Any] = {}
+    for i, f in enumerate(fields[:15]):
+        if not isinstance(f, dict):
+            continue
+        ftype = str(f.get("type") or "single_choice").strip().lower()
+        if ftype not in ("single_choice", "multi_choice", "text", "toggle", "slider"):
+            ftype = "text"
+        fid = str(f.get("id") or f"f{i + 1}").strip()[:40] or f"f{i + 1}"
+        label = str(f.get("label") or f"问题 {i + 1}").strip()[:100]
+        opts = f.get("options")
+        opts_clean = [str(o).strip()[:80] for o in opts if str(o).strip()][:16] if isinstance(opts, list) else []
+        if ftype in ("single_choice", "multi_choice") and not opts_clean:
+            continue
+        nf: dict[str, Any] = {
+            "id": fid,
+            "type": ftype,
+            "label": label,
+            "options": opts_clean if opts_clean else None,
+            "allow_custom": bool(f.get("allow_custom")) if "allow_custom" in f else False,
+            "placeholder": str(f.get("placeholder"))[:80] if f.get("placeholder") is not None else None,
+            "min": float(f["min"]) if f.get("min") is not None else None,
+            "max": float(f["max"]) if f.get("max") is not None else None,
+            "step": float(f["step"]) if f.get("step") is not None else None,
+            "unit": str(f["unit"])[:16] if f.get("unit") is not None else None,
+            "default": f.get("default"),
+            "required": bool(f.get("required")) if "required" in f else (ftype == "single_choice"),
+        }
+        norm_fields.append(nf)
+        if f.get("default") is not None:
+            init_state[fid] = f.get("default")
+
+    if not norm_fields:
+        return None, "创建提问表单失败：没有解析到有效字段。"
+
+    card = {
+        "id": "c_" + uuid.uuid4().hex[:10],
+        "type": "form",
+        "mode": "prompt",
+        "status": "open",
+        "title": clean_title,
+        "description": desc,
+        "submit_label": sub_lbl,
+        "items": [],
+        "fields": norm_fields,
+        "state": init_state,
+        "state_rev": 1,
+    }
+    return card, (
+        f"已向用户展示交互式提问卡片「{clean_title}」（id={card['id']}，共 {len(norm_fields)} 项）。"
+        "请立刻用一两句话简短收尾并结束本轮，等待用户点选提交后自动续跑。"
+    )
+
+
+def read_artifact_state_text(inp: AgentInput, artifact_id: str = "") -> tuple[str, bool]:
+    aid = (artifact_id or "").strip()
+    if not inp.artifacts_state:
+        return "当前还没有已同步的 Artifact 状态。", True
+    if aid:
+        st = inp.artifacts_state.get(aid)
+        if st is None:
+            return f"未找到 artifact_id={aid} 的状态记录。", False
+        return json.dumps(st, ensure_ascii=False, indent=2), True
+    return json.dumps(list(inp.artifacts_state.values()), ensure_ascii=False, indent=2)[:10000], True
+
+
+def read_memory_text(memory_path: str) -> tuple[str, bool]:
+    if not memory_path or not os.path.isfile(memory_path):
+        return "（当前还没有长期记忆内容）", True
+    try:
+        txt = open(memory_path, encoding="utf-8").read().strip()
+        return txt or "（记忆为空）", True
+    except Exception as e:
+        return f"读取记忆失败：{e}", False
+
+
+def write_memory_text(memory_path: str, content: str) -> tuple[str, bool]:
+    if not memory_path:
+        return "未配置记忆文件路径。", False
+    body = (content or "").strip()[:20000]
+    try:
+        os.makedirs(os.path.dirname(memory_path), exist_ok=True)
+        tmp = f"{memory_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body + ("\n" if body else ""))
+        os.replace(tmp, memory_path)
+        return f"已更新长期记忆（{len(body)} 字符）。", True
+    except Exception as e:
+        return f"写入记忆失败：{e}", False

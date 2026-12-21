@@ -139,17 +139,12 @@ struct SettingsScreen: View {
                     }
                     .buttonStyle(PressableStyle(scale: 0.985))
 
-                    VStack(spacing: 4) {
-                        Text("絮语 \(appVersion)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.tertiaryInk)
-                        Text("数据与工作区同步保存在你的个人服务器上")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.tertiaryInk.opacity(0.8))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 4)
-                    .padding(.bottom, 12)
+                    Text("絮语 \(appVersion)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -183,7 +178,7 @@ struct SettingsScreen: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("你的对话、记忆与账号工件仍安全保存在服务器上，下次登录自动恢复。")
+                Text("数据保留在服务器上，下次登录可恢复。")
             }
         }
     }
@@ -201,29 +196,16 @@ struct SettingsScreen: View {
                     .foregroundStyle(Theme.accent)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(settings.currentUser?.displayName ?? "未登录")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    if let user = settings.currentUser {
-                        Text("@\(user.handle)")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.secondaryInk)
-                            .lineLimit(1)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(settings.currentUser?.displayName ?? "未登录")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
                 if let user = settings.currentUser {
-                    Text(user.badgeText)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(user.isFullTools ? Theme.accent : Theme.secondaryInk)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            user.isFullTools ? Theme.accentSoft : Theme.surfaceSubtle,
-                            in: Capsule()
-                        )
+                    Text("@\(user.handle)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
                 }
             }
 
@@ -451,8 +433,6 @@ private struct ModelAndChatSettingsView: View {
                 .listRowBackground(Theme.surface)
             } header: {
                 Text("生成偏好")
-            } footer: {
-                Text("系统提示词会追加在每次对话末尾；温度越低回答越稳定，越高越发散。")
             }
         }
         .scrollContentBackground(.hidden)
@@ -536,8 +516,6 @@ private struct NotificationSettingsView: View {
                     Text("耗时超过 60 秒").tag(60)
                 }
                 .listRowBackground(Theme.surface)
-            } footer: {
-                Text("后台跑深度任务完成后自动经 Bark 推送提醒，点通知直接跳回对应对话。")
             }
 
             Section {
@@ -803,8 +781,6 @@ private struct ChangePasswordSheet: View {
                     Toggle("同时让其他已登录设备下线", isOn: $rotateToken)
                         .tint(Theme.accent)
                         .listRowBackground(Theme.surface)
-                } footer: {
-                    Text("开启后会刷新服务端访问令牌，当前手机会自动无缝更新，其他设备需用新密码重新登录。")
                 }
 
                 if let errorMsg {

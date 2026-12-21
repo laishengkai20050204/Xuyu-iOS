@@ -58,9 +58,6 @@ struct AuthScreen: View {
                         Text("絮语")
                             .font(.system(size: 32, weight: .regular, design: .serif))
                             .foregroundStyle(Theme.ink)
-                        Text(useAccessCode ? "使用访问码直连你的服务器" : (mode == .login ? "登录你的专属智能体空间" : "凭邀请码创建独立隔离账号"))
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.secondaryInk)
                     }
                     .padding(.top, 38)
 

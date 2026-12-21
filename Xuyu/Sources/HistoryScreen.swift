@@ -131,10 +131,6 @@ struct HistoryDrawer: View {
                     Text("还没有对话")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Theme.secondaryInk)
-                    Text("发出第一条消息后，对话会出现在这里。")
-                        .font(.caption)
-                        .foregroundStyle(Theme.tertiaryInk)
-                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 24)
@@ -260,11 +256,8 @@ struct HistoryDrawer: View {
     }
 
     private var drawerSubtitle: String {
-        let modelText = settings.model.isEmpty ? "设置与模型" : settings.label(settings.model)
-        if let u = settings.currentUser {
-            return "\(u.isFullTools ? "完整权限" : "安全模式") · \(modelText)"
-        }
-        return modelText
+        guard !settings.model.isEmpty else { return "设置与模型" }
+        return ModelNameFormatter.displayName(for: settings.model, fallbackLabel: settings.label(settings.model))
     }
 
     private func drawerRow(_ c: Conversation) -> some View {

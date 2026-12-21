@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -120,13 +121,23 @@ def load_registry() -> dict:
 
 def save_registry(data: dict):
     os.makedirs(DATA_ROOT, exist_ok=True)
-    tmp = USERS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    _chown_ubuntu(tmp)
-    os.replace(tmp, USERS_FILE)
+    lock_path = USERS_FILE + ".lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    _chown_ubuntu(lock_path)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        tmp = f"{USERS_FILE}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        _chown_ubuntu(tmp)
+        os.replace(tmp, USERS_FILE)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def find_user(data: dict, key: str) -> dict | None:

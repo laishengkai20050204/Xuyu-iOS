@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""絮语后端 v2.5：方案 B 多账号物理隔离（一户一目录 + 独立 SQLite + 独立 MEMORY.md + 独立 cwd + tools_mode）。
+"""絮语后端 v2.7：三引擎分流（Codex SDK / OpenAI Agents SDK / Claude Agent SDK）+ 会话/账号工件解耦 + 多账号物理隔离。
 
 目录结构（/var/lib/xuyu/）：
   users.json                     多访问码用户注册表（支持命令行热更新，免重启生效）
@@ -8,12 +8,14 @@
       xuyu.db
       MEMORY.md
       workspaces/
+      account_artifacts/
     <user_id>/
       xuyu.db
       MEMORY.md
       workspaces/
+      account_artifacts/
 
-HTTP 接口（v2.5，100% 向后兼容现有 iOS 客户端）：
+HTTP 接口（v2.7，100% 向后兼容现有 iOS 客户端）：
   GET    /v2/me                                  当前登录账号信息（id / name / role / tools_mode）
   GET    /v2/models                              可选模型列表
   POST   /v2/files                               上传任意文件
@@ -31,6 +33,7 @@ HTTP 接口（v2.5，100% 向后兼容现有 iOS 客户端）：
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import hmac
 import json
@@ -56,6 +59,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
+from engines._common import safe_urlopen, validate_url_target
 
 # 密钥读进来以后从环境变量里拿掉，免得传给子进程
 os.environ.pop("AGENT_API_KEY", None)
@@ -290,10 +294,14 @@ def send_bark_push(
     group: str = "絮语",
     url_link: str = "",
     icon: str = "",
+    allow_private: bool = False,
 ) -> tuple[bool, str]:
     endpoint = normalize_bark_url(bark_url)
     if not endpoint:
         return False, "Bark 推送地址格式无效。"
+    ok_url, url_err = validate_url_target(endpoint, allow_private=allow_private)
+    if not ok_url:
+        return False, url_err
     payload: dict[str, object] = {
         "title": (title or "絮语").strip()[:80],
         "body": (body or "任务已完成").strip()[:260],
@@ -315,7 +323,7 @@ def send_bark_push(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with safe_urlopen(req, timeout=8, allow_private=allow_private) as resp:
             raw = resp.read().decode("utf-8", "ignore")
             code = getattr(resp, "status", 200)
             if 200 <= code < 300:
@@ -385,6 +393,9 @@ def normalize_mcp_payload(body: dict, tools_mode: str, existing: dict | None = N
         url = str(body.get("url") if "url" in body else ex_cfg.get("url", "")).strip()
         if not url or not url.lower().startswith(("http://", "https://")):
             return None, "远程 MCP 的 URL 必须以 http:// 或 https:// 开头。", 400
+        ok_url, url_err = validate_url_target(url, allow_private=(tools_mode == "full"))
+        if not ok_url:
+            return None, url_err, 403
         headers = _clean_str_map(body["headers"]) if "headers" in body else _clean_str_map(ex_cfg.get("headers"))
         cfg: dict = {"url": url}
         if headers:
@@ -411,9 +422,14 @@ def normalize_mcp_payload(body: dict, tools_mode: str, existing: dict | None = N
     return {"name": name, "transport": transport, "config": cfg, "enabled": enabled}, None, 200
 
 
-async def probe_mcp_server(transport: str, cfg: dict) -> tuple[bool, dict]:
+async def probe_mcp_server(transport: str, cfg: dict, allow_private: bool = False) -> tuple[bool, dict]:
     """真实执行一次 MCP 握手与 tools/list 探测，返回连通状态与工具清单。"""
     from mcp import ClientSession
+
+    if transport in ("http", "sse"):
+        ok_url, url_err = validate_url_target(str(cfg.get("url") or ""), allow_private=allow_private)
+        if not ok_url:
+            return False, {"error": {"message": url_err}}
 
     t0 = time.time()
 
@@ -423,7 +439,7 @@ async def probe_mcp_server(transport: str, cfg: dict) -> tuple[bool, dict]:
             from mcp.client.streamable_http import streamable_http_client
 
             headers = cfg.get("headers") or {}
-            async with httpx2.AsyncClient(headers=headers, timeout=10.0) as hclient:
+            async with httpx2.AsyncClient(headers=headers, timeout=10.0, follow_redirects=False) as hclient:
                 async with streamable_http_client(cfg["url"], http_client=hclient) as streams:
                     r_stream, w_stream = streams[0], streams[1]
                     async with ClientSession(r_stream, w_stream) as session:
@@ -598,12 +614,21 @@ class UserRegistry:
 
     def _save_locked(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self._raw, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp, self.path)
+        lock_path = self.path + ".lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            tmp = f"{self.path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self._raw, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp, self.path)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
         self._parse_raw(self._raw)
         try:
             self._mtime_ns = os.stat(self.path).st_mtime_ns
@@ -810,8 +835,8 @@ _stores_lock = threading.RLock()
 STORES: dict[str, "UserStore"] = {}
 
 
-def agent_for(model: str) -> AgentEngine:
-    return next(a for a in AGENTS if a.handles(model))
+def agent_for(model: str, tools_mode: str = "full") -> AgentEngine:
+    return next(a for a in AGENTS if a.handles(model, tools_mode))
 
 
 def submit_coro(coro):
@@ -838,6 +863,7 @@ class UserStore:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS conversations(
             id TEXT PRIMARY KEY, title TEXT, model TEXT, created_at REAL, updated_at REAL);
@@ -956,7 +982,7 @@ class UserStore:
             "bark_min_seconds": min_sec,
         }
 
-    def update_notification_settings(self, body: dict) -> tuple[int, dict]:
+    def update_notification_settings(self, body: dict, tools_mode: str = "safe") -> tuple[int, dict]:
         cur = self.get_notification_settings()
         bark_url = cur["bark_url"]
         if "bark_url" in body:
@@ -965,6 +991,9 @@ class UserStore:
                 norm = normalize_bark_url(raw_url)
                 if not norm:
                     return 400, {"error": {"message": "Bark 推送地址格式无效，请粘贴如 https://api.day.app/你的Key 的链接。"}}
+                ok_url, url_err = validate_url_target(norm, allow_private=(tools_mode == "full"))
+                if not ok_url:
+                    return 403, {"error": {"message": url_err}}
                 bark_url = norm
             else:
                 bark_url = ""
@@ -987,11 +1016,15 @@ class UserStore:
         self._set_pref("bark_min_seconds", str(min_sec))
         return 200, {"notifications": self.get_notification_settings()}
 
-    def test_notification(self, override_url: str = "", override_group: str = "") -> tuple[int, dict]:
+    def test_notification(self, override_url: str = "", override_group: str = "", tools_mode: str = "safe") -> tuple[int, dict]:
         cfg = self.get_notification_settings()
         target_url = normalize_bark_url(override_url) if override_url.strip() else cfg["bark_url"]
         if not target_url:
             return 400, {"error": {"message": "还没填写有效的 Bark 推送地址。"}}
+        allow_priv = (tools_mode == "full")
+        ok_url, url_err = validate_url_target(target_url, allow_private=allow_priv)
+        if not ok_url:
+            return 403, {"error": {"message": url_err}}
         group = (override_group or "").strip()[:40] or cfg["bark_group"] or "絮语"
         ok, msg = send_bark_push(
             target_url,
@@ -999,6 +1032,7 @@ class UserStore:
             body="以后切后台或锁屏等长任务完成时，这里会第一时间提醒你，点通知可直接回到对应对话。",
             group=group,
             url_link="xuyu://open",
+            allow_private=allow_priv,
         )
         if not ok:
             return 502, {"error": {"message": msg}}
@@ -1052,9 +1086,18 @@ class UserStore:
         url_link = f"xuyu://chat/{conv_id}"
         bark_url = cfg["bark_url"]
         bark_group = cfg["bark_group"]
+        prof = REGISTRY.get(self.user_id)
+        allow_priv = bool(prof and prof.tools_mode == "full")
 
         def _worker():
-            ok, msg = send_bark_push(bark_url, push_title, push_body, group=bark_group, url_link=url_link)
+            ok, msg = send_bark_push(
+                bark_url,
+                push_title,
+                push_body,
+                group=bark_group,
+                url_link=url_link,
+                allow_private=allow_priv,
+            )
             if not ok:
                 log(f"[bark] user={self.user_id} conv={conv_id} 推送失败：{msg}")
 
@@ -1270,6 +1313,15 @@ class UserStore:
             except OSError:
                 pass
             self.x("DELETE FROM files WHERE id=?", (f["id"],))
+
+    def maintenance(self):
+        """定期清理过期暂存文件并执行 WAL 被动 checkpoint，防止 -wal 文件持续膨胀。"""
+        self.cleanup_staging()
+        try:
+            with self.lock:
+                self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception as e:
+            log(f"[db] user={self.user_id} WAL checkpoint 提示：{e}")
 
     # ---- Artifact 状态表（会话工件 session / 账号工件 account 解耦） ----
 
@@ -1686,12 +1738,12 @@ class UserStore:
 
     def history_before(self, conv_id: str, ord_: int) -> list[dict]:
         rows = self.q(
-            "SELECT role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
+            "SELECT ord, role, content FROM messages WHERE conv_id=? AND ord<? AND status IN ('done','stopped') "
             "AND content != '' ORDER BY ord",
             (conv_id, ord_),
         )
         return [
-            {"role": "user" if r["role"] == "artifact_event" else r["role"], "content": r["content"]}
+            {"ord": int(r["ord"] or 0), "role": "user" if r["role"] == "artifact_event" else r["role"], "content": r["content"]}
             for r in rows
         ]
 
@@ -1701,10 +1753,10 @@ class UserStore:
             return
         conv = self.q1("SELECT * FROM conversations WHERE id=?", (run["conv_id"],))
         asst = self.q1("SELECT ord FROM messages WHERE id=?", (run["asst_msg_id"],))
-        engine = agent_for(run["model"])
         profile = REGISTRY.get(self.user_id)
         tools_mode = profile.tools_mode if profile else "safe"
         user_cwd = profile.cwd if profile else self.root_dir
+        engine = agent_for(run["model"], tools_mode=tools_mode)
 
         ws, inbox, outbox, scratch = self.ensure_workspace(run["conv_id"])
         att_ids = _loads_json(run.get("attachments_json"), [])
@@ -1817,6 +1869,7 @@ class UserStore:
             effort=run.get("effort") or "",
             client_device=run.get("client_device") or "",
             memory_path=self.memory_path,
+            asst_ord=int((asst or {"ord": 0})["ord"] or 0),
             history=self.history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
             prior_state=prior_state,
             artifact_updates=artifact_updates,
@@ -2490,7 +2543,7 @@ class UserStore:
                 if last_m:
                     snip = self._snippet(last_m["content"], terms, max_len=140)
                     lines.append(f"   - [标题命中 · 最新] {snip}")
-        lines.append("提示：如需查看某条对话的详细上下文，请调用 mcp__xuyu__read_conversation(conversation=conv_id)。")
+        lines.append("提示：如需查看某条对话的详细上下文，请调用 read_conversation(conversation=conv_id) 工具。")
         return "\n".join(lines)
 
     def recent_conversations(self, limit: int = 10, exclude_conv_id: str = "") -> str:
@@ -2536,7 +2589,7 @@ class UserStore:
             )
             if preview:
                 lines.append(f"   摘要：{preview}")
-        lines.append("提示：可用 mcp__xuyu__read_conversation(conversation=conv_id) 读取具体内容。")
+        lines.append("提示：可用 read_conversation(conversation=conv_id) 工具读取具体内容。")
         return "\n".join(lines)
 
     def read_conversation(self, key: str, offset: int = 0, limit: int = 12, from_end: bool = False) -> str:
@@ -2708,6 +2761,7 @@ class MultiUserInspector:
 
 
 async def watch_active_runs():
+    last_maint = time.time()
     while True:
         await asyncio.sleep(WATCH_INTERVAL)
         with _stores_lock:
@@ -2718,6 +2772,14 @@ async def watch_active_runs():
             for rid in rids:
                 try:
                     st.sync_run(rid)
+                except Exception:
+                    log(traceback.format_exc())
+        now = time.time()
+        if now - last_maint >= 900:
+            last_maint = now
+            for st in stores_list:
+                try:
+                    st.maintenance()
                 except Exception:
                     log(traceback.format_exc())
 
@@ -2829,9 +2891,19 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请求内容太大。")
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(300.0)
+        except Exception:
+            pass
+
     def _client_ip(self) -> str:
-        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        return fwd or (self.client_address[0] if self.client_address else "unknown")
+        # 优先使用 Nginx 由 $remote_addr 强制写入的 X-Real-IP，避免客户端伪造 X-Forwarded-For 绕过限流
+        real_ip = (self.headers.get("X-Real-IP") or "").strip()
+        if real_ip:
+            return real_ip
+        return self.client_address[0] if self.client_address else "unknown"
 
     def _handle(self, method):
         url = urlsplit(self.path)
@@ -2922,7 +2994,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"notifications": self.store.get_notification_settings()})
 
     def r_update_notifications(self, query):
-        code, resp = self.store.update_notification_settings(self._body())
+        code, resp = self.store.update_notification_settings(self._body(), tools_mode=self.user.tools_mode)
         self._send(code, resp)
 
     def r_test_notification(self, query):
@@ -2930,6 +3002,7 @@ class Handler(BaseHTTPRequestHandler):
         code, resp = self.store.test_notification(
             override_url=str(body.get("bark_url") or ""),
             override_group=str(body.get("bark_group") or ""),
+            tools_mode=self.user.tools_mode,
         )
         self._send(code, resp)
 
@@ -2966,7 +3039,7 @@ class Handler(BaseHTTPRequestHandler):
         if row["transport"] == "stdio" and self.user.tools_mode != "full":
             return self._err(403, "当前账号为安全模式，无法运行本地 Stdio MCP。")
         cfg = _loads_json(row.get("config_json"), {})
-        fut = submit_coro(probe_mcp_server(row["transport"], cfg))
+        fut = submit_coro(probe_mcp_server(row["transport"], cfg, allow_private=(self.user.tools_mode == "full")))
         ok, resp = fut.result(timeout=18)
         self._send(200 if ok else 502, resp)
 
@@ -2977,14 +3050,14 @@ class Handler(BaseHTTPRequestHandler):
         parsed, err, code = normalize_mcp_payload(body, self.user.tools_mode)
         if err or not parsed:
             return self._err(code, err or "配置无效。")
-        fut = submit_coro(probe_mcp_server(parsed["transport"], parsed["config"]))
+        fut = submit_coro(probe_mcp_server(parsed["transport"], parsed["config"], allow_private=(self.user.tools_mode == "full")))
         ok, resp = fut.result(timeout=18)
         self._send(200 if ok else 502, resp)
 
     def r_models(self, query):
         out = []
         for a in AGENTS:
-            out += a.model_choices()
+            out += a.model_choices(self.user.tools_mode)
         if not out:
             return self._err(502, "读不到模型列表。")
         self._send(200, {"data": out})
@@ -3067,8 +3140,11 @@ class Handler(BaseHTTPRequestHandler):
             target_conv_id = target_conv_id or str(uuid.uuid4())
         model = str(body.get("model") or (conv["model"] if conv else "") or "").strip()
         if not model:
-            choices = AGENTS[0].model_choices() if AGENTS else []
-            model = choices[0]["id"] if choices else ""
+            choices: list[dict] = []
+            for a in AGENTS:
+                choices.extend(a.model_choices(self.user.tools_mode))
+            pick = next((c for c in choices if c.get("default")), None) or (choices[0] if choices else None)
+            model = pick["id"] if pick else ""
         if not model:
             return self._err(400, "未指定模型。")
 
@@ -3206,6 +3282,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", etag)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "private, max-age=86400")
         self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(row['name'])}")
         if status == 206:
@@ -3338,9 +3415,11 @@ class Handler(BaseHTTPRequestHandler):
         st = self.store
         if not st.q1("SELECT id FROM runs WHERE id=?", (run_id,)):
             return self._err(404, "没有这条任务。")
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.wfile.write(b": ok\n\n")
@@ -3385,7 +3464,7 @@ if __name__ == "__main__":
     submit_coro(watch_active_runs())
     for u in users:
         st = get_store(u.id)
-        st.cleanup_staging()
+        st.maintenance()
         st.recover_after_restart()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(LISTEN, Handler).serve_forever()

@@ -157,15 +157,9 @@ struct AccountArtifactsScreen: View {
                     .font(.system(size: 26))
                     .foregroundStyle(Theme.accent)
             }
-            Text("还没有账号常驻工件")
+            Text("还没有工件")
                 .font(.headline)
                 .foregroundStyle(Theme.ink)
-            Text("在对话里生成的好用 HTML 工具或待办清单，点右上角大头针即可固定到这里。删掉原对话也不会丢失，随时打开即用。")
-                .font(.subheadline)
-                .foregroundStyle(Theme.secondaryInk)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.horizontal, 32)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

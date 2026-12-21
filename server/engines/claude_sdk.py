@@ -40,16 +40,31 @@ from claude_agent_sdk import (
     tool,
 )
 
-from . import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, is_openai_model
-
-WORKDIR = os.getenv("CLAUDE_WORKDIR") or os.path.expanduser("~")
-MAX_CONCURRENT = int(os.getenv("XUYU_CLAUDE_MAX", "2"))
-EFFORT = os.getenv("XUYU_CLAUDE_EFFORT", "high")
-FORCE_STOP_AFTER = int(os.getenv("XUYU_FORCE_STOP_AFTER", "45"))
-MAX_RUNTIME = int(os.getenv("XUYU_MAX_RUNTIME", "7200"))
-SEARCH_MODEL = os.getenv("XUYU_SEARCH_MODEL", "gpt-6.2-sol")
-SEARCH_FALLBACK_MODEL = os.getenv("XUYU_SEARCH_FALLBACK_MODEL", "gemini-3.5-flash-lite")
-HISTORY_CHARS = 60000
+from . import AgentEngine, AgentInput, AgentSnapshot, is_openai_model
+from ._common import (
+    EFFORT,
+    FORCE_STOP_AFTER,
+    HISTORY_CHARS,
+    MAX_CONCURRENT,
+    MAX_RUNTIME,
+    SEARCH_FALLBACK_MODEL,
+    SEARCH_MODEL,
+    WORKDIR,
+    build_ask_user_card,
+    build_card_dict,
+    build_emit_artifact_ref,
+    build_system_instructions,
+    fmt_size,
+    format_missed_history,
+    get_global_semaphore,
+    is_within_dir,
+    read_artifact_state_text,
+    read_memory_text,
+    short,
+    upstream_models,
+    validate_url_target,
+    write_memory_text,
+)
 
 SAFE_DISALLOWED_TOOLS = [
     "WebSearch", "AskUserQuestion", "Bash", "BashOutput", "KillShell",
@@ -117,40 +132,6 @@ def claude_model():
 
 
 PREFIX = "claude-agent/"
-_models_cache = {"at": 0.0, "list": []}
-NOT_CHAT = re.compile(r"image|banana|video|[itr]2v|kling|seedance|^wan\d|happyhorse|auto-review|embed|tts|whisper", re.I)
-NOT_WORKING = re.compile(r"^grok-|-\d{6}$", re.I)
-NOT_WORKING_IDS = {
-    "MiniMax-H3", "gpt-5.5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
-    "gemini-3.8-flash-high", "gemini-4-argon", "minimax-m3.1-flash",
-}
-
-
-def upstream_models():
-    if time.time() - _models_cache["at"] < 600 and _models_cache["list"]:
-        return _models_cache["list"]
-    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
-    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
-    ids = []
-    try:
-        req = urllib.request.Request(
-            base + "/v1/models?limit=1000",
-            headers={
-                "x-api-key": token,
-                "Authorization": f"Bearer {token}",
-                "anthropic-version": "2023-06-01",
-                "User-Agent": "xuyu-backend",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read())
-        ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
-        ids = [i for i in ids if not NOT_CHAT.search(i) and not NOT_WORKING.search(i) and i not in NOT_WORKING_IDS]
-    except Exception as e:
-        print(f"[claude-sdk] 读取上游模型列表失败：{type(e).__name__}", flush=True)
-    if ids:
-        _models_cache.update(at=time.time(), list=ids)
-    return ids
 
 
 def model_choices():
@@ -167,27 +148,6 @@ def model_choices():
         {"id": PREFIX + m, "label": m, "agent": "claude-sdk", "group": group, "default": m == default}
         for m in ordered
     ]
-
-
-def short(s, n):
-    s = " ".join(str(s).split())
-    return s if len(s) <= n else s[: n - 1] + "…"
-
-
-def fmt_size(n: int) -> str:
-    if n < 1024:
-        return f"{n} B"
-    if n < 1024 * 1024:
-        return f"{n / 1024:.1f} KB"
-    return f"{n / (1024 * 1024):.1f} MB"
-
-
-def is_within_dir(path: str, base_dir: str) -> bool:
-    if not path or not base_dir:
-        return False
-    rp = os.path.realpath(path)
-    rb = os.path.realpath(base_dir)
-    return rp == rb or rp.startswith(rb + os.sep)
 
 
 def tool_detail(name, inp):
@@ -367,7 +327,9 @@ class _TaskState:
     snapshot: AgentSnapshot
     client: ClaudeSDKClient | None = None
     runner: asyncio.Task | None = None
+    session_id: str | None = None
     stop_requested: bool = False
+    auto_release: bool = False
     step_index: dict[str, int] = field(default_factory=dict)
     texts: list[str] = field(default_factory=list)
     trace_seq: int = 0
@@ -378,14 +340,13 @@ class ClaudeSDKAgent(AgentEngine):
 
     def __init__(self, inspector=None):
         self.inspector = inspector
-        self.sem: asyncio.Semaphore | None = None
         self._lock = threading.RLock()
         self._tasks: dict[str, _TaskState] = {}
 
-    def model_choices(self) -> list[dict]:
+    def model_choices(self, tools_mode: str = "full") -> list[dict]:
         return model_choices()
 
-    def handles(self, model: str) -> bool:
+    def handles(self, model: str, tools_mode: str = "full") -> bool:
         return True
 
     @staticmethod
@@ -397,10 +358,9 @@ class ClaudeSDKAgent(AgentEngine):
     # ---- 极简对外三方法：submit / query / stop ----
 
     async def submit(self, inp: AgentInput) -> str:
-        if self.sem is None:
-            self.sem = asyncio.Semaphore(MAX_CONCURRENT)
+        sem = get_global_semaphore()
         task_id = "t_" + uuid.uuid4().hex[:16]
-        queued = self.sem.locked()
+        queued = sem.locked()
         snap = AgentSnapshot(
             task_id=task_id,
             status="queued" if queued else "running",
@@ -449,8 +409,17 @@ class ClaudeSDKAgent(AgentEngine):
     def release(self, task_id: str) -> None:
         with self._lock:
             rec = self._tasks.get(task_id)
-            if rec and rec.snapshot.is_terminal:
+            if not rec:
+                return
+            if rec.snapshot.is_terminal:
                 self._tasks.pop(task_id, None)
+            else:
+                rec.auto_release = True
+
+    def _maybe_auto_release(self, rec: _TaskState):
+        with self._lock:
+            if rec.auto_release and rec.snapshot.is_terminal:
+                self._tasks.pop(rec.task_id, None)
 
     # ---- 内部快照更新工具 ----
 
@@ -665,52 +634,20 @@ class ClaudeSDKAgent(AgentEngine):
             {"file_path": str, "title": str, "kind": str, "mode": str, "scope": str, "artifact_id": str, "description": str},
         )
         async def emit_artifact(args):
-            raw_path = str(args.get("file_path") or "").strip()
-            title = str(args.get("title") or "").strip()
-            kind = str(args.get("kind") or "").strip().lower()
-            mode = str(args.get("mode") or "").strip().lower()
-            scope = str(args.get("scope") or "session").strip().lower()
-            target_aid = str(args.get("artifact_id") or "").strip()
-            description = str(args.get("description") or "").strip()[:120]
-            if mode not in ("static", "synced", "prompt"):
-                mode = ""
-            if scope not in ("session", "account"):
-                scope = "account" if target_aid else "session"
-            if target_aid:
-                scope = "account"
-            if not raw_path:
-                return {"content": [{"type": "text", "text": "登记产物失败：file_path 不能为空"}], "is_error": True}
-            candidates = [raw_path]
-            if not os.path.isabs(raw_path):
-                candidates = [
-                    os.path.join(inp.outbox_dir, raw_path),
-                    os.path.join(inp.workspace_dir, raw_path),
-                ]
-                if not is_safe:
-                    candidates.append(os.path.abspath(raw_path))
-            resolved = next((p for p in candidates if os.path.isfile(p)), None)
-            if not resolved:
-                return {"content": [{"type": "text", "text": f"登记产物失败：找不到文件 {raw_path}"}], "is_error": True}
-            if is_safe and not is_within_dir(resolved, inp.workspace_dir):
-                return {"content": [{"type": "text", "text": "登记产物失败：受限模式下只能交付当前对话工作区内的文件"}], "is_error": True}
-            size = os.path.getsize(resolved)
-            ref = ArtifactRef(
-                path=resolved,
-                title=title or os.path.basename(resolved),
-                kind=kind or None,
-                mode=mode,
-                scope=scope,
-                artifact_id=target_aid,
-                description=description,
+            ref, msg = build_emit_artifact_ref(
+                inp,
+                file_path=str(args.get("file_path") or ""),
+                title=str(args.get("title") or ""),
+                kind=str(args.get("kind") or ""),
+                mode=str(args.get("mode") or ""),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+                description=str(args.get("description") or ""),
             )
+            if ref is None:
+                return {"content": [{"type": "text", "text": msg}], "is_error": True}
             self._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
-            scope_note = "已原地升级账号工作台工件（历史状态已保留）" if target_aid else ("已发布到账号工作台（常驻独立保存）" if scope == "account" else "已登记会话产物")
-            return {
-                "content": [{
-                    "type": "text",
-                    "text": f"{scope_note}：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。手机端将在回复中直接展示。",
-                }]
-            }
+            return {"content": [{"type": "text", "text": msg}]}
 
         @tool(
             "emit_card",
@@ -723,58 +660,17 @@ class ClaudeSDKAgent(AgentEngine):
             {"card_type": str, "title": str, "items_json": str, "scope": str, "artifact_id": str},
         )
         async def emit_card(args):
-            ctype = str(args.get("card_type") or "key_value").strip().lower()
-            if ctype not in ("metrics", "key_value", "checklist"):
-                ctype = "key_value"
-            title = str(args.get("title") or "摘要").strip() or "摘要"
-            scope = str(args.get("scope") or "session").strip().lower()
-            target_aid = str(args.get("artifact_id") or "").strip()
-            if scope not in ("session", "account"):
-                scope = "account" if target_aid else "session"
-            if target_aid:
-                scope = "account"
-            raw = str(args.get("items_json") or "[]").strip()
-            try:
-                items = json.loads(raw)
-                if not isinstance(items, list):
-                    raise ValueError("items_json 必须是 JSON 数组")
-                norm = []
-                checked_init = {}
-                for it in items[:30]:
-                    if not isinstance(it, dict):
-                        continue
-                    lbl = str(it.get("label") or "")
-                    val = str(it.get("value")) if it.get("value") is not None else None
-                    det = str(it.get("detail")) if it.get("detail") is not None else None
-                    chk = bool(it.get("checked")) if "checked" in it else None
-                    norm.append({
-                        "label": lbl,
-                        "value": val,
-                        "detail": det,
-                        "tone": str(it.get("tone")) if it.get("tone") is not None else None,
-                        "checked": chk,
-                    })
-                    if ctype == "checklist":
-                        item_key = lbl + "|" + (val or "") + "|" + (det or "")
-                        checked_init[item_key] = bool(chk)
-                mode = "synced" if ctype == "checklist" else "static"
-                init_state = {"checked": checked_init} if ctype == "checklist" else {}
-                card = {
-                    "id": target_aid or ("c_" + uuid.uuid4().hex[:10]),
-                    "type": ctype,
-                    "mode": mode,
-                    "scope": scope,
-                    "status": "open",
-                    "title": title,
-                    "items": norm,
-                    "state": init_state,
-                    "state_rev": 1,
-                }
-                self._mutate(rec, lambda r: r.snapshot.cards.append(card))
-                note = "已更新账号工作台卡片" if target_aid else ("已发布到账号工作台卡片" if scope == "account" else "已添加卡片")
-                return {"content": [{"type": "text", "text": f"{note}「{title}」（id={card['id']}，{len(norm)} 项）。"}]}
-            except Exception as e:
-                return {"content": [{"type": "text", "text": f"添加卡片失败：{e}"}], "is_error": True}
+            card, msg = build_card_dict(
+                title=str(args.get("title") or "摘要"),
+                card_type=str(args.get("card_type") or "key_value"),
+                items_json=str(args.get("items_json") or "[]"),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+            )
+            if card is None:
+                return {"content": [{"type": "text", "text": msg}], "is_error": True}
+            self._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return {"content": [{"type": "text", "text": msg}]}
 
         @tool(
             "ask_user",
@@ -791,68 +687,16 @@ class ClaudeSDKAgent(AgentEngine):
             {"title": str, "description": str, "fields_json": str, "submit_label": str},
         )
         async def ask_user(args):
-            title = str(args.get("title") or "请确认以下信息").strip() or "请确认以下信息"
-            desc = str(args.get("description") or "").strip()
-            submit_label = str(args.get("submit_label") or "提交并继续").strip() or "提交并继续"
-            raw = str(args.get("fields_json") or "[]").strip()
-            try:
-                fields = json.loads(raw)
-                if not isinstance(fields, list) or not fields:
-                    raise ValueError("fields_json 必须是非空 JSON 数组")
-                norm_fields = []
-                init_state = {}
-                for i, f in enumerate(fields[:15]):
-                    if not isinstance(f, dict):
-                        continue
-                    ftype = str(f.get("type") or "single_choice").strip().lower()
-                    if ftype not in ("single_choice", "multi_choice", "text", "toggle", "slider"):
-                        ftype = "text"
-                    fid = str(f.get("id") or f"f{i + 1}").strip() or f"f{i + 1}"
-                    label = str(f.get("label") or f"问题 {i + 1}").strip()
-                    opts = f.get("options")
-                    opts_clean = [str(o) for o in opts if str(o).strip()] if isinstance(opts, list) else []
-                    nf = {
-                        "id": fid,
-                        "type": ftype,
-                        "label": label,
-                        "options": opts_clean if opts_clean else None,
-                        "allow_custom": bool(f.get("allow_custom")) if "allow_custom" in f else False,
-                        "placeholder": str(f.get("placeholder")) if f.get("placeholder") is not None else None,
-                        "min": float(f["min"]) if f.get("min") is not None else None,
-                        "max": float(f["max"]) if f.get("max") is not None else None,
-                        "step": float(f["step"]) if f.get("step") is not None else None,
-                        "unit": str(f["unit"]) if f.get("unit") is not None else None,
-                        "default": f.get("default"),
-                        "required": bool(f.get("required")) if "required" in f else (ftype == "single_choice"),
-                    }
-                    norm_fields.append(nf)
-                    if f.get("default") is not None:
-                        init_state[fid] = f.get("default")
-                if not norm_fields:
-                    raise ValueError("没有解析到有效字段")
-                card = {
-                    "id": "c_" + uuid.uuid4().hex[:10],
-                    "type": "form",
-                    "mode": "prompt",
-                    "status": "open",
-                    "title": title,
-                    "description": desc,
-                    "submit_label": submit_label,
-                    "items": [],
-                    "fields": norm_fields,
-                    "state": init_state,
-                    "state_rev": 1,
-                }
-                self._mutate(rec, lambda r: r.snapshot.cards.append(card))
-                return {
-                    "content": [{
-                        "type": "text",
-                        "text": f"已向用户展示交互式提问卡片「{title}」（id={card['id']}，共 {len(norm_fields)} 项）。"
-                                "请立刻用一两句话简短收尾并结束本轮，等待用户点选提交后自动续跑。",
-                    }]
-                }
-            except Exception as e:
-                return {"content": [{"type": "text", "text": f"创建提问表单失败：{e}"}], "is_error": True}
+            card, msg = build_ask_user_card(
+                title=str(args.get("title") or "请确认以下信息"),
+                fields_json=str(args.get("fields_json") or "[]"),
+                description=str(args.get("description") or ""),
+                submit_label=str(args.get("submit_label") or "提交并继续"),
+            )
+            if card is None:
+                return {"content": [{"type": "text", "text": msg}], "is_error": True}
+            self._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return {"content": [{"type": "text", "text": msg}]}
 
         @tool(
             "read_artifact_state",
@@ -861,15 +705,8 @@ class ClaudeSDKAgent(AgentEngine):
             {"artifact_id": str},
         )
         async def read_artifact_state(args):
-            aid = str(args.get("artifact_id") or "").strip()
-            if not inp.artifacts_state:
-                return {"content": [{"type": "text", "text": "当前还没有已同步的 Artifact 状态。"}]}
-            if aid:
-                st = inp.artifacts_state.get(aid)
-                if not st:
-                    return {"content": [{"type": "text", "text": f"未找到 artifact_id={aid} 的状态记录。"}]}
-                return {"content": [{"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)}]}
-            return {"content": [{"type": "text", "text": json.dumps(list(inp.artifacts_state.values()), ensure_ascii=False, indent=2)}]}
+            txt, _ = read_artifact_state_text(inp, str(args.get("artifact_id") or ""))
+            return {"content": [{"type": "text", "text": txt}]}
 
         @tool(
             "read_memory",
@@ -877,14 +714,8 @@ class ClaudeSDKAgent(AgentEngine):
             {},
         )
         async def read_memory(args):
-            mp = inp.memory_path
-            if not mp or not os.path.isfile(mp):
-                return {"content": [{"type": "text", "text": "（当前还没有长期记忆内容）"}]}
-            try:
-                txt = open(mp, encoding="utf-8").read().strip()
-                return {"content": [{"type": "text", "text": txt or "（记忆为空）"}]}
-            except Exception as e:
-                return {"content": [{"type": "text", "text": f"读取记忆失败：{e}"}], "is_error": True}
+            txt, ok = read_memory_text(inp.memory_path)
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
         @tool(
             "update_memory",
@@ -893,21 +724,8 @@ class ClaudeSDKAgent(AgentEngine):
             {"content": str, "summary": str},
         )
         async def update_memory(args):
-            mp = inp.memory_path
-            if not mp:
-                return {"content": [{"type": "text", "text": "未配置记忆文件路径"}], "is_error": True}
-            body = str(args.get("content") or "").strip()
-            if len(body) > 20000:
-                body = body[:20000]
-            try:
-                os.makedirs(os.path.dirname(mp), exist_ok=True)
-                tmp = mp + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(body + ("\n" if body else ""))
-                os.replace(tmp, mp)
-                return {"content": [{"type": "text", "text": f"已更新长期记忆（{len(body)} 字符）。"}]}
-            except Exception as e:
-                return {"content": [{"type": "text", "text": f"写入记忆失败：{e}"}], "is_error": True}
+            txt, ok = write_memory_text(inp.memory_path, str(args.get("content") or ""))
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
         tool_list = [
             web_search,
@@ -997,98 +815,25 @@ class ClaudeSDKAgent(AgentEngine):
 
         return create_sdk_mcp_server("xuyu", tools=tool_list)
 
-    def _append_prompt(self, rec: _TaskState) -> str:
-        inp = rec.inp
-        is_safe = (inp.tools_mode == "safe")
-        others = self.inspector.describe_tasks(user_id=inp.user_id, current_task=rec.task_id, brief=True) if self.inspector else ""
-        dev = (inp.client_device or "").strip().lower()
-        if dev == "desktop":
-            device_line = (
-                "当前用户设备：电脑端（Desktop 宽屏）。回复与 HTML/SVG 工件可充分利用宽屏空间，"
-                "适度使用多栏看板、横向对比卡片或宽表格。"
-            )
-        elif dev == "pad":
-            device_line = (
-                "当前用户设备：平板端（iPad 中等屏幕）。回复与 HTML/SVG 工件建议使用紧凑两栏或自适应布局，"
-                "兼顾触控点击面积与信息密度。"
-            )
-        else:
-            device_line = (
-                "当前用户设备：手机端（iPhone 竖屏窄屏）。回复与 HTML/SVG 工件请优先移动端单列紧凑排版，"
-                "避免超过 4 列的宽表格与过长单行代码；交互式 HTML 与 SVG 会在消息流中直接内联渲染（也可点击全屏），"
-                "请确保在 340px~390px 窄屏宽度下触控顺手、无横向溢出、核心内容首屏可见。"
-            )
-        lines = [
-            "你在「絮语」里和用户对话。絮语是用户自己的跨端个人智能体工作台，回复支持清晰的 Markdown（标题、表格、代码块），直奔重点。",
-            device_line,
-            f"这是对话「{inp.title}」。",
-            f"本对话专属工作区目录：{inp.workspace_dir}",
-            f"  - 用户上传的附件存放于：{inp.inbox_dir}",
-            f"  - 你生成的交付文件请放到：{inp.outbox_dir}",
-        ]
-        if is_safe:
-            lines.append(
-                "当前账号处于安全工作区模式：不能执行宿主机命令或访问工作区以外的系统文件。"
-                "读取用户上传的文件请用 mcp__xuyu__read_workspace_file；生成 HTML/SVG/CSV/MD/代码等交付文件请用 mcp__xuyu__write_outbox_file，再用 mcp__xuyu__emit_artifact 交付给用户。"
-            )
-        else:
-            lines.append(f"  - 临时脚本可放 {inp.scratch_dir}")
-            lines.append(
-                "【完整宿主机权限】你直接运行在用户自己的这台 Ubuntu 服务器上，拥有完整的 Bash、Read、Edit、Write 等本机工具权限。"
-                "凡涉及查询本机运行中的进程、systemd 服务、监听端口、日志、项目目录（如 /home/ubuntu、/opt、/var 等）或文件状态的问题，"
-                "必须主动调用 Bash / Read 等工具实地检查后再回答，禁止凭空猜测或声称自己“无法查看服务器进程或文件”。"
-            )
-        lines.extend([
-            "双向 Artifact 与交互提问规范：",
-            "  - 交付图片、图表、SVG、Excel/PDF/Word/音视频或单文件交互式 HTML 时，先写到 outbox 目录再调用 mcp__xuyu__emit_artifact。",
-            "  - 【硬性规则·工件浅色/深色双主题适配】凡是生成 HTML、SVG 或代码块内可视化工件，必须同时完整适配浅色与深色两套模式，严禁写死纯白背景（#fff）或仅在浅色下可见的深色文字/边框！",
-            "      * App 渲染工件时会严格跟随软件当前的浅色/深色外观，自动设置 prefers-color-scheme、html[data-theme=\"light\"|\"dark\"]、html.dark、window.xuyu.theme（并支持 window.xuyu.onThemeChange(fn) 实时切换回调）；",
-            "      * App 已预注入与絮语暖纸风格一致的 CSS 变量：--xuyu-bg、--xuyu-surface、--xuyu-surface-subtle、--xuyu-ink、--xuyu-secondary-ink、--xuyu-tertiary-ink、--xuyu-border、--xuyu-accent、--xuyu-accent-soft；",
-            "      * 编写 HTML/SVG 时必须声明 <meta name=\"color-scheme\" content=\"light dark\">，优先直接使用上述 --xuyu-* CSS 变量，并对自定义配色同时用 @media (prefers-color-scheme: dark) 与 html[data-theme=\"dark\"] 双重覆盖；若使用 Canvas/Chart.js/ECharts 等脚本绘图，必须读取 window.xuyu.theme 并注册 window.xuyu.onThemeChange(theme => ...) 动态重绘。",
-            "      * 若 HTML 工件内嵌了 <iframe> 映射外部 Web 应用，请给 iframe 容器设置合理的最小高度（如 min-height: 560px，且在全屏下可占满剩余高度），避免在消息流内联渲染时塌陷到默认 150px。",
-            "  - 编写交互式 HTML 页面时，App 会自动注入 window.xuyu 桥接对象，并自动监听页面内带 name/id/data-xuyu-key 的表单控件变更实时同步到服务器：",
-            "      * window.xuyu.state：服务器上保存的最新状态对象（页面重开自动恢复并回填表单）；",
-            "      * window.xuyu.setState(obj)：自定义状态变更时调用，350ms 防抖静默同步到服务器，下一轮你能直接看到；",
-            "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，静默落库并立刻带着最新状态唤醒你继续执行（聊天界面不产生多余气泡）。",
-            "  - 遇到核心指标或可勾选待办清单时，调用 mcp__xuyu__emit_card（checklist 的勾选状态会自动实时同步给你）。",
-            "  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 mcp__xuyu__ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑；用户点选提交后你会直接收到最新状态并无缝接话，不要向用户复述原始 JSON。",
-            "  - 会话工件 vs 账号工件（scope 解耦）：",
-            "      * 默认 scope=\"session\"（随本对话存在、删对话即清理），适合临时分析图表、提问表单（ask_user）、一次性报告；",
-            "      * 若用户明确想要一个可反复使用的长期微应用/追踪面板/常驻待办清单，或要求保存到「我的工件」，请设 scope=\"account\"；",
-            "      * 若用户要修改/升级某个已有账号工件的界面或功能，请先读取其源码与最新 state，把新版文件写到 outbox 后调用 emit_artifact(..., scope=\"account\", artifact_id=\"原ID\")，系统会自动原地升级界面并 100% 保留用户已保存的状态数据！",
-            "  - 如需回查会话工件或账号工件的最新状态与源码路径，可调用 mcp__xuyu__read_artifact_state。",
-            "联网检索规范：需要联网搜索实时信息或查证事实时，直接调用 mcp__xuyu__web_search（返回摘要与来源 URL），如需细读某个网页全文再配合 WebFetch 抓取。",
-            "跨对话检索规范：当用户提及“之前聊过 / 上次 / 昨天 / 另一个对话里 / 帮我翻一下之前写的…”等历史会话内容时，主动调用 mcp__xuyu__search_conversations（按关键词搜索）或 mcp__xuyu__recent_conversations（按时间回溯），定位到目标 conv_id 后再调用 mcp__xuyu__read_conversation 分页读取具体细节，不要凭空猜测。",
-            "想知道有哪些后台任务在跑，用 mcp__xuyu__list_tasks 和 mcp__xuyu__task_detail 查看，不要猜。",
-            f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
-        ])
-        if inp.custom_mcp_servers:
-            names = "、".join(sorted(inp.custom_mcp_servers.keys()))
-            lines.append(f"【用户已启用的自定义 MCP 服务】{names}（可直接调用这些服务暴露的工具完成任务）。")
-        if inp.account_artifacts_catalog:
-            cat_lines = ["【当前账号的常驻工作台工件目录（按需用 read_artifact_state 读取最新状态或源码路径）】"]
-            for a in inp.account_artifacts_catalog[:40]:
-                desc = f" — {a['description']}" if a.get("description") else ""
-                cat_lines.append(
-                    f"- 「{a.get('title') or a.get('id')}」 id={a['id']} ({a.get('kind')}, v{a.get('content_rev', 1)}, state_rev={a.get('state_rev', 1)}){desc}"
-                )
-            lines.append("\n".join(cat_lines))
-        if inp.memory_path and os.path.isfile(inp.memory_path):
-            try:
-                mem = open(inp.memory_path, encoding="utf-8").read().strip()
-                if mem:
-                    lines.append("【跨对话长期记忆（MEMORY.md）】\n" + mem[:8000])
-            except Exception:
-                pass
-        lines.append("长期记忆规范：如用户明确让你记住偏好、约定或长期背景，调用 mcp__xuyu__update_memory 维护 MEMORY.md。")
-        if others:
-            lines.append("当前其他后台任务：\n" + others)
-        if inp.system_prompt:
-            lines.append(inp.system_prompt)
-        return "\n".join(lines)
+    def _append_prompt(self, rec: _TaskState, skipped_mcp_notes: list[str] | None = None) -> str:
+        others = (
+            self.inspector.describe_tasks(user_id=rec.inp.user_id, current_task=rec.task_id, brief=True)
+            if self.inspector
+            else ""
+        )
+        return build_system_instructions(
+            rec.inp,
+            engine_kind="claude",
+            others_brief=others,
+            skipped_mcp_notes=skipped_mcp_notes,
+        )
 
     def _build_prompt(self, inp: AgentInput, has_session: bool) -> str:
         parts = []
+        if has_session:
+            missed = format_missed_history(inp.history, inp.prior_state.get("synced_ord"))
+            if missed:
+                parts.append(missed)
         if inp.artifact_updates:
             lines = ["[交互式 Artifact 的最新状态（已同步到服务器）]"]
             for u in inp.artifact_updates:
@@ -1144,12 +889,19 @@ class ClaudeSDKAgent(AgentEngine):
         cwd = inp.cwd or WORKDIR
         os.makedirs(cwd, exist_ok=True)
         servers: dict[str, Any] = {"xuyu": self._tools(rec)}
+        skipped_notes: list[str] = []
         if inp.custom_mcp_servers:
             for name, cfg in inp.custom_mcp_servers.items():
                 if not name or name == "xuyu" or not isinstance(cfg, dict):
                     continue
-                if is_safe and cfg.get("type") == "stdio":
+                t = cfg.get("type")
+                if is_safe and t == "stdio":
                     continue
+                if t in ("http", "sse"):
+                    ok_url, url_err = validate_url_target(str(cfg.get("url") or ""), allow_private=(not is_safe))
+                    if not ok_url:
+                        skipped_notes.append(f"自定义 MCP「{name}」地址被安全策略拦截（已跳过）：{url_err}")
+                        continue
                 servers[name] = cfg
         kwargs = dict(
             cwd=cwd,
@@ -1157,7 +909,7 @@ class ClaudeSDKAgent(AgentEngine):
             disallowed_tools=SAFE_DISALLOWED_TOOLS if is_safe else ["WebSearch", "AskUserQuestion"],
             include_partial_messages=False,
             resume=sid,
-            system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec)},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec, skipped_mcp_notes=skipped_notes)},
             mcp_servers=servers,
             setting_sources=[] if is_safe else ["user", "project", "local"],
             strict_mcp_config=True,
@@ -1171,13 +923,13 @@ class ClaudeSDKAgent(AgentEngine):
     # ---- 执行主循环（含 resume 失效自动降级重建会话） ----
 
     async def _run(self, rec: _TaskState):
-        assert self.sem is not None
+        sem = get_global_semaphore()
         inp = rec.inp
         sid = inp.prior_state.get("session_id")
         env, model = self._env(inp.model, inp.effort)
 
         try:
-            async with self.sem:
+            async with sem:
                 if rec.stop_requested:
                     self._finalize(rec, "stopped", "", None, {})
                     return
@@ -1236,6 +988,8 @@ class ClaudeSDKAgent(AgentEngine):
             self._finalize(rec, "stopped", self._partial_text(rec), None, {})
         except asyncio.TimeoutError:
             self._finalize(rec, "error", self._partial_text(rec), f"超过最长运行时间 {MAX_RUNTIME // 60} 分钟", {})
+        finally:
+            self._maybe_auto_release(rec)
 
     def _reset_for_retry(self, rec: _TaskState):
         def _op(r: _TaskState):
@@ -1246,6 +1000,7 @@ class ClaudeSDKAgent(AgentEngine):
             r.texts.clear()
             r.step_index.clear()
             r.trace_seq = 0
+            r.session_id = None
         self._mutate(rec, _op)
 
     async def _consume(self, rec: _TaskState, client: ClaudeSDKClient, model: str | None, can_fallback: bool = False) -> bool:
@@ -1257,6 +1012,7 @@ class ClaudeSDKAgent(AgentEngine):
                     sid = msg.data.get("session_id")
                     if sid:
                         def _save_sid(r: _TaskState):
+                            r.session_id = sid
                             r.snapshot.state_update = {**r.inp.prior_state, "session_id": sid}
                         self._mutate(rec, _save_sid)
             elif isinstance(msg, AssistantMessage):
@@ -1332,6 +1088,12 @@ class ClaudeSDKAgent(AgentEngine):
             for it in r.snapshot.trace:
                 if it.get("kind") == "step" and it.get("running"):
                     it["running"] = False
+            sid = r.session_id or (r.snapshot.state_update or {}).get("session_id") or r.inp.prior_state.get("session_id")
+            if sid and r.inp.asst_ord and (status == "done" or (status == "stopped" and content)):
+                base = dict(r.snapshot.state_update or r.inp.prior_state or {})
+                base["session_id"] = sid
+                base["synced_ord"] = r.inp.asst_ord
+                r.snapshot.state_update = base
             r.snapshot.status = status
             r.snapshot.content = content
             r.snapshot.error = error

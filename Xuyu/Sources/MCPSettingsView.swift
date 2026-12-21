@@ -20,32 +20,6 @@ struct MCPSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // 顶部说明条
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "puzzlepiece.extension.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("按当前账号独立隔离")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                        Text(allowStdio
-                             ? "已开启完整权限，支持远程 HTTP / SSE 与宿主机本地 Stdio MCP，启用后下一轮对话自动生效。"
-                             : "当前账号为安全模式，支持添加任意远程 HTTP / SSE MCP 服务，启用后下一轮对话自动生效。")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Theme.secondaryInk)
-                            .lineSpacing(2)
-                    }
-                }
-                .padding(13)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Theme.hairline, lineWidth: 0.8)
-                }
-
                 if loading && servers.isEmpty {
                     ProgressView()
                         .tint(Theme.accent)
@@ -132,12 +106,6 @@ struct MCPSettingsView: View {
             Text("还没有自定义 MCP")
                 .font(.headline)
                 .foregroundStyle(Theme.ink)
-            Text("接入第三方远程 MCP（HTTP / SSE）或本地命令工具，让絮语调用你的专属能力。也支持直接粘贴 Claude / Cursor 的 mcpServers JSON。")
-                .font(.subheadline)
-                .foregroundStyle(Theme.secondaryInk)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.horizontal, 12)
 
             HStack(spacing: 10) {
                 Button {
@@ -644,7 +612,7 @@ private struct MCPImportSheet: View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("兼容 Claude Desktop / Cursor 的 mcpServers JSON")
+                    Text("mcpServers JSON")
                         .font(.caption)
                         .foregroundStyle(Theme.secondaryInk)
                     Spacer()

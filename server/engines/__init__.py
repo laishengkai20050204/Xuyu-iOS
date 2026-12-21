@@ -57,6 +57,7 @@ class AgentInput:
     effort: str = ""
     client_device: str = ""        # phone / pad / desktop（由客户端上报，指导回复与工件适配对应屏幕）
     memory_path: str = ""
+    asst_ord: int = 0
     history: list[dict] = field(default_factory=list)
     prior_state: dict = field(default_factory=dict)
     artifact_updates: list[dict] = field(default_factory=list)
@@ -106,10 +107,10 @@ class AgentSnapshot:
 class AgentEngine:
     id: str = "base"
 
-    def handles(self, model: str) -> bool:
+    def handles(self, model: str, tools_mode: str = "full") -> bool:
         raise NotImplementedError
 
-    def model_choices(self) -> list[dict]:
+    def model_choices(self, tools_mode: str = "full") -> list[dict]:
         return []
 
     async def submit(self, inp: AgentInput) -> str:
@@ -128,7 +129,7 @@ class AgentEngine:
 def is_openai_model(model: str) -> bool:
     """判断模型 ID 是否属于 OpenAI（GPT / o 系列），用于自动分流到 OpenAI Agents SDK。"""
     s = (model or "").strip().lower()
-    for pfx in ("openai-agent/", "claude-agent/"):
+    for pfx in ("codex-agent/", "openai-agent/", "claude-agent/"):
         if s.startswith(pfx):
             s = s[len(pfx):]
             break
@@ -144,8 +145,10 @@ def is_openai_model(model: str) -> bool:
 
 def build_agents(inspector=None) -> list[AgentEngine]:
     from .claude_sdk import ClaudeSDKAgent
+    from .codex_sdk import CodexSDKEngine
     from .openai_sdk import OpenAIAgentsEngine
     return [
+        CodexSDKEngine(inspector=inspector),
         OpenAIAgentsEngine(inspector=inspector),
         ClaudeSDKAgent(inspector=inspector),
     ]
