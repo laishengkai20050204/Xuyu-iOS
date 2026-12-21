@@ -60,6 +60,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from cloud_browser import CLOUD_BROWSER
 from engines import AgentEngine, AgentInput, AgentSnapshot, ArtifactRef, InputFile, build_agents
 from engines._common import safe_urlopen, validate_url_target
 from mcp_oauth import (
@@ -3532,6 +3533,9 @@ ROUTES = [
     ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/test$"), "test_mcp"),
     ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/oauth/start$"), "mcp_oauth_start"),
     ("POST", re.compile(rf"^/v2/mcp/{ID_RE}/oauth/revoke$"), "mcp_oauth_revoke"),
+    ("GET", re.compile(r"^/v2/browser/state$"), "browser_state"),
+    ("GET", re.compile(r"^/v2/browser/frame$"), "browser_frame"),
+    ("POST", re.compile(r"^/v2/browser/action$"), "browser_action"),
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
@@ -3827,6 +3831,65 @@ class Handler(BaseHTTPRequestHandler):
         fut = submit_coro(probe_mcp_server(parsed["transport"], parsed["config"], allow_private=(self.user.tools_mode == "full")))
         ok, resp = fut.result(timeout=18)
         self._send(200 if ok else 502, resp)
+
+    def r_browser_state(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用云浏览器。")
+        tab_id = (query.get("tab_id") or [""])[0].strip() or None
+        state = submit_coro(CLOUD_BROWSER.get_state(tab_id=tab_id)).result(timeout=12)
+        self._send(200 if state.get("available") else 503, state)
+
+    def r_browser_frame(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用云浏览器。")
+        tab_id = (query.get("tab_id") or [""])[0].strip() or None
+        raw_seq = (query.get("seq") or [""])[0].strip()
+        inm = (self.headers.get("If-None-Match") or "").strip().strip('"')
+        last_seq = 0
+        if raw_seq.isdigit():
+            last_seq = int(raw_seq)
+        elif inm.startswith("cb-") and inm[3:].isdigit():
+            last_seq = int(inm[3:])
+        try:
+            frame, meta = submit_coro(CLOUD_BROWSER.get_frame(tab_id=tab_id, last_seq=last_seq)).result(timeout=12)
+        except Exception as e:
+            return self._err(503, f"云浏览器画面暂不可用：{e}")
+        seq = int(meta.get("seq") or 0)
+        etag = f'"cb-{seq}"'
+        if frame is None:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Seq", str(seq))
+            self.send_header("X-Frame-Width", str(meta.get("width") or 1280))
+            self.send_header("X-Frame-Height", str(meta.get("height") or 720))
+            self.send_header("X-Page-URL", quote(str(meta.get("url") or ""), safe=""))
+            self.send_header("X-Page-Title", quote(str(meta.get("title") or ""), safe=""))
+            self.send_header("X-Tab-Id", str(meta.get("active_tab_id") or ""))
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(frame)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Seq", str(seq))
+        self.send_header("X-Frame-Width", str(meta.get("width") or 1280))
+        self.send_header("X-Frame-Height", str(meta.get("height") or 720))
+        self.send_header("X-Page-URL", quote(str(meta.get("url") or ""), safe=""))
+        self.send_header("X-Page-Title", quote(str(meta.get("title") or ""), safe=""))
+        self.send_header("X-Tab-Id", str(meta.get("active_tab_id") or ""))
+        self.end_headers()
+        self.wfile.write(frame)
+
+    def r_browser_action(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用云浏览器。")
+        body = self._body()
+        if not isinstance(body, dict):
+            return self._err(400, "请求格式不对。")
+        state = submit_coro(CLOUD_BROWSER.perform_action(body)).result(timeout=12)
+        self._send(200 if state.get("available") else 503, state)
 
     def r_models(self, query):
         out = []
@@ -4254,6 +4317,10 @@ if __name__ == "__main__":
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        try:
+            submit_coro(CLOUD_BROWSER.close()).result(timeout=3)
+        except Exception:
+            pass
         try:
             LOOP.call_soon_threadsafe(LOOP.stop)
         except Exception:

@@ -10,6 +10,7 @@ struct HistoryDrawer: View {
     let onSelect: (String) -> Void
     let onNewChat: () -> Void
     let onOpenAccountArtifacts: () -> Void
+    let onOpenCloudBrowser: () -> Void
     let onOpenSettings: () -> Void
 
     @State private var query = ""
@@ -92,37 +93,65 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            // 常驻账号工件工作台入口（单行极简液态玻璃入口）
-            Button {
-                Haptics.tap()
-                onOpenAccountArtifacts()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                    Text("我的工件")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                    Spacer()
-                    if !store.accountArtifacts.isEmpty {
-                        Text("\(store.accountArtifacts.count)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            // 常驻工作台入口（完整权限账号展示「我的工件 | 云浏览器」双列极简液态玻璃入口）
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.tap()
+                    onOpenAccountArtifacts()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Theme.accentSoft, in: Capsule())
+                        Text("我的工件")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if !store.accountArtifacts.isEmpty {
+                            Text("\(store.accountArtifacts.count)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.accentSoft, in: Capsule())
+                        }
+                        if settings.currentUser?.isFullTools != true {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
+                        }
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.tertiaryInk)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .liquidGlassCard(cornerRadius: 15)
+                    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlassCard(cornerRadius: 15)
-                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .buttonStyle(PressableStyle(scale: 0.98))
+
+                if settings.currentUser?.isFullTools == true {
+                    Button {
+                        Haptics.tap()
+                        onOpenCloudBrowser()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                            Text("云浏览器")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .liquidGlassCard(cornerRadius: 15)
+                        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    }
+                    .buttonStyle(PressableStyle(scale: 0.98))
+                }
             }
-            .buttonStyle(PressableStyle(scale: 0.98))
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
 

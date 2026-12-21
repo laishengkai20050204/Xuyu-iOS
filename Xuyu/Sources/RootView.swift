@@ -17,6 +17,7 @@ struct RootView: View {
     @State private var jumpToMessageID: String? = nil
     @State private var showSettings = false
     @State private var showAccountArtifacts = false
+    @State private var showCloudBrowser = false
     @State private var dragTranslation: CGFloat = 0
     @State private var crossedThreshold = false
     @State private var drafts: [String: String] = [:]
@@ -104,6 +105,10 @@ struct RootView: View {
                     onOpenAccountArtifacts: {
                         setPanel(.none)
                         showAccountArtifacts = true
+                    },
+                    onOpenCloudBrowser: {
+                        setPanel(.none)
+                        showCloudBrowser = true
                     },
                     onOpenSettings: {
                         setPanel(.none)
@@ -199,6 +204,12 @@ struct RootView: View {
             .tint(Theme.accent)
             .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
+        .fullScreenCover(isPresented: $showCloudBrowser) {
+            CloudBrowserView()
+                .environment(settings)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
         .task(id: settings.baseURL + "|" + settings.apiKey) {
             if Demo.isOn {
                 await runDemo()
@@ -211,6 +222,8 @@ struct RootView: View {
                 store.connect(settings.config)
             } catch APIError.http(401, _) {
                 showSettings = false
+                showAccountArtifacts = false
+                showCloudBrowser = false
                 panel = .none
                 sideStore.clearAll(config: nil)
                 quotes.removeAll()
@@ -223,6 +236,8 @@ struct RootView: View {
         .onChange(of: settings.isSignedIn) { _, signedIn in
             if !signedIn {
                 panel = .none
+                showCloudBrowser = false
+                showAccountArtifacts = false
                 sideStore.clearAll(config: nil)
                 quotes.removeAll()
                 drafts.removeAll()
@@ -256,8 +271,16 @@ struct RootView: View {
             }
         } else if host == "artifacts" {
             showSettings = false
+            showCloudBrowser = false
             setPanel(.none)
             showAccountArtifacts = true
+        } else if host == "browser" {
+            showSettings = false
+            showAccountArtifacts = false
+            setPanel(.none)
+            if settings.currentUser?.isFullTools == true {
+                showCloudBrowser = true
+            }
         } else if host == "mcp-oauth" {
             // 由 ASWebAuthenticationSession 直接捕获回调；若外部浏览器打开则安全回到当前界面
             return
