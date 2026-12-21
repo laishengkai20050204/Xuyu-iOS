@@ -184,10 +184,13 @@ enum TraceBlock: Identifiable, Equatable {
     }
 }
 
-/// Claude 风格正文：运行中实时按顺序展示思考过程与工具调用，完成后在原位平滑补上正文与多模态产物。
+/// Claude App 风格正文：默认将所有思考与工具调用收束在顶部的单行 L Logo 状态栏内，
+/// 用户轻点即可按真实发生顺序展开查看完整思维链（支持再点单个工具查看原始入参/输出）。
 struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
+
+    @State private var showTrace = false
 
     private var blocks: [TraceBlock] {
         TraceBlock.group(message.effectiveTrace)
@@ -199,25 +202,101 @@ struct AssistantBody: View {
         return message.status == "queued" ? "排队中…" : "正在思考…"
     }
 
+    private var liveStepCount: Int {
+        let reported = message.progress?.stepCount ?? 0
+        if reported > 0 { return reported }
+        return blocks.reduce(0) { acc, b in
+            if case .steps(_, let list) = b { return acc + list.count }
+            return acc
+        }
+    }
+
+    private func finishedSummary(for traceBlocks: [TraceBlock]) -> String {
+        var hasThinking = false
+        var totalSteps = 0
+        var failedSteps = 0
+        for b in traceBlocks {
+            switch b {
+            case .thinking:
+                hasThinking = true
+            case .steps(_, let list):
+                totalSteps += list.count
+                failedSteps += list.filter(\.failed).count
+            case .note:
+                break
+            }
+        }
+        let failSuffix = failedSteps > 0 ? "（\(failedSteps) 个出错）" : ""
+        if hasThinking && totalSteps > 0 {
+            return "已思考 · 使用了 \(totalSteps) 个工具" + failSuffix
+        }
+        if totalSteps > 0 {
+            return "使用了 \(totalSteps) 个工具" + failSuffix
+        }
+        if hasThinking {
+            if let ms = message.stats?.durationMs, ms >= 1000 {
+                return "已思考 \(Int((Double(ms) / 1000.0).rounded())) 秒"
+            }
+            return "已思考"
+        }
+        return "查看执行过程"
+    }
+
     var body: some View {
         let traceBlocks = blocks
+        let showHeader = message.isActive || !traceBlocks.isEmpty
+
         VStack(alignment: .leading, spacing: 11) {
-            // 1. 思考与工具调用按真实发生顺序交错展示（运行中与完成后共用同一套节点，零跳动）
-            ForEach(traceBlocks) { block in
-                let isLatest = (block.id == traceBlocks.last?.id)
-                switch block {
-                case .thinking(_, let text):
-                    ReasoningView(text: text, active: message.isActive && isLatest)
-                case .steps(_, let list):
-                    StepsGroup(
-                        steps: list,
-                        isLive: message.isActive && (list.contains(where: \.running) || isLatest),
-                        startExpanded: Demo.isOn
-                    )
-                case .note(_, let text):
-                    Text(text)
-                        .font(.footnote)
-                        .foregroundStyle(Theme.secondaryInk)
+            // 1. 统一的 L Logo 可折叠思维链状态行（默认收起，点击展开完整思考与工具调用）
+            if showHeader {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        Haptics.tap()
+                        withAnimation(.snappy(duration: 0.24)) {
+                            showTrace.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Mascot(size: message.isActive ? 16 : 14, active: message.isActive)
+                            Text(message.isActive ? liveLabel : finishedSummary(for: traceBlocks))
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(message.isActive ? Theme.ink : Theme.secondaryInk)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .shimmer(message.isActive)
+                            if message.isActive && liveStepCount > 0 {
+                                Text("\(liveStepCount) 步")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .monospacedDigit()
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .rotationEffect(.degrees(showTrace ? 90 : 0))
+                        }
+                        .padding(.horizontal, message.isActive ? 12 : 2)
+                        .padding(.vertical, message.isActive ? 9 : 3)
+                        .background {
+                            if message.isActive {
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(Theme.surfaceSubtle.opacity(0.65))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                                    }
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showTrace ? "收起思考与工具过程" : "查看完整思维链")
+
+                    if showTrace {
+                        TraceChainView(blocks: traceBlocks, isActive: message.isActive)
+                            .transition(.opacity)
+                    }
                 }
             }
 
@@ -247,17 +326,7 @@ struct AssistantBody: View {
                     .transition(.opacity)
             }
 
-            // 5. 运行中的底部轻态指示行
-            if message.isActive {
-                LiveStatusBar(
-                    label: liveLabel,
-                    stepCount: message.progress?.stepCount ?? 0,
-                    compact: !traceBlocks.isEmpty
-                )
-                .transition(.opacity)
-            }
-
-            // 6. 异常或停止提示
+            // 5. 异常或停止提示
             if !message.isActive {
                 if let err = message.errorText, !err.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
@@ -286,44 +355,69 @@ struct AssistantBody: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
-        .animation(.easeOut(duration: 0.22), value: traceBlocks.count)
+        .animation(.easeOut(duration: 0.22), value: message.isActive)
     }
 }
 
-/// 底部轻量运行状态行：尚无步骤时呈柔和卡片，已有步骤时收束为极简 L 徽标状态行
-struct LiveStatusBar: View {
-    let label: String
-    let stepCount: Int
-    let compact: Bool
+/// 展开后的完整思维链时间线（思考文字直接可读、工具步骤按序排列，无二次折叠）
+private struct TraceChainView: View {
+    let blocks: [TraceBlock]
+    let isActive: Bool
 
     var body: some View {
-        HStack(spacing: 9) {
-            Mascot(size: compact ? 15 : 18, active: true)
-            Text(label)
-                .font(.system(size: compact ? 13 : 14, weight: .medium))
-                .foregroundStyle(compact ? Theme.secondaryInk : Theme.ink)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .shimmer(true)
-            Spacer(minLength: 4)
-            if stepCount > 0 {
-                Text("已调用 \(stepCount) 步")
-                    .font(.system(size: 11.5))
+        VStack(alignment: .leading, spacing: 10) {
+            if blocks.isEmpty {
+                Text("正在准备思考与工具步骤…")
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.tertiaryInk)
-                    .monospacedDigit()
+                    .padding(.vertical, 2)
+            } else {
+                ForEach(blocks) { block in
+                    let isLatest = (block.id == blocks.last?.id)
+                    switch block {
+                    case .thinking(_, let text):
+                        VStack(alignment: .leading, spacing: 4) {
+                            if isActive && isLatest {
+                                Text("正在思考…")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .shimmer(true)
+                            }
+                            Text(text)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Theme.secondaryInk)
+                                .lineSpacing(4)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    case .steps(_, let list):
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(list) { step in
+                                StepRow(step: step)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Theme.surfaceSubtle.opacity(0.6), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.6)
+                        }
+                    case .note(_, let text):
+                        Text(text)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                }
             }
         }
-        .padding(.horizontal, compact ? 2 : 14)
-        .padding(.vertical, compact ? 4 : 11)
-        .background {
-            if !compact {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Theme.surfaceSubtle.opacity(0.75))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Theme.hairline, lineWidth: 0.7)
-                    }
-            }
+        .padding(.leading, 12)
+        .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(Theme.secondaryInk.opacity(0.24))
+                .frame(width: 2)
+                .padding(.leading, 4)
         }
     }
 }
@@ -394,87 +488,7 @@ enum ToolStyle {
     }
 }
 
-struct StepsGroup: View {
-    let steps: [ToolStep]
-    var isLive: Bool = false
-    @State private var expanded: Bool
-
-    init(steps: [ToolStep], isLive: Bool = false, startExpanded: Bool = false) {
-        self.steps = steps
-        self.isLive = isLive
-        _expanded = State(initialValue: startExpanded)
-    }
-
-    private var activeStep: ToolStep? {
-        steps.last(where: \.running)
-    }
-
-    private var title: String {
-        if let cur = activeStep {
-            let d = cur.detail.isEmpty ? "" : " · " + cur.detail
-            return ToolStyle.label(cur.name) + d
-        }
-        let failed = steps.filter(\.failed).count
-        return "使用了 \(steps.count) 个工具" + (failed > 0 ? "（\(failed) 个出错）" : "")
-    }
-
-    var body: some View {
-        let runningNow = activeStep != nil
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.tap()
-                withAnimation(.snappy(duration: 0.24)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: activeStep.map { ToolStyle.icon($0.name) } ?? "wrench.and.screwdriver")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(runningNow ? Theme.accent : Theme.secondaryInk)
-                        .frame(width: 16)
-                        .symbolEffect(.pulse, isActive: runningNow)
-                    Text(title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(runningNow ? Theme.ink : Theme.secondaryInk)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .shimmer(runningNow)
-                    Spacer(minLength: 4)
-                    if runningNow {
-                        ProgressView().controlSize(.mini).tint(Theme.accent)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.tertiaryInk)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if expanded {
-                Rectangle()
-                    .fill(Theme.hairline)
-                    .frame(height: 0.5)
-                    .padding(.horizontal, 12)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(steps) { step in
-                        StepRow(step: step)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .transition(.opacity)
-            }
-        }
-        .background(Theme.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(runningNow ? Theme.accent.opacity(0.35) : Theme.hairline, lineWidth: 0.7)
-        }
-    }
-}
+// MARK: - 工具步骤样式与单行详情（点击展开原始入参/输出）
 
 struct StepRow: View {
     let step: ToolStep
@@ -544,52 +558,6 @@ struct StepRow: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Theme.hairline, lineWidth: 0.5)
             }
-    }
-}
-
-/// 思考过程折叠行（运行中与完成后均可随时展开阅读）
-struct ReasoningView: View {
-    let text: String
-    var active: Bool = false
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                Haptics.tap()
-                withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(active ? "正在思考…" : "思考过程")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Theme.secondaryInk)
-                        .shimmer(active)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.tertiaryInk)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if expanded && !text.isEmpty {
-                Text(text)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Theme.secondaryInk)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 12)
-                    .overlay(alignment: .leading) {
-                        Capsule()
-                            .fill(Theme.secondaryInk.opacity(0.32))
-                            .frame(width: 2)
-                    }
-                    .transition(.opacity)
-            }
-        }
     }
 }
 
