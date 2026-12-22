@@ -107,6 +107,7 @@ ROUTES = [
     ("POST", re.compile(r"^/v2/browser/action$"), "browser_action"),
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
+    ("GET", re.compile(r"^/v2/usage$"), "get_usage"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
     ("GET", re.compile(r"^/v2/account-artifacts$"), "list_account_artifacts"),
@@ -134,6 +135,8 @@ ROUTES = [
     ("GET", re.compile(rf"^/v2/schedules/{ID_RE}/runs$"), "list_schedule_runs"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
+    ("POST", re.compile(rf"^/v2/runs/{ID_RE}/recall$"), "recall_run"),
+    ("POST", re.compile(rf"^/v2/runs/{ID_RE}/send-now$"), "send_now_run"),
     ("POST", re.compile(r"^/v2/audio/transcribe$"), "transcribe_audio"),
 ]
 
@@ -909,9 +912,24 @@ class Handler(BaseHTTPRequestHandler):
         code, obj = self.store.trigger_schedule(sid, manual=True)
         self._send(code, obj)
 
+    def r_get_usage(self, query):
+        try:
+            days = int((query.get("days") or ["30"])[0] or 30)
+        except ValueError:
+            days = 30
+        self._send(200, self.store.get_usage_summary(days=days))
+
     def r_stop(self, run_id, query):
         submit_coro(self.store.request_stop(run_id))
         self._send(200, {"ok": True})
+
+    def r_recall_run(self, run_id, query):
+        code, obj = self.store.recall_queued_run(run_id)
+        self._send(code, obj)
+
+    def r_send_now_run(self, run_id, query):
+        code, obj = submit_coro(self.store.send_queued_now(run_id)).result(timeout=18)
+        self._send(code, obj)
 
     def r_get_run(self, run_id, query):
         st = self.store

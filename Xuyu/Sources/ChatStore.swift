@@ -994,6 +994,102 @@ final class ChatStore {
         }
     }
 
+    /// 撤回尚未开始的排队消息，并回调原文供输入框回填
+    func recallQueued(
+        assistantMessageID: String,
+        config: APIConfig,
+        onRestoreText: @escaping @MainActor (String) -> Void
+    ) {
+        guard let convID = currentID,
+              let ci = index(of: convID),
+              let msgIdx = conversations[ci].messages.firstIndex(where: { $0.id == assistantMessageID && $0.status == "queued" }),
+              let runID = conversations[ci].messages[msgIdx].runID else { return }
+
+        if Demo.isOn {
+            var restored = ""
+            var removeIDs: Set<String> = [assistantMessageID]
+            if msgIdx > 0 && conversations[ci].messages[msgIdx - 1].role == .user {
+                restored = conversations[ci].messages[msgIdx - 1].content
+                removeIDs.insert(conversations[ci].messages[msgIdx - 1].id)
+            }
+            conversations[ci].messages.removeAll { removeIDs.contains($0.id) }
+            conversations[ci].running = conversations[ci].messages.contains { $0.role == .assistant && $0.isActive }
+            if !restored.isEmpty { onRestoreText(restored) }
+            return
+        }
+
+        Haptics.tap()
+        Task {
+            do {
+                let res = try await BackendAPI.recallQueuedRun(runID: runID, config: config)
+                pollers[runID]?.task.cancel()
+                pollers.removeValue(forKey: runID)
+                if let idx = index(of: convID) {
+                    var removeIDs: Set<String> = [assistantMessageID]
+                    if let aid = res.asstMsgID { removeIDs.insert(aid) }
+                    if let uid = res.userMsgID { removeIDs.insert(uid) }
+                    conversations[idx].messages.removeAll { removeIDs.contains($0.id) }
+                    conversations[idx].running = conversations[idx].messages.contains { $0.role == .assistant && $0.isActive }
+                    save()
+                }
+                let restored = (res.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !restored.isEmpty {
+                    onRestoreText(restored)
+                }
+            } catch {
+                self.error = error.localizedDescription
+                await reload(convID)
+            }
+        }
+    }
+
+    /// 直接发送排队消息：优先原生中途注入当前运行任务，不支持时置顶队首不打断当前
+    func sendQueuedNow(assistantMessageID: String, config: APIConfig) {
+        guard let convID = currentID,
+              let ci = index(of: convID),
+              let msgIdx = conversations[ci].messages.firstIndex(where: { $0.id == assistantMessageID && $0.status == "queued" }),
+              let runID = conversations[ci].messages[msgIdx].runID else { return }
+
+        if Demo.isOn { return }
+        Haptics.selection()
+        conversations[ci].messages[msgIdx].progress = RunProgress(label: "正在加入当前步骤…", stepCount: 0, elapsedMs: 0)
+
+        Task {
+            do {
+                let res = try await BackendAPI.sendQueuedRunNow(runID: runID, config: config)
+                guard let idx = index(of: convID) else { return }
+                if res.mode == "steered" {
+                    pollers[runID]?.task.cancel()
+                    pollers.removeValue(forKey: runID)
+                    var msgs = conversations[idx].messages
+                    let removedAsst = res.removedAsstMsgID ?? assistantMessageID
+                    msgs.removeAll { $0.id == removedAsst }
+                    if let movedUID = res.movedUserMsgID,
+                       let uIdx = msgs.firstIndex(where: { $0.id == movedUID }),
+                       let targetRunID = res.targetRunID,
+                       let aIdx = msgs.firstIndex(where: { $0.runID == targetRunID }) {
+                        let moved = msgs.remove(at: uIdx)
+                        let insertAt = min(uIdx < aIdx ? aIdx - 1 : aIdx, msgs.count)
+                        msgs.insert(moved, at: max(0, insertAt))
+                    }
+                    conversations[idx].messages = msgs
+                    conversations[idx].running = msgs.contains { $0.role == .assistant && $0.isActive }
+                    save()
+                } else if res.mode == "prioritized" {
+                    if let mIdx = conversations[idx].messages.firstIndex(where: { $0.id == assistantMessageID }) {
+                        conversations[idx].messages[mIdx].progress = RunProgress(label: "已置顶，当前完成后立即执行…", stepCount: 0, elapsedMs: 0)
+                    }
+                    attach(run: runID, message: assistantMessageID, in: convID)
+                } else {
+                    await reload(convID)
+                }
+            } catch {
+                self.error = error.localizedDescription
+                await reload(convID)
+            }
+        }
+    }
+
     private func fail(_ messageID: String, in convID: String, _ text: String) {
         applyFinished(messageID: messageID, in: convID, status: "error", serverMsg: nil, error: text)
     }

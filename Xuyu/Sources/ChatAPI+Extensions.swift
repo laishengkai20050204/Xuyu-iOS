@@ -706,6 +706,58 @@ extension BackendAPI {
     static func listScheduleRuns(id: String, limit: Int = 15, config: APIConfig) async throws -> [ScheduleRunItem] {
         try await call("GET", "/schedules/\(id)/runs?limit=\(limit)", config: config, as: ScheduleRunsRespDTO.self).data
     }
+
+    // MARK: - 排队消息撤回与直接发送（原生中途注入）
+
+    static func recallQueuedRun(runID: String, config: APIConfig) async throws -> RecallRunResponse {
+        try await call("POST", "/runs/\(runID)/recall", config: config, as: RecallRunResponse.self)
+    }
+
+    static func sendQueuedRunNow(runID: String, config: APIConfig) async throws -> SendNowRunResponse {
+        try await call("POST", "/runs/\(runID)/send-now", config: config, as: SendNowRunResponse.self)
+    }
+
+    // MARK: - API 消耗与费用汇总
+
+    static func getUsageSummary(days: Int = 30, config: APIConfig) async throws -> UsageSummaryResponse {
+        try await call("GET", "/usage?days=\(days)", config: config, as: UsageSummaryResponse.self)
+    }
+}
+
+struct RecallRunResponse: Decodable {
+    let ok: Bool
+    let convID: String?
+    let runID: String?
+    let userMsgID: String?
+    let asstMsgID: String?
+    let text: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, text
+        case convID = "conv_id"
+        case runID = "run_id"
+        case userMsgID = "user_msg_id"
+        case asstMsgID = "asst_msg_id"
+    }
+}
+
+struct SendNowRunResponse: Decodable {
+    let ok: Bool
+    let mode: String?
+    let convID: String?
+    let runID: String?
+    let targetRunID: String?
+    let removedAsstMsgID: String?
+    let movedUserMsgID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, mode
+        case convID = "conv_id"
+        case runID = "run_id"
+        case targetRunID = "target_run_id"
+        case removedAsstMsgID = "removed_asst_msg_id"
+        case movedUserMsgID = "moved_user_msg_id"
+    }
 }
 
 struct SearchHitItem: Identifiable, Decodable, Equatable {

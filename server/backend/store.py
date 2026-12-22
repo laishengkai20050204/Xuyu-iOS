@@ -31,9 +31,11 @@ from .mcp_store import MCPMixin
 from .memory_extractor import schedule_extraction, schedule_title_generation
 from .memory_store import MemoryMixin
 from .notifications import NotificationsMixin
+from .pricing import enrich_stats_with_cost
 from .runtime import LOOP, agent_for, submit_coro
 from .schedules_store import SchedulesMixin
 from .search_store import SearchMixin
+from .usage_store import UsageMixin
 
 _stores_lock = threading.RLock()
 STORES: dict[str, "UserStore"] = {}
@@ -46,6 +48,7 @@ class UserStore(
     ArtifactsMixin,
     SchedulesMixin,
     SearchMixin,
+    UsageMixin,
 ):
     def __init__(self, user_id: str):
         self.user_id = user_id
@@ -177,6 +180,7 @@ class UserStore(
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {typ}")
 
         self._init_memory_schema()
+        self._init_usage_schema()
 
     def q(self, sql, args=()):
         with self.lock:
@@ -578,10 +582,15 @@ class UserStore(
                 return None, []
 
             if snap.state_update is not None and snap.state_update != meta["last_state"]:
+                st_upd = dict(snap.state_update)
+                if "synced_ord" in st_upd:
+                    cur_asst = self.q1("SELECT ord FROM messages WHERE id=?", (meta["asst_msg_id"],))
+                    if cur_asst and cur_asst.get("ord") is not None:
+                        st_upd["synced_ord"] = max(int(st_upd.get("synced_ord") or 0), int(cur_asst["ord"]))
                 meta["last_state"] = dict(snap.state_update)
                 self.db.execute(
                     "INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
-                    (meta["conv_id"], engine.id, json.dumps(snap.state_update, ensure_ascii=False)),
+                    (meta["conv_id"], engine.id, json.dumps(st_upd, ensure_ascii=False)),
                 )
 
             ingested = meta["ingested_count"]
@@ -659,6 +668,7 @@ class UserStore(
                     if it.get("kind") == "step"
                 ]
                 now = snap.finished_at or time.time()
+                final_stats = enrich_stats_with_cost(snap.stats or {}, fallback_model=str(run_row.get("model") or "")) or {}
                 self.db.execute(
                     "UPDATE runs SET status=?, error=?, finished_at=?, progress_text='', step_count=?, rev=? WHERE id=?",
                     (snap.status, snap.error, now, len(steps), snap.rev, run_id),
@@ -676,12 +686,30 @@ class UserStore(
                         json.dumps(steps, ensure_ascii=False),
                         json.dumps(snap.trace, ensure_ascii=False),
                         thinking,
-                        json.dumps(snap.stats or {}, ensure_ascii=False),
+                        json.dumps(final_stats, ensure_ascii=False),
                         snap.error,
                         meta["asst_msg_id"],
                     ),
                 )
                 self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, meta["conv_id"]))
+                conv_meta_usage = self.q1(
+                    "SELECT COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?",
+                    (meta["conv_id"],),
+                )
+                usage_src = "schedule" if run_row.get("is_scheduled") else ("side_chat" if (conv_meta_usage and conv_meta_usage.get("ephemeral")) else "chat")
+                self.record_api_usage(
+                    source=usage_src,
+                    model=str(final_stats.get("model") or run_row.get("model") or ""),
+                    input_tokens=int(final_stats.get("input_tokens") or 0),
+                    cached_input_tokens=int(final_stats.get("cached_input_tokens") or 0),
+                    output_tokens=int(final_stats.get("output_tokens") or 0),
+                    cost_usd=float(final_stats.get("cost_usd") or 0.0),
+                    estimated=bool(final_stats.get("cost_estimated")),
+                    conv_id=meta["conv_id"],
+                    run_id=run_id,
+                    msg_id=meta["asst_msg_id"],
+                    created_at=now,
+                )
                 engine.release(task_id)
                 next_conv_to_start = meta["conv_id"]
                 t0 = snap.started_at or run_row.get("started_at") or run_row.get("created_at") or now
@@ -748,6 +776,147 @@ class UserStore(
                 self.db.execute("UPDATE runs SET status='running', progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (nxt["id"],))
                 self.db.execute("UPDATE messages SET status='running' WHERE run_id=?", (nxt["id"],))
             LOOP.create_task(self.dispatch_run(nxt["id"]))
+
+    def recall_queued_run(self, run_id: str) -> tuple[int, dict]:
+        """真正撤回尚未开始的排队任务：移除 run 与对应消息气泡，返回原文供前端回填输入框。"""
+        with self.lock:
+            run = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
+            if not run:
+                return 404, {"error": {"message": "找不到这条排队任务。"}}
+            if run["status"] != "queued":
+                return 409, {"error": {"message": "这条消息已经开始执行，无法撤回。"}}
+
+            conv_id = run["conv_id"]
+            asst_msg = self.q1("SELECT * FROM messages WHERE id=?", (run["asst_msg_id"],))
+            user_msg = None
+            recalled_text = str(run.get("user_text") or "")
+            recalled_atts: list[dict] = []
+            if asst_msg is not None:
+                prev_ord = int(asst_msg.get("ord") or 0) - 1
+                if prev_ord >= 1:
+                    cand = self.q1(
+                        "SELECT * FROM messages WHERE conv_id=? AND ord=? AND role='user'",
+                        (conv_id, prev_ord),
+                    )
+                    if cand:
+                        user_msg = cand
+                        if not recalled_text:
+                            recalled_text = str(cand.get("content") or "")
+                        recalled_atts = _loads_json(cand.get("attachments_json"), [])
+
+            self.db.execute("DELETE FROM events WHERE run_id=?", (run_id,))
+            self.db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+            if asst_msg is not None:
+                self.db.execute("DELETE FROM messages WHERE id=?", (asst_msg["id"],))
+            if user_msg is not None:
+                self.db.execute("DELETE FROM messages WHERE id=?", (user_msg["id"],))
+            self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (time.time(), conv_id))
+
+            return 200, {
+                "ok": True,
+                "conv_id": conv_id,
+                "run_id": run_id,
+                "user_msg_id": user_msg["id"] if user_msg else None,
+                "asst_msg_id": asst_msg["id"] if asst_msg else run["asst_msg_id"],
+                "text": recalled_text,
+                "attachments": recalled_atts,
+            }
+
+    def _resolve_input_files(self, attachments_json: str | None) -> list[InputFile]:
+        att_ids = _loads_json(attachments_json, [])
+        input_files: list[InputFile] = []
+        for fid in att_ids:
+            row = self.q1("SELECT * FROM files WHERE id=?", (fid,))
+            if row:
+                abs_p = self.resolve_file_path(row["rel_path"])
+                if os.path.isfile(abs_p):
+                    input_files.append(InputFile(
+                        name=row["name"],
+                        path=abs_p,
+                        mime=row["mime"],
+                        size=row["size"],
+                        meta=_loads_json(row.get("meta_json"), {}),
+                    ))
+        return input_files
+
+    async def send_queued_now(self, run_id: str) -> tuple[int, dict]:
+        """直接发送排队消息：优先原生中途注入（不打断当前任务），不支持时置顶排队顺位。"""
+        with self.lock:
+            run = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
+            if not run:
+                return 404, {"error": {"message": "找不到这条排队任务。"}}
+            if run["status"] != "queued":
+                return 200, {"ok": True, "mode": "already_started", "status": run["status"], "conv_id": run["conv_id"], "run_id": run_id}
+            conv_id = run["conv_id"]
+            active_run = self.q1(
+                "SELECT * FROM runs WHERE conv_id=? AND status='running' ORDER BY created_at LIMIT 1",
+                (conv_id,),
+            )
+            active_meta = self.live_runs.get(active_run["id"]) if active_run else None
+            steer_text = str(run.get("user_text") or "").strip()
+            input_files = self._resolve_input_files(run.get("attachments_json"))
+
+        if active_run and active_meta:
+            steered = await active_meta["engine"].steer(active_meta["task_id"], steer_text, input_files)
+            if steered:
+                with self.lock:
+                    fresh = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
+                    if not fresh or fresh["status"] != "queued":
+                        return 200, {"ok": True, "mode": "steered", "conv_id": conv_id, "run_id": run_id, "target_run_id": active_run["id"]}
+                    asst_msg = self.q1("SELECT * FROM messages WHERE id=?", (fresh["asst_msg_id"],))
+                    user_msg = None
+                    if asst_msg is not None:
+                        prev_ord = int(asst_msg.get("ord") or 0) - 1
+                        if prev_ord >= 1:
+                            user_msg = self.q1(
+                                "SELECT * FROM messages WHERE conv_id=? AND ord=? AND role='user'",
+                                (conv_id, prev_ord),
+                            )
+                    self.db.execute("DELETE FROM events WHERE run_id=?", (run_id,))
+                    self.db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+                    if asst_msg is not None:
+                        self.db.execute("DELETE FROM messages WHERE id=?", (asst_msg["id"],))
+                    if user_msg is not None:
+                        all_msgs = self.q(
+                            "SELECT id FROM messages WHERE conv_id=? ORDER BY ord ASC, created_at ASC",
+                            (conv_id,),
+                        )
+                        ids = [r["id"] for r in all_msgs if r["id"] != user_msg["id"]]
+                        try:
+                            insert_idx = ids.index(active_run["asst_msg_id"])
+                            ids.insert(insert_idx, user_msg["id"])
+                        except ValueError:
+                            ids.append(user_msg["id"])
+                        for new_ord, mid in enumerate(ids, start=1):
+                            self.db.execute("UPDATE messages SET ord=? WHERE id=?", (new_ord, mid))
+                    self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (time.time(), conv_id))
+                return 200, {
+                    "ok": True,
+                    "mode": "steered",
+                    "conv_id": conv_id,
+                    "run_id": run_id,
+                    "target_run_id": active_run["id"],
+                    "removed_asst_msg_id": asst_msg["id"] if asst_msg else fresh["asst_msg_id"],
+                    "moved_user_msg_id": user_msg["id"] if user_msg else None,
+                }
+
+        # 回退方案：不打断当前运行，将此条置顶到队首，待当前完成后第一时间执行
+        should_start = False
+        with self.lock:
+            fresh = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
+            if not fresh or fresh["status"] != "queued":
+                return 200, {"ok": True, "mode": "already_started", "conv_id": conv_id, "run_id": run_id}
+            min_row = self.q1("SELECT MIN(created_at) AS min_t FROM runs WHERE conv_id=? AND status='queued'", (conv_id,))
+            new_created = min(float(fresh["created_at"] or time.time()), float((min_row or {}).get("min_t") or time.time())) - 1.0
+            self.db.execute(
+                "UPDATE runs SET created_at=?, progress_text='已置顶，当前步骤完成后立即执行…', rev=COALESCE(rev,1)+1 WHERE id=?",
+                (new_created, run_id),
+            )
+            still_running = self.q1("SELECT id FROM runs WHERE conv_id=? AND status='running'", (conv_id,))
+            should_start = not bool(still_running)
+        if should_start:
+            self.start_next(conv_id)
+        return 200, {"ok": True, "mode": "prioritized", "conv_id": conv_id, "run_id": run_id}
 
     async def request_stop(self, run_id: str):
         run = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
@@ -872,7 +1041,7 @@ class UserStore(
             "steps": _loads_json(m.get("steps_json"), []),
             "trace": live_trace if live_trace is not None else self._synthesize_trace(m),
             "thinking": m.get("thinking_text") or "",
-            "stats": _loads_json(m.get("stats_json"), None) or None,
+            "stats": enrich_stats_with_cost(_loads_json(m.get("stats_json"), None) or None, fallback_model=str(m.get("model") or "")),
             "error": error_text,
             "progress": progress,
         }

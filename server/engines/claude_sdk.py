@@ -40,7 +40,8 @@ from claude_agent_sdk import (
     tool,
 )
 
-from . import AgentEngine, AgentInput, AgentSnapshot, is_openai_model
+from . import AgentEngine, AgentInput, AgentSnapshot, InputFile, is_openai_model
+from backend.pricing import estimate_cost_usd
 from ._common import (
     EFFORT,
     FORCE_STOP_AFTER,
@@ -416,6 +417,48 @@ class ClaudeSDKAgent(AgentEngine):
                 pass
         elif runner and not runner.done():
             runner.cancel()
+
+    async def steer(self, task_id: str, text: str, files: list[InputFile] | None = None) -> bool:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or rec.snapshot.is_terminal or rec.stop_requested:
+                return False
+            client = rec.client
+            sid = rec.session_id or "default"
+        if client is None:
+            return False
+
+        parts: list[str] = []
+        if files:
+            lines = ["[中途补充的文件（均已保存在工作区 inbox）]"]
+            for f in files:
+                dim = ""
+                if f.meta.get("width") and f.meta.get("height"):
+                    dim = f", {f.meta['width']}x{f.meta['height']}"
+                lines.append(f"- {f.name} ({f.mime}, {fmt_size(f.size)}{dim}) -> 路径: {f.path}")
+            parts.append("\n".join(lines))
+        cleaned = (text or "").strip()
+        if cleaned:
+            parts.append(cleaned)
+        elif files:
+            parts.append("请一并查看并处理上述文件。")
+        prompt = "\n\n".join(parts).strip()
+        if not prompt:
+            return False
+
+        try:
+            await asyncio.wait_for(client.query(prompt, session_id=sid), 10)
+        except Exception as e:
+            print(f"[claude-sdk] steer query 失败：{type(e).__name__}: {short(str(e), 160)}", flush=True)
+            return False
+
+        preview = short(cleaned or (files[0].name if files else "补充消息"), 80)
+        def _note(r: _TaskState):
+            r.trace_seq += 1
+            r.snapshot.trace.append({"id": f"n_{r.trace_seq}", "kind": "note", "text": f"已中途加入：{preview}"})
+            r.snapshot.progress = "已收到补充，继续处理…"
+        self._mutate(rec, _note)
+        return True
 
     def release(self, task_id: str) -> None:
         with self._lock:
@@ -1210,10 +1253,44 @@ class ClaudeSDKAgent(AgentEngine):
             self._finalize(rec, status, self._partial_text(rec), err, {})
             return False
 
+        usage_obj = getattr(result, "usage", None)
+        def _uval(key: str) -> int:
+            if usage_obj is None:
+                return 0
+            if isinstance(usage_obj, dict):
+                return max(0, int(usage_obj.get(key) or 0))
+            return max(0, int(getattr(usage_obj, key, 0) or 0))
+
+        in_tok = _uval("input_tokens")
+        cache_read = _uval("cache_read_input_tokens")
+        cache_write = _uval("cache_creation_input_tokens")
+        out_tok = _uval("output_tokens")
+        sdk_cost = float(result.total_cost_usd or 0.0)
+        if sdk_cost > 0.0:
+            cost_usd = round(sdk_cost, 6)
+            cost_estimated = False
+        elif in_tok or cache_read or cache_write or out_tok:
+            cost_usd = estimate_cost_usd(
+                model or "",
+                input_tokens=in_tok,
+                cached_input_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                output_tokens=out_tok,
+                cached_included_in_input=False,
+            )
+            cost_estimated = True
+        else:
+            cost_usd = 0.0
+            cost_estimated = False
+
         stats = {
             "duration_ms": int(result.duration_ms or 0),
             "turns": int(result.num_turns or 0),
-            "cost_usd": float(result.total_cost_usd or 0.0),
+            "input_tokens": in_tok + cache_read + cache_write,
+            "cached_input_tokens": cache_read,
+            "output_tokens": out_tok,
+            "cost_usd": cost_usd,
+            "cost_estimated": cost_estimated,
             "model": model or "",
         }
         aborted = rec.stop_requested or (result.terminal_reason or "").startswith("aborted")

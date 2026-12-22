@@ -13,6 +13,7 @@ from typing import Any
 from engines._common import SEARCH_FALLBACK_MODEL, SEARCH_MODEL, upstream_models
 
 from .config import log, strip_hidden
+from .pricing import estimate_cost_usd
 from .memory_store import MEMORY_CATEGORY_LABELS
 
 _EXTRACT_SYSTEM = """你是「絮语」的后台长期记忆提炼器。
@@ -152,7 +153,14 @@ def _call_gemini(
         for p in parts:
             if isinstance(p, dict) and p.get("text"):
                 texts.append(str(p["text"]))
-    return "\n".join(texts).strip()
+    um = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    usage = {
+        "input_tokens": int(um.get("promptTokenCount") or 0),
+        "cached_input_tokens": int(um.get("cachedContentTokenCount") or 0),
+        "output_tokens": int(um.get("candidatesTokenCount") or 0),
+        "cached_included_in_input": True,
+    }
+    return "\n".join(texts).strip(), usage
 
 
 def _call_anthropic(
@@ -163,7 +171,7 @@ def _call_anthropic(
     user_prompt: str,
     *,
     max_tokens: int = 600,
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     payload = {
         "model": model,
         "max_tokens": max_tokens,
@@ -188,7 +196,15 @@ def _call_anthropic(
     for block in data.get("content") or []:
         if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
             texts.append(str(block["text"]))
-    return "\n".join(texts).strip()
+    u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    usage = {
+        "input_tokens": int(u.get("input_tokens") or 0),
+        "cached_input_tokens": int(u.get("cache_read_input_tokens") or 0),
+        "cache_write_tokens": int(u.get("cache_creation_input_tokens") or 0),
+        "output_tokens": int(u.get("output_tokens") or 0),
+        "cached_included_in_input": False,
+    }
+    return "\n".join(texts).strip(), usage
 
 
 def _call_responses(
@@ -197,7 +213,7 @@ def _call_responses(
     model: str,
     system_prompt: str,
     user_prompt: str,
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     payload = {
         "model": model,
         "instructions": system_prompt,
@@ -223,7 +239,34 @@ def _call_responses(
                 texts.append(str(part["text"]))
     if not texts and isinstance(data.get("output_text"), str):
         texts.append(data["output_text"])
-    return "\n".join(texts).strip()
+    u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    in_det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+    usage = {
+        "input_tokens": int(u.get("input_tokens") or 0),
+        "cached_input_tokens": int(in_det.get("cached_tokens") or 0),
+        "output_tokens": int(u.get("output_tokens") or 0),
+        "cached_included_in_input": True,
+    }
+    return "\n".join(texts).strip(), usage
+
+
+_last_llm_usage = threading.local()
+
+
+def call_fast_llm_with_usage(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    json_mode: bool = False,
+    max_tokens: int = 600,
+) -> tuple[str, str, str, dict[str, Any]]:
+    """依次尝试快模型调用上游 HTTP API，返回 (text, used_model, error, usage)。"""
+    _last_llm_usage.data = {}
+    out, used_model, err = call_fast_llm(
+        system_prompt, user_prompt, json_mode=json_mode, max_tokens=max_tokens
+    )
+    usage = dict(getattr(_last_llm_usage, "data", {}) or {})
+    return out, used_model, err, usage
 
 
 def call_fast_llm(
@@ -233,7 +276,8 @@ def call_fast_llm(
     json_mode: bool = False,
     max_tokens: int = 600,
 ) -> tuple[str, str, str]:
-    """依次尝试快模型调用上游 HTTP API，返回 (text, used_model, error)。"""
+    """依次尝试快模型调用上游 HTTP API，返回 (text, used_model, error) 并记录线程局部用量。"""
+    _last_llm_usage.data = {}
     base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
     token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
     if not token:
@@ -243,18 +287,19 @@ def call_fast_llm(
     for proto, model in _pick_extract_targets():
         try:
             if proto == "gemini":
-                out = _call_gemini(
+                out, usage = _call_gemini(
                     base, token, model, system_prompt, user_prompt,
                     json_mode=json_mode, max_tokens=max_tokens,
                 )
             elif proto == "anthropic":
-                out = _call_anthropic(
+                out, usage = _call_anthropic(
                     base, token, model, system_prompt, user_prompt,
                     max_tokens=max_tokens,
                 )
             else:
-                out = _call_responses(base, token, model, system_prompt, user_prompt)
+                out, usage = _call_responses(base, token, model, system_prompt, user_prompt)
             if out:
+                _last_llm_usage.data = usage
                 return out, f"{proto}/{model}", ""
         except urllib.error.HTTPError as e:
             try:
@@ -265,6 +310,39 @@ def call_fast_llm(
         except Exception as e:
             last_err = f"{proto}/{model} {type(e).__name__}: {e}"
     return "", "", last_err
+
+
+def _record_aux_usage(store, *, source: str, used_model: str, usage: dict[str, Any], conv_id: str = "", run_id: str = "") -> None:
+    if not usage or not hasattr(store, "record_api_usage"):
+        return
+    try:
+        in_tok = int(usage.get("input_tokens") or 0)
+        cached_tok = int(usage.get("cached_input_tokens") or 0)
+        cw_tok = int(usage.get("cache_write_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        cached_incl = bool(usage.get("cached_included_in_input", True))
+        cost = estimate_cost_usd(
+            used_model,
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            cache_write_tokens=cw_tok,
+            output_tokens=out_tok,
+            cached_included_in_input=cached_incl,
+        )
+        total_in = in_tok if cached_incl else (in_tok + cached_tok + cw_tok)
+        store.record_api_usage(
+            source=source,
+            model=used_model,
+            input_tokens=total_in,
+            cached_input_tokens=cached_tok,
+            output_tokens=out_tok,
+            cost_usd=cost,
+            estimated=True,
+            conv_id=conv_id,
+            run_id=run_id,
+        )
+    except Exception:
+        pass
 
 
 # ---- 1) 后台静默长期记忆自动提取 ----
@@ -352,7 +430,7 @@ def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False
     if not should_run:
         return {"ok": True, "skipped": "trivial", "added": 0, "updated": 0, "deleted": 0}
 
-    raw_out, used_model, err = call_fast_llm(
+    raw_out, used_model, err, usage = call_fast_llm_with_usage(
         _EXTRACT_SYSTEM, user_prompt, json_mode=True, max_tokens=600
     )
     if err == "no_token":
@@ -360,6 +438,7 @@ def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False
     if not used_model:
         log(f"[memory-extract] user={store.user_id} conv={conv_id} failed: {err}")
         return {"ok": False, "error": err, "added": 0, "updated": 0, "deleted": 0}
+    _record_aux_usage(store, source="memory", used_model=used_model, usage=usage, conv_id=conv_id, run_id=run_id)
 
     actions = _parse_actions(raw_out)[:_MAX_ACTIONS]
     added = 0
@@ -491,7 +570,7 @@ def generate_and_apply_title(
     if not parts:
         return {"ok": True, "skipped": "empty"}
 
-    raw, used_model, err = call_fast_llm(
+    raw, used_model, err, usage = call_fast_llm_with_usage(
         _TITLE_SYSTEM, "\n".join(parts), json_mode=False, max_tokens=64
     )
     if err == "no_token":
@@ -499,6 +578,7 @@ def generate_and_apply_title(
     if not used_model:
         log(f"[title-gen] user={store.user_id} conv={conv_id} failed: {err}")
         return {"ok": False, "error": err}
+    _record_aux_usage(store, source="title", used_model=used_model, usage=usage, conv_id=conv_id)
 
     title = _clean_generated_title(raw)
     if not title or title == "新对话":

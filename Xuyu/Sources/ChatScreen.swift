@@ -81,7 +81,24 @@ struct ChatScreen: View {
                                                 try? await Task.sleep(nanoseconds: 80_000_000)
                                                 inputFocused.wrappedValue = true
                                             }
-                                        }
+                                        },
+                                        onRecallQueued: (m.status == "queued" && m.runID != nil) ? {
+                                            store.recallQueued(assistantMessageID: m.id, config: settings.config) { restored in
+                                                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    draft = restored
+                                                } else {
+                                                    draft += "\n" + restored
+                                                }
+                                                Haptics.selection()
+                                                Task { @MainActor in
+                                                    try? await Task.sleep(nanoseconds: 80_000_000)
+                                                    inputFocused.wrappedValue = true
+                                                }
+                                            }
+                                        } : nil,
+                                        onSendQueuedNow: (m.status == "queued" && m.runID != nil) ? {
+                                            store.sendQueuedNow(assistantMessageID: m.id, config: settings.config)
+                                        } : nil
                                     )
                                     .equatable()
                                     .id(m.stableID)

@@ -126,6 +126,10 @@ class AgentEngine:
     async def stop(self, task_id: str) -> None:
         pass
 
+    async def steer(self, task_id: str, text: str, files: list[InputFile] | None = None) -> bool:
+        """在不打断当前运行的前提下，将补充消息注入正在执行的轮次（默认不支持）。"""
+        return False
+
     def release(self, task_id: str) -> None:
         pass
 

@@ -360,12 +360,16 @@ def _clean_transcript(raw: str) -> str:
     return s
 
 
+_last_stt_usage = threading.local()
+
+
 def call_gemini_audio_stt(
     audio_bytes: bytes,
     mime: str,
     vocab_hint: str = "",
 ) -> tuple[str, str]:
-    """调用上游 Gemini 原生音频输入进行转写，返回 (raw_text, used_model)。"""
+    """调用上游 Gemini 原生音频输入进行转写，返回 (raw_text, used_model) 并记录线程局部用量。"""
+    _last_stt_usage.data = {}
     base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
     token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
     if not token:
@@ -411,6 +415,12 @@ def call_gemini_audio_stt(
                 for p in parts:
                     if isinstance(p, dict) and p.get("text"):
                         texts.append(str(p["text"]))
+            um = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            _last_stt_usage.data = {
+                "input_tokens": int(um.get("promptTokenCount") or 0),
+                "cached_input_tokens": int(um.get("cachedContentTokenCount") or 0),
+                "output_tokens": int(um.get("candidatesTokenCount") or 0),
+            }
             return "\n".join(texts).strip(), model
         except urllib.error.HTTPError as e:
             try:
@@ -453,7 +463,33 @@ def transcribe_audio(
             log(f"[stt] local SenseVoice failed, falling back to Gemini: {type(e).__name__}: {e}")
 
     vocab_hint = _build_vocab_hint(store, extra_hint=hint)
+    _last_stt_usage.data = {}
     raw_text, used_model = call_gemini_audio_stt(audio_bytes, norm_mime, vocab_hint=vocab_hint)
+    usage = dict(getattr(_last_stt_usage, "data", {}) or {})
+    if usage and hasattr(store, "record_api_usage"):
+        try:
+            from .pricing import estimate_cost_usd
+            in_tok = int(usage.get("input_tokens") or 0)
+            cached_tok = int(usage.get("cached_input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            cost = estimate_cost_usd(
+                used_model,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                cached_included_in_input=True,
+            )
+            store.record_api_usage(
+                source="stt",
+                model=used_model,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                cost_usd=cost,
+                estimated=True,
+            )
+        except Exception:
+            pass
     text = _polish_tech_terms(_clean_transcript(raw_text))
     elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
     return {

@@ -343,6 +343,118 @@ def run_tests() -> None:
         assert cl_rec.snapshot.trace[0]["parent_id"] == "agent_parent_1" and cl_rec.snapshot.trace[0]["sub"] is True
         print("[PASS] subagent telemetry (Codex collab & Claude parent_id)")
 
+        # 14) API 计费估算、补全与账本去重汇总
+        from backend.pricing import estimate_cost_usd, enrich_stats_with_cost
+        c_codex = estimate_cost_usd(
+            "openai-agent/gpt-6.2-sol",
+            input_tokens=1_000_000,
+            cached_input_tokens=800_000,
+            output_tokens=10_000,
+            cached_included_in_input=True,
+        )
+        # 200k*1.25 + 800k*0.125 + 10k*10.0 = 0.25 + 0.10 + 0.10 = 0.45
+        assert abs(c_codex - 0.45) < 1e-6, c_codex
+        c_claude = estimate_cost_usd(
+            "claude-agent/claude-sonnet-4-5",
+            input_tokens=100_000,
+            cached_input_tokens=500_000,
+            cache_write_tokens=100_000,
+            output_tokens=10_000,
+            cached_included_in_input=False,
+        )
+        # 0.1*3 + 0.5*0.3 + 0.1*3.75 + 0.01*15 = 0.30 + 0.15 + 0.375 + 0.15 = 0.975
+        assert abs(c_claude - 0.975) < 1e-6, c_claude
+        enr = enrich_stats_with_cost({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000}, fallback_model="gpt-6.2-sol")
+        assert abs(enr["cost_usd"] - 0.45) < 1e-6 and enr["cost_estimated"] is True, enr
+        st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.0123, msg_id="msg_dedup_1")
+        st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.9999, msg_id="msg_dedup_1")
+        st.record_api_usage(source="memory", model="gemini/gemini-2.5-flash-lite", input_tokens=500, output_tokens=100, cost_usd=0.0001, estimated=True)
+        # 历史回填测试
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at,stats_json) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("msg_hist_1", "conv_new", 99, "assistant", "hi", "done", "openai-agent/gpt-6.2-sol", now,
+              json.dumps({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000})))
+        st._init_usage_schema()
+        usg = st.get_usage_summary(days=30)
+        assert usg["all_time"]["calls"] == 3, usg["all_time"]
+        assert abs(usg["all_time"]["cost_usd"] - (0.0123 + 0.0001 + 0.45)) < 1e-5, usg["all_time"]
+        assert len(usg["daily"]) == 14
+        print("[PASS] pricing & api_usage ledger/dedup/backfill")
+
+        # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
+        import asyncio
+        st.x("INSERT INTO conversations(id,title,model,created_at,updated_at) VALUES(?,?,?,?,?)",
+             ("conv_q", "排队测试", "openai-agent/gpt-6.2-sol", now, now))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+             ("u_run", "conv_q", 1, "user", "主任务", "done", "openai-agent/gpt-6.2-sol", now))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("a_run", "conv_q", 2, "assistant", "", "running", "openai-agent/gpt-6.2-sol", "r_run", now))
+        st.x("INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,created_at,user_text) VALUES(?,?,?,?,?,?,?,?)",
+             ("r_run", "conv_q", "a_run", "openai-agent/gpt-6.2-sol", None, "running", now, "主任务"))
+
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+             ("u_q1", "conv_q", 3, "user", "待撤回消息", "done", "openai-agent/gpt-6.2-sol", now + 1))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("a_q1", "conv_q", 4, "assistant", "", "queued", "openai-agent/gpt-6.2-sol", "r_q1", now + 1))
+        st.x("INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,created_at,user_text) VALUES(?,?,?,?,?,?,?,?)",
+             ("r_q1", "conv_q", "a_q1", "openai-agent/gpt-6.2-sol", None, "queued", now + 1, "待撤回消息"))
+
+        code_409, _ = st.recall_queued_run("r_run")
+        assert code_409 == 409, code_409
+        code_ok, rec_res = st.recall_queued_run("r_q1")
+        assert code_ok == 200 and rec_res["text"] == "待撤回消息", (code_ok, rec_res)
+        assert st.q1("SELECT id FROM runs WHERE id='r_q1'") is None
+        assert st.q1("SELECT id FROM messages WHERE id='u_q1'") is None
+        assert st.q1("SELECT id FROM messages WHERE id='a_q1'") is None
+        print("[PASS] recall_queued_run & running 409 guard")
+
+        # 16) 排队直接发送：原生中途注入（不打断当前）+ 回退置顶
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+             ("u_q2", "conv_q", 3, "user", "补充要求A", "done", "openai-agent/gpt-6.2-sol", now + 2))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("a_q2", "conv_q", 4, "assistant", "", "queued", "openai-agent/gpt-6.2-sol", "r_q2", now + 2))
+        st.x("INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,created_at,user_text) VALUES(?,?,?,?,?,?,?,?)",
+             ("r_q2", "conv_q", "a_q2", "openai-agent/gpt-6.2-sol", None, "queued", now + 2, "补充要求A"))
+
+        steered_calls = []
+        class FakeSteerEngine:
+            id = "fake"
+            async def steer(self, task_id, text, files=None):
+                steered_calls.append((task_id, text))
+                return True
+        st.live_runs["r_run"] = {"engine": FakeSteerEngine(), "task_id": "tk_live", "conv_id": "conv_q", "asst_msg_id": "a_run"}
+        c_sn, sn_res = asyncio.run(st.send_queued_now("r_q2"))
+        assert c_sn == 200 and sn_res["mode"] == "steered" and steered_calls == [("tk_live", "补充要求A")], (c_sn, sn_res, steered_calls)
+        assert st.q1("SELECT id FROM runs WHERE id='r_run'")["id"] == "r_run"  # 当前任务未被停止
+        assert st.q1("SELECT id FROM runs WHERE id='r_q2'") is None
+        assert st.q1("SELECT id FROM messages WHERE id='a_q2'") is None
+        ords = [(r["id"], r["ord"]) for r in st.q("SELECT id, ord FROM messages WHERE conv_id='conv_q' ORDER BY ord")]
+        assert ords == [("u_run", 1), ("u_q2", 2), ("a_run", 3)], ords
+
+        # 回退置顶测试（引擎不支持 steer 时不打断当前运行，将后排消息置顶）
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+             ("u_q3", "conv_q", 4, "user", "队首", "done", "openai-agent/gpt-6.2-sol", now + 3))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("a_q3", "conv_q", 5, "assistant", "", "queued", "openai-agent/gpt-6.2-sol", "r_q3", now + 3))
+        st.x("INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,created_at,user_text) VALUES(?,?,?,?,?,?,?,?)",
+             ("r_q3", "conv_q", "a_q3", "openai-agent/gpt-6.2-sol", None, "queued", now + 3, "队首"))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+             ("u_q4", "conv_q", 6, "user", "插队置顶", "done", "openai-agent/gpt-6.2-sol", now + 4))
+        st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+             ("a_q4", "conv_q", 7, "assistant", "", "queued", "openai-agent/gpt-6.2-sol", "r_q4", now + 4))
+        st.x("INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,created_at,user_text) VALUES(?,?,?,?,?,?,?,?)",
+             ("r_q4", "conv_q", "a_q4", "openai-agent/gpt-6.2-sol", None, "queued", now + 4, "插队置顶"))
+        class NoSteerEngine:
+            id = "fake"
+            async def steer(self, task_id, text, files=None):
+                return False
+        st.live_runs["r_run"] = {"engine": NoSteerEngine(), "task_id": "tk_live", "conv_id": "conv_q", "asst_msg_id": "a_run"}
+        c_pr, pr_res = asyncio.run(st.send_queued_now("r_q4"))
+        assert c_pr == 200 and pr_res["mode"] == "prioritized", (c_pr, pr_res)
+        first_q = st.q1("SELECT id FROM runs WHERE conv_id='conv_q' AND status='queued' ORDER BY created_at LIMIT 1")
+        assert first_q["id"] == "r_q4", first_q
+        st.live_runs.pop("r_run", None)
+        print("[PASS] send_queued_now (native steer & non-destructive prioritize fallback)")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

@@ -16,6 +16,18 @@ struct SettingsScreen: View {
     @State private var mcpAllowStdio = false
     @State private var memoryCount: Int = 0
     @State private var memoryEnabled: Bool = true
+    @State private var usageSummary: UsageSummaryResponse? = nil
+
+    private var usageRowSubtitle: String {
+        guard let u = usageSummary else { return "查看明细" }
+        let today = u.today.costUsd
+        let total = u.allTime.costUsd
+        if total <= 0 { return "暂无记录" }
+        func fmt(_ v: Double) -> String {
+            v < 0.01 ? String(format: "$%.4f", v) : String(format: "$%.2f", v)
+        }
+        return "今日 \(fmt(today)) · 累计 \(fmt(total))"
+    }
 
     private var enabledMCPCount: Int {
         mcpServers.filter { $0.enabled && $0.allowed }.count
@@ -112,6 +124,21 @@ struct SettingsScreen: View {
                                     tint: Theme.accent,
                                     title: "定时任务",
                                     subtitle: "定时执行与推送"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            rowDivider
+
+                            NavigationLink {
+                                UsageSettingsView(initialSummary: usageSummary)
+                                    .environment(settings)
+                            } label: {
+                                navRow(
+                                    icon: "chart.bar.fill",
+                                    tint: Theme.accent,
+                                    title: "API 消耗与费用",
+                                    subtitle: usageRowSubtitle
                                 )
                             }
                             .buttonStyle(.plain)
@@ -387,6 +414,9 @@ struct SettingsScreen: View {
         if let mem = try? await BackendAPI.listMemories(config: settings.config) {
             memoryCount = mem.data.count
             memoryEnabled = mem.settings.enabled
+        }
+        if let usg = try? await BackendAPI.getUsageSummary(days: 30, config: settings.config) {
+            usageSummary = usg
         }
     }
 }

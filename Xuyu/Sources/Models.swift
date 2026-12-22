@@ -494,12 +494,60 @@ struct MessageStats: Codable, Equatable {
     var turns: Int?
     var costUsd: Double?
     var model: String?
+    var inputTokens: Int?
+    var cachedInputTokens: Int?
+    var outputTokens: Int?
+    var reasoningTokens: Int?
+    var costEstimated: Bool?
+
+    init(
+        durationMs: Int? = nil,
+        turns: Int? = nil,
+        costUsd: Double? = nil,
+        model: String? = nil,
+        inputTokens: Int? = nil,
+        cachedInputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        reasoningTokens: Int? = nil,
+        costEstimated: Bool? = nil
+    ) {
+        self.durationMs = durationMs
+        self.turns = turns
+        self.costUsd = costUsd
+        self.model = model
+        self.inputTokens = inputTokens
+        self.cachedInputTokens = cachedInputTokens
+        self.outputTokens = outputTokens
+        self.reasoningTokens = reasoningTokens
+        self.costEstimated = costEstimated
+    }
 
     enum CodingKeys: String, CodingKey {
         case durationMs = "duration_ms"
         case turns
         case costUsd = "cost_usd"
         case model
+        case inputTokens = "input_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case outputTokens = "output_tokens"
+        case reasoningTokens = "reasoning_tokens"
+        case costEstimated = "cost_estimated"
+    }
+
+    var totalTokens: Int {
+        (inputTokens ?? 0) + (outputTokens ?? 0)
+    }
+
+    var costLabel: String? {
+        guard let c = costUsd, c > 0.00001 else { return nil }
+        let prefix = (costEstimated == true) ? "≈$" : "$"
+        if c < 0.01 {
+            return String(format: "%@%.4f", prefix, c)
+        } else if c < 1.0 {
+            return String(format: "%@%.3f", prefix, c)
+        } else {
+            return String(format: "%@%.2f", prefix, c)
+        }
     }
 
     var summary: String? {
@@ -510,10 +558,128 @@ struct MessageStats: Codable, Equatable {
         if let t = turns, t > 0 {
             parts.append("\(t) 轮")
         }
-        if let c = costUsd, c > 0.0001 {
-            parts.append(String(format: "$%.4f", c))
+        if let cl = costLabel {
+            parts.append(cl)
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - API 消耗与费用汇总模型
+
+struct UsageBucket: Codable, Equatable {
+    let costUsd: Double
+    let calls: Int
+    let inputTokens: Int
+    let cachedInputTokens: Int
+    let outputTokens: Int
+
+    enum CodingKeys: String, CodingKey {
+        case costUsd = "cost_usd"
+        case calls
+        case inputTokens = "input_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case outputTokens = "output_tokens"
+    }
+
+    var totalTokens: Int { inputTokens + outputTokens }
+    var cacheHitRatio: Double {
+        guard inputTokens > 0 else { return 0 }
+        return min(1.0, Double(cachedInputTokens) / Double(inputTokens))
+    }
+}
+
+struct UsageModelItem: Identifiable, Codable, Equatable {
+    var id: String { model }
+    let model: String
+    let costUsd: Double
+    let calls: Int
+    let inputTokens: Int
+    let cachedInputTokens: Int
+    let outputTokens: Int
+
+    enum CodingKeys: String, CodingKey {
+        case model, calls
+        case costUsd = "cost_usd"
+        case inputTokens = "input_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case outputTokens = "output_tokens"
+    }
+}
+
+struct UsageSourceItem: Identifiable, Codable, Equatable {
+    var id: String { source }
+    let source: String
+    let label: String
+    let costUsd: Double
+    let calls: Int
+    let inputTokens: Int
+    let outputTokens: Int
+
+    enum CodingKeys: String, CodingKey {
+        case source, label, calls
+        case costUsd = "cost_usd"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+    }
+}
+
+struct UsageDailyItem: Identifiable, Codable, Equatable {
+    var id: String { date }
+    let date: String
+    let costUsd: Double
+    let calls: Int
+
+    enum CodingKeys: String, CodingKey {
+        case date, calls
+        case costUsd = "cost_usd"
+    }
+}
+
+struct UsageRecentItem: Identifiable, Codable, Equatable {
+    let id: String
+    let source: String
+    let sourceLabel: String
+    let model: String
+    let inputTokens: Int
+    let cachedInputTokens: Int
+    let outputTokens: Int
+    let costUsd: Double
+    let estimated: Bool
+    let convID: String
+    let createdAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, source, model, estimated
+        case sourceLabel = "source_label"
+        case inputTokens = "input_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case outputTokens = "output_tokens"
+        case costUsd = "cost_usd"
+        case convID = "conv_id"
+        case createdAt = "created_at"
+    }
+}
+
+struct UsageSummaryResponse: Codable, Equatable {
+    let usdToCny: Double
+    let today: UsageBucket
+    let last7d: UsageBucket
+    let last30d: UsageBucket
+    let allTime: UsageBucket
+    let byModel: [UsageModelItem]
+    let bySource: [UsageSourceItem]
+    let daily: [UsageDailyItem]
+    let recent: [UsageRecentItem]
+
+    enum CodingKeys: String, CodingKey {
+        case today, daily, recent
+        case usdToCny = "usd_to_cny"
+        case last7d = "last_7d"
+        case last30d = "last_30d"
+        case allTime = "all_time"
+        case byModel = "by_model"
+        case bySource = "by_source"
     }
 }
 

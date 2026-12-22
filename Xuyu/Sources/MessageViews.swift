@@ -8,6 +8,8 @@ struct MessageRow: View, Equatable {
     var isHighlighted: Bool = false
     var onRetry: (() -> Void)? = nil
     var onEditUserMessage: ((ChatMessage) -> Void)? = nil
+    var onRecallQueued: (() -> Void)? = nil
+    var onSendQueuedNow: (() -> Void)? = nil
 
     @Environment(\.textSelectionActions) private var selectionActions
 
@@ -88,12 +90,18 @@ struct MessageRow: View, Equatable {
             .launchFromInput(animateLaunch)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                AssistantBody(message: message, stopping: isStopping, onRetry: isLast ? onRetry : nil)
+                AssistantBody(
+                    message: message,
+                    stopping: isStopping,
+                    onRetry: isLast ? onRetry : nil,
+                    onRecallQueued: onRecallQueued,
+                    onSendQueuedNow: onSendQueuedNow
+                )
 
                 if !message.isActive && (!copyText.isEmpty || !message.artifacts.isEmpty || message.status == "error" || message.status == "stopped") {
                     MessageActions(
                         text: copyText,
-                        meta: isLast ? message.stats?.summary : nil,
+                        meta: message.stats?.summary,
                         onSelectText: (!copyText.isEmpty && selectionActions.onSelectText != nil) ? {
                             selectionActions.onSelectText?(copyText)
                         } : nil,
@@ -242,9 +250,11 @@ struct AssistantBody: View {
     let message: ChatMessage
     var stopping: Bool = false
     var onRetry: (() -> Void)? = nil
+    var onRecallQueued: (() -> Void)? = nil
+    var onSendQueuedNow: (() -> Void)? = nil
 
     @Environment(\.textSelectionActions) private var selectionActions
-    @State private var showTrace = false
+    @State private var showTraceSheet = false
 
     private var blocks: [TraceBlock] {
         TraceBlock.group(message.effectiveTrace)
@@ -301,56 +311,108 @@ struct AssistantBody: View {
         let showHeader = message.isActive || !traceBlocks.isEmpty
 
         VStack(alignment: .leading, spacing: 11) {
-            // 1. 统一的 L Logo 可折叠思维链状态行（默认收起，点击展开完整思考与工具调用）
+            // 1. 统一的 L Logo 思维链入口（点击弹出独立小卡片查看完整思考、工具步骤与消耗）
             if showHeader {
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        Haptics.tap()
-                        withAnimation(.snappy(duration: 0.24)) {
-                            showTrace.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Mascot(size: message.isActive ? 16 : 14, active: message.isActive)
-                            Text(message.isActive ? liveLabel : finishedSummary(for: traceBlocks))
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(message.isActive ? Theme.ink : Theme.secondaryInk)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .shimmer(message.isActive)
-                            if message.isActive && liveStepCount > 0 {
-                                Text("\(liveStepCount) 步")
-                                    .font(.system(size: 11.5))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            Haptics.tap()
+                            showTraceSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Mascot(size: message.isActive ? 16 : 14, active: message.isActive)
+                                Text(message.isActive ? liveLabel : finishedSummary(for: traceBlocks))
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(message.isActive ? Theme.ink : Theme.secondaryInk)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .shimmer(message.isActive)
+                                if message.isActive && liveStepCount > 0 {
+                                    Text("\(liveStepCount) 步")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                        .monospacedDigit()
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(Theme.tertiaryInk)
-                                    .monospacedDigit()
                             }
-                            Spacer(minLength: 4)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.tertiaryInk)
-                                .rotationEffect(.degrees(showTrace ? 90 : 0))
-                        }
-                        .padding(.horizontal, message.isActive ? 12 : 2)
-                        .padding(.vertical, message.isActive ? 9 : 3)
-                        .background {
-                            if message.isActive {
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .fill(Theme.surfaceSubtle.opacity(0.65))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                            .strokeBorder(Theme.hairline, lineWidth: 0.7)
-                                    }
+                            .padding(.horizontal, message.isActive ? 12 : 2)
+                            .padding(.vertical, message.isActive ? 9 : 3)
+                            .background {
+                                if message.isActive {
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .fill(Theme.surfaceSubtle.opacity(0.65))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                                        }
+                                }
                             }
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("查看思考与工具卡片")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(showTrace ? "收起思考与工具过程" : "查看完整思维链")
 
-                    if showTrace {
-                        TraceChainView(blocks: traceBlocks, isActive: message.isActive)
-                            .transition(.opacity)
+                    if message.status == "queued" && (onSendQueuedNow != nil || onRecallQueued != nil) {
+                        HStack(spacing: 8) {
+                            if let onSendQueuedNow {
+                                Button {
+                                    onSendQueuedNow()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "bolt.fill")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text("直接发送")
+                                            .font(.system(size: 12, weight: .medium))
+                                    }
+                                    .foregroundStyle(Theme.ink)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.surfaceSubtle, in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(Theme.hairline, lineWidth: 0.7)
+                                    }
+                                }
+                                .buttonStyle(PressableStyle(scale: 0.96))
+                            }
+
+                            if let onRecallQueued {
+                                Button {
+                                    onRecallQueued()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.uturn.backward")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text("撤回")
+                                            .font(.system(size: 12, weight: .medium))
+                                    }
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Theme.surface.opacity(0.7), in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(Theme.hairline, lineWidth: 0.7)
+                                    }
+                                }
+                                .buttonStyle(PressableStyle(scale: 0.96))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 2)
                     }
+                }
+                .sheet(isPresented: $showTraceSheet) {
+                    TraceDetailSheet(
+                        message: message,
+                        blocks: traceBlocks,
+                        title: message.isActive ? liveLabel : finishedSummary(for: traceBlocks)
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(26)
                 }
             }
 
@@ -446,6 +508,124 @@ struct AssistantBody: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
         .animation(.easeOut(duration: 0.22), value: message.isActive)
+    }
+}
+
+/// 独立弹出式思考与工具调用卡片（替代原有向下内联展开）
+private struct TraceDetailSheet: View {
+    let message: ChatMessage
+    let blocks: [TraceBlock]
+    let title: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var modelBadge: String? {
+        let raw = message.stats?.model ?? message.model ?? ""
+        guard !raw.isEmpty else { return nil }
+        return ModelNameFormatter.compactPillName(for: raw, fallbackLabel: raw)
+    }
+
+    private func fmtTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Mascot(size: 18, active: message.isActive)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if let badge = modelBadge {
+                        Text(badge)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.tertiaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button {
+                    Haptics.soft()
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .frame(width: 28, height: 28)
+                        .background(Theme.surfaceSubtle, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            if let stats = message.stats, hasMetrics(stats) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if let ms = stats.durationMs, ms > 0 {
+                            metricChip(label: "耗时", value: String(format: "%.1fs", Double(ms) / 1000.0))
+                        }
+                        if let t = stats.turns, t > 0 {
+                            metricChip(label: "轮次", value: "\(t)")
+                        }
+                        if let inp = stats.inputTokens, inp > 0 {
+                            metricChip(label: "输入", value: fmtTokens(inp))
+                        }
+                        if let cached = stats.cachedInputTokens, cached > 0 {
+                            metricChip(label: "缓存", value: fmtTokens(cached))
+                        }
+                        if let out = stats.outputTokens, out > 0 {
+                            metricChip(label: "输出", value: fmtTokens(out))
+                        }
+                        if let cost = stats.costLabel {
+                            metricChip(label: "费用", value: cost)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 12)
+                }
+            }
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 0.6)
+
+            ScrollView {
+                TraceChainView(blocks: blocks, isActive: message.isActive)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(Theme.background.ignoresSafeArea())
+    }
+
+    private func hasMetrics(_ s: MessageStats) -> Bool {
+        (s.durationMs ?? 0) > 0 || (s.turns ?? 0) > 0 || s.totalTokens > 0 || s.costLabel != nil
+    }
+
+    private func metricChip(label: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.tertiaryInk)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Theme.surface, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Theme.hairline, lineWidth: 0.6)
+        }
     }
 }
 
