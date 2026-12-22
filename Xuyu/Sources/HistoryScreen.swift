@@ -5,6 +5,7 @@ import SwiftUI
 struct HistoryDrawer: View {
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
+    @Environment(\.scenePhase) private var scenePhase
 
     let isOpen: Bool
     let onSelect: (String) -> Void
@@ -269,6 +270,7 @@ struct HistoryDrawer: View {
                 .onChange(of: isOpen) { _, opened in
                     if !opened {
                         openRowID = nil
+                        commitPendingDelete()
                     }
                 }
             }
@@ -371,6 +373,11 @@ struct HistoryDrawer: View {
             }
         }
         .animation(.snappy(duration: 0.24), value: pendingDeleteConv?.id)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                commitPendingDelete()
+            }
+        }
         .onDisappear {
             commitPendingDelete()
         }

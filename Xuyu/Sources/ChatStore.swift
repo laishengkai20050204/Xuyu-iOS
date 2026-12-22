@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 /// v2.2 异步快照状态管理：
 /// 轻量 ETag 304 轮询实时同步思考过程与工具调用轨迹（trace），完成后无缝交付最终正文与多模态产物。
@@ -38,6 +39,9 @@ final class ChatStore {
     @ObservationIgnored private var lastListRefreshAt: Date = .distantPast
     @ObservationIgnored private var refreshArtifactsTask: Task<Void, Never>?
     @ObservationIgnored private var lastArtifactsRefreshAt: Date = .distantPast
+    @ObservationIgnored private var deletingIDs: Set<String> = []
+    @ObservationIgnored private var flushDeletesTask: Task<Void, Never>?
+    @ObservationIgnored private let pendingDeletesKey = "chatstore.pendingDeletes.v1"
 
     @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -48,6 +52,9 @@ final class ChatStore {
         if Demo.isOn {
             conversations = Demo.sampleConversations()
         } else {
+            if let saved = UserDefaults.standard.array(forKey: pendingDeletesKey) as? [String] {
+                deletingIDs = Set(saved)
+            }
             loadCache()
         }
     }
@@ -95,6 +102,10 @@ final class ChatStore {
         refreshArtifactsTask?.cancel()
         refreshArtifactsTask = nil
         lastArtifactsRefreshAt = .distantPast
+        flushDeletesTask?.cancel()
+        flushDeletesTask = nil
+        deletingIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: pendingDeletesKey)
         saveTask?.cancel()
         saveTask = nil
         demoTask?.cancel()
@@ -124,6 +135,7 @@ final class ChatStore {
         self.config = config
         guard !Demo.isOn, config.hasAccessCode else { return }
         Task {
+            await flushPendingDeletes()
             await refreshList()
             await refreshAccountArtifacts()
             if let id = currentID { await reload(id) }
@@ -183,9 +195,13 @@ final class ChatStore {
                 self.refreshListTask = nil
             }
             do {
+                if !self.deletingIDs.isEmpty {
+                    await self.flushPendingDeletes()
+                }
                 let list = try await BackendAPI.listConversations(config: config)
                 var merged: [Conversation] = []
                 for var s in list {
+                    if self.deletingIDs.contains(s.id) { continue }
                     if let old = self.conversations.first(where: { $0.id == s.id }) {
                         let hasOptimistic = self.sendingConvIDs.contains(s.id) || old.messages.contains { $0.id.hasPrefix("local-") }
                         s.messages = old.messages
@@ -539,8 +555,52 @@ final class ChatStore {
         conversations.removeAll { $0.id == id }
         if currentID == id { currentID = nil }
         save()
-        guard !Demo.isOn, let config, !pending.contains(id) else { return }
-        Task { try? await BackendAPI.delete(id, config: config) }
+        guard !Demo.isOn, !pending.contains(id) else { return }
+        deletingIDs.insert(id)
+        persistDeletingIDs()
+        Task { await flushPendingDeletes() }
+    }
+
+    private func persistDeletingIDs() {
+        if deletingIDs.isEmpty {
+            UserDefaults.standard.removeObject(forKey: pendingDeletesKey)
+        } else {
+            UserDefaults.standard.set(Array(deletingIDs), forKey: pendingDeletesKey)
+        }
+    }
+
+    /// 持久化墓碑 + 后台保活队列：确保用户删完立刻锁屏/重启手机也不会丢 DELETE 请求。
+    func flushPendingDeletes() async {
+        guard !Demo.isOn, let config, config.hasAccessCode, !deletingIDs.isEmpty else { return }
+        if let existing = flushDeletesTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let bgID = UIApplication.shared.beginBackgroundTask(withName: "XuyuFlushDeletes") {}
+            defer {
+                self.flushDeletesTask = nil
+                if bgID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgID)
+                }
+            }
+            let targets = Array(self.deletingIDs)
+            for id in targets {
+                do {
+                    try await BackendAPI.delete(id, config: config)
+                    self.deletingIDs.remove(id)
+                    self.persistDeletingIDs()
+                } catch APIError.http(404, _) {
+                    self.deletingIDs.remove(id)
+                    self.persistDeletingIDs()
+                } catch {
+                    // 网络异常时保留墓碑，下次联网/回前台自动重试
+                }
+            }
+        }
+        flushDeletesTask = task
+        await task.value
     }
 
     func rename(_ id: String, to title: String) {
@@ -972,12 +1032,14 @@ final class ChatStore {
     private func loadCache() {
         guard let data = try? Data(contentsOf: fileURL),
               let list = try? JSONDecoder().decode([Conversation].self, from: data) else { return }
-        conversations = list.map { c in
-            var c = c
-            c.loaded = false
-            c.messages.removeAll { $0.id.hasPrefix("local-") }
-            return c
-        }
+        conversations = list
+            .filter { !deletingIDs.contains($0.id) }
+            .map { c in
+                var c = c
+                c.loaded = false
+                c.messages.removeAll { $0.id.hasPrefix("local-") }
+                return c
+            }
     }
 
     private func save() {
