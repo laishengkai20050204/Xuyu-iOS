@@ -8,21 +8,29 @@ struct HistoryDrawer: View {
 
     let isOpen: Bool
     let onSelect: (String) -> Void
+    var onSelectMessage: ((String, String) -> Void)? = nil
     let onNewChat: () -> Void
     let onOpenAccountArtifacts: () -> Void
     let onOpenCloudBrowser: () -> Void
     let onOpenSettings: () -> Void
 
     @State private var query = ""
+    @State private var searchResults: [ConversationSearchResult] = []
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
     @State private var openRowID: String?
     @State private var renamingConv: Conversation?
     @State private var renameDraft = ""
     @State private var pendingDeleteConv: Conversation?
     @State private var pendingDeleteTask: Task<Void, Never>?
 
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var filtered: [Conversation] {
         let base = store.sorted.filter { $0.id != pendingDeleteConv?.id }
-        let q = query.trimmingCharacters(in: .whitespaces)
+        let q = trimmedQuery
         guard !q.isEmpty else { return base }
         return base.filter { c in
             c.title.localizedCaseInsensitiveContains(q) ||
@@ -179,6 +187,8 @@ struct HistoryDrawer: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 24)
                 Spacer()
+            } else if !trimmedQuery.isEmpty {
+                fullTextSearchView
             } else if sections.isEmpty {
                 Spacer()
                 Text("没有找到相关对话")
@@ -249,8 +259,9 @@ struct HistoryDrawer: View {
                     await store.refreshList()
                     await store.refreshAccountArtifacts()
                 }
-                .onChange(of: query) { _, _ in
+                .onChange(of: query) { _, newValue in
                     openRowID = nil
+                    scheduleSearch(for: newValue)
                 }
                 .onChange(of: store.currentID) { _, _ in
                     openRowID = nil
@@ -449,6 +460,133 @@ struct HistoryDrawer: View {
             Button(role: .destructive) {
                 scheduleDelete(c)
             } label: { Label("删除", systemImage: "trash") }
+        }
+    }
+
+    // MARK: - 跨对话全文检索视图
+
+    private var fullTextSearchView: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if isSearching && searchResults.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Theme.accent)
+                        Text("正在检索全部历史消息…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 28)
+                } else if !searchResults.isEmpty {
+                    ForEach(searchResults) { res in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                Haptics.selection()
+                                onSelect(res.convID)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if res.pinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(Theme.tertiaryInk)
+                                    }
+                                    Text(res.title)
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if isSearching {
+                                        ProgressView().controlSize(.mini).tint(Theme.tertiaryInk)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if res.hits.isEmpty {
+                                Text("标题命中")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                            } else {
+                                ForEach(res.hits) { hit in
+                                    Button {
+                                        Haptics.selection()
+                                        if let onSelectMessage {
+                                            onSelectMessage(res.convID, hit.messageID)
+                                        } else {
+                                            onSelect(res.convID)
+                                        }
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 6) {
+                                            Text(hit.roleLabel)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Theme.accent)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Theme.accentSoft, in: Capsule())
+                                            Text(hit.snippet)
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(Theme.secondaryInk)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.vertical, 3)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(11)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                        }
+                    }
+                } else if !filtered.isEmpty {
+                    ForEach(filtered) { c in
+                        drawerRow(c)
+                    }
+                } else {
+                    Text("没有找到相关对话或消息")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 36)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .clipped()
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func scheduleSearch(for raw: String) {
+        searchTask?.cancel()
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            searchResults = []
+            isSearching = false
+            return
+        }
+        isSearching = true
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            do {
+                let res = try await BackendAPI.searchConversations(query: q, limit: 20, config: settings.config)
+                guard !Task.isCancelled else { return }
+                searchResults = res
+            } catch {
+                guard !Task.isCancelled else { return }
+                searchResults = []
+            }
+            isSearching = false
         }
     }
 }

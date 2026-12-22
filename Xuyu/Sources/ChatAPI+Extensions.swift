@@ -222,6 +222,7 @@ struct ScheduledTaskItem: Identifiable, Codable, Equatable {
     var lastRunAt: Double?
     var nextRunAt: Double?
     var lastConvID: String
+    var lastStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, prompt, model, enabled
@@ -230,6 +231,7 @@ struct ScheduledTaskItem: Identifiable, Codable, Equatable {
         case lastRunAt = "last_run_at"
         case nextRunAt = "next_run_at"
         case lastConvID = "last_conv_id"
+        case lastStatus = "last_status"
     }
 
     var kindLabel: String {
@@ -659,4 +661,190 @@ extension BackendAPI {
         }
         return dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    // MARK: - 跨对话全文检索
+
+    static func searchConversations(query: String, limit: Int = 20, config: APIConfig) async throws -> [ConversationSearchResult] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        return try await call("GET", "/search?q=\(encoded)&limit=\(limit)", config: config, as: SearchRespDTO.self).data
+    }
+
+    // MARK: - 对话工作区文件
+
+    static func listWorkspaceFiles(conversationID: String, config: APIConfig) async throws -> [WorkspaceFileItem] {
+        try await call("GET", "/conversations/\(conversationID)/workspace-files", config: config, as: WorkspaceFilesRespDTO.self).data
+    }
+
+    static func downloadWorkspaceFile(conversationID: String, path: String, name: String, config: APIConfig) async throws -> URL {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        let encodedPath = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? path
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xuyu-ws-files/\(conversationID)", isDirectory: true)
+        let safeName = name.replacingOccurrences(of: "/", with: "_")
+        let dest = dir.appendingPathComponent(safeName.isEmpty ? "file" : safeName)
+        var req = URLRequest(url: try url("/conversations/\(conversationID)/workspace-file?path=\(encodedPath)", config: config))
+        req.httpMethod = "GET"
+        req.timeoutInterval = 90
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        let (tempURL, response) = try await ChatAPI.session.download(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, "下载文件失败")
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        return dest
+    }
+
+    // MARK: - 定时任务执行记录
+
+    static func listScheduleRuns(id: String, limit: Int = 15, config: APIConfig) async throws -> [ScheduleRunItem] {
+        try await call("GET", "/schedules/\(id)/runs?limit=\(limit)", config: config, as: ScheduleRunsRespDTO.self).data
+    }
+}
+
+struct SearchHitItem: Identifiable, Decodable, Equatable {
+    var id: String { messageID }
+    let messageID: String
+    let ord: Int
+    let role: String
+    let snippet: String
+    let createdAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case ord, role, snippet
+        case messageID = "message_id"
+        case createdAt = "created_at"
+    }
+
+    var roleLabel: String {
+        switch role {
+        case "user": return "我"
+        case "assistant": return "AI"
+        default: return "记录"
+        }
+    }
+}
+
+struct ConversationSearchResult: Identifiable, Decodable, Equatable {
+    var id: String { convID }
+    let convID: String
+    let title: String
+    let updatedAt: Double
+    let pinned: Bool
+    let titleHit: Bool
+    let hits: [SearchHitItem]
+
+    enum CodingKeys: String, CodingKey {
+        case title, pinned, hits
+        case convID = "conv_id"
+        case updatedAt = "updated_at"
+        case titleHit = "title_hit"
+    }
+
+    var updatedDate: Date { Date(timeIntervalSince1970: updatedAt) }
+}
+
+private struct SearchRespDTO: Decodable {
+    let data: [ConversationSearchResult]
+}
+
+struct WorkspaceFileItem: Identifiable, Decodable, Equatable {
+    var id: String { path }
+    let path: String
+    let name: String
+    let folder: String
+    let size: Int64
+    let mime: String
+    let kind: String
+    let modifiedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case path, name, folder, size, mime, kind
+        case modifiedAt = "modified_at"
+    }
+
+    var modifiedDate: Date { Date(timeIntervalSince1970: modifiedAt) }
+
+    var folderLabel: String {
+        switch folder {
+        case "outbox": return "输出产物"
+        case "scratch": return "工作区文件"
+        case "inbox": return "上传文件"
+        default: return folder
+        }
+    }
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    var iconName: String {
+        switch kind {
+        case "image", "svg": return "photo"
+        case "html": return "globe"
+        case "pdf": return "doc.richtext"
+        case "audio": return "waveform"
+        case "video": return "film"
+        default:
+            let ext = (name as NSString).pathExtension.lowercased()
+            if ["py", "swift", "js", "ts", "json", "sh", "sql", "yaml", "yml"].contains(ext) {
+                return "chevron.left.forwardslash.chevron.right"
+            }
+            if ["csv", "xlsx", "xls"].contains(ext) {
+                return "tablecells"
+            }
+            return "doc"
+        }
+    }
+}
+
+private struct WorkspaceFilesRespDTO: Decodable {
+    let data: [WorkspaceFileItem]
+}
+
+struct ScheduleRunItem: Identifiable, Decodable, Equatable {
+    let id: String
+    let scheduleID: String
+    let convID: String
+    let convTitle: String
+    let runID: String
+    let triggerType: String
+    let status: String
+    let error: String
+    let createdAt: Double?
+    let finishedAt: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, error
+        case scheduleID = "schedule_id"
+        case convID = "conv_id"
+        case convTitle = "conv_title"
+        case runID = "run_id"
+        case triggerType = "trigger_type"
+        case createdAt = "created_at"
+        case finishedAt = "finished_at"
+    }
+
+    var triggerLabel: String { triggerType == "manual" ? "手动" : "自动" }
+
+    var statusLabel: String {
+        switch status {
+        case "done": return "已完成"
+        case "running": return "运行中"
+        case "queued": return "排队中"
+        case "error", "failed": return "出错"
+        case "stopped": return "已停止"
+        default: return status.isEmpty ? "已触发" : status
+        }
+    }
+}
+
+private struct ScheduleRunsRespDTO: Decodable {
+    let data: [ScheduleRunItem]
 }

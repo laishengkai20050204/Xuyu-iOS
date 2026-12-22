@@ -110,6 +110,11 @@ class UserStore(
             last_run_at REAL, next_run_at REAL, last_conv_id TEXT DEFAULT '',
             target_conv_id TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS schedule_runs(
+            id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, conv_id TEXT NOT NULL,
+            run_id TEXT NOT NULL, trigger_type TEXT NOT NULL DEFAULT 'auto',
+            created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_schedule_runs_sid ON schedule_runs(schedule_id, created_at DESC);
         """)
 
         sched_cols = {r[1] for r in self.db.execute("PRAGMA table_info(scheduled_tasks)")}
@@ -198,6 +203,75 @@ class UserStore(
         scratch = os.path.join(ws, "scratch")
         for d in (ws, inbox, outbox, scratch):
             os.makedirs(d, exist_ok=True)
+        return ws, inbox, outbox, scratch
+
+    def list_workspace_files(self, conv_id: str) -> list[dict]:
+        import mimetypes
+        from .config import infer_kind
+
+        if not self.q1("SELECT id FROM conversations WHERE id=?", (conv_id,)):
+            return []
+        ws = os.path.join(self.workspaces_root, conv_id)
+        if not os.path.isdir(ws):
+            return []
+
+        skip_dirs = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+        results: list[dict] = []
+        for folder in ("outbox", "scratch", "inbox"):
+            base_dir = os.path.join(ws, folder)
+            if not os.path.isdir(base_dir):
+                continue
+            for root, dirs, files in os.walk(base_dir, followlinks=False):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in skip_dirs]
+                for fname in files:
+                    if fname.startswith("."):
+                        continue
+                    abs_path = os.path.join(root, fname)
+                    if os.path.islink(abs_path) or not os.path.isfile(abs_path):
+                        continue
+                    try:
+                        st = os.stat(abs_path)
+                    except OSError:
+                        continue
+                    rel = os.path.relpath(abs_path, ws).replace("\\", "/")
+                    mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+                    results.append({
+                        "path": rel,
+                        "name": fname,
+                        "folder": folder,
+                        "size": int(st.st_size),
+                        "mime": mime,
+                        "kind": infer_kind(mime, fname),
+                        "modified_at": float(st.st_mtime),
+                    })
+                    if len(results) >= 200:
+                        break
+                if len(results) >= 200:
+                    break
+        results.sort(key=lambda x: x["modified_at"], reverse=True)
+        return results
+
+    def resolve_workspace_file(self, conv_id: str, rel_path: str) -> tuple[str, str, str] | None:
+        import mimetypes
+
+        rp = (rel_path or "").strip()
+        if not rp or rp.startswith("/") or "\\" in rp:
+            return None
+        parts = [p for p in rp.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            return None
+        if parts[0] not in ("outbox", "scratch", "inbox"):
+            return None
+
+        ws = os.path.realpath(os.path.join(self.workspaces_root, conv_id))
+        target = os.path.realpath(os.path.join(ws, *parts))
+        if not target.startswith(ws + os.sep):
+            return None
+        if not os.path.isfile(target):
+            return None
+        fname = os.path.basename(target)
+        mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        return target, fname, mime
         return ws, inbox, outbox, scratch
 
     def cleanup_staging(self):

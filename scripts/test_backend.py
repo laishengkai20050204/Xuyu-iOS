@@ -250,6 +250,63 @@ def run_tests() -> None:
             stt_mod._has_local_model = orig_has_local
         print("[PASS] AI audio transcription (local SenseVoice + chunking + Gemini fallback)")
 
+        # 10) 跨对话全文检索 JSON（多词 AND 优先、OR 回退、返回 message_id 与摘要）
+        st.x(
+            "INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("msg_s1", "conv_new", 1, "user", "帮我排查 Nginx 8443 证书续期问题", "done", "gpt", "", now),
+        )
+        st.x(
+            "INSERT INTO messages(id,conv_id,ord,role,content,status,model,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("msg_s2", "conv_old", 1, "assistant", "量化回测框架推荐 vectorbt", "done", "gpt", "", now - 50),
+        )
+        sr1 = st.search_conversations_json("Nginx 续期")
+        assert len(sr1) == 1 and sr1[0]["conv_id"] == "conv_new" and sr1[0]["hits"][0]["message_id"] == "msg_s1", sr1
+        sr2 = st.search_conversations_json("vectorbt 不存在的词")
+        assert len(sr2) == 1 and sr2[0]["conv_id"] == "conv_old", sr2
+        assert st.search_conversations_json("") == []
+        print("[PASS] cross-conversation full-text search JSON")
+
+        # 11) 对话工作区文件列表与路径穿越防护
+        ws_c, ws_in, ws_out, ws_sc = st.ensure_workspace("conv_new")
+        with open(os.path.join(ws_sc, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("hello")
+        with open(os.path.join(ws_sc, ".secret"), "w", encoding="utf-8") as f:
+            f.write("hidden")
+        wfiles = st.list_workspace_files("conv_new")
+        wpaths = {x["path"] for x in wfiles}
+        assert "scratch/notes.txt" in wpaths and "outbox/demo.html" in wpaths and "scratch/.secret" not in wpaths, wpaths
+        assert st.resolve_workspace_file("conv_new", "scratch/notes.txt") is not None
+        assert st.resolve_workspace_file("conv_new", "../conv_old/secret.txt") is None
+        assert st.resolve_workspace_file("conv_new", "scratch/../../xuyu.db") is None
+        assert st.resolve_workspace_file("conv_new", "/etc/passwd") is None
+        print("[PASS] workspace file listing & path traversal guard")
+
+        # 12) 定时任务执行记录查询与级联删除
+        c_sc, sc_res = st.create_schedule({
+            "name": "测试记录任务",
+            "prompt": "你好",
+            "schedule_kind": "daily",
+            "time_spec": "09:00",
+        })
+        assert c_sc == 201
+        sid2 = sc_res["schedule"]["id"]
+        st.x(
+            "INSERT INTO runs(id,conv_id,asst_msg_id,model,request,status,error,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("run_sch1", "conv_new", "m_sch1", "gpt", None, "done", "", now, now + 3),
+        )
+        st.x(
+            "INSERT INTO schedule_runs(id,schedule_id,conv_id,run_id,trigger_type,created_at) VALUES(?,?,?,?,?,?)",
+            ("srun_test1", sid2, "conv_new", "run_sch1", "manual", now),
+        )
+        sc_list = st.list_schedules()
+        hit_sc = next(x for x in sc_list if x["id"] == sid2)
+        assert hit_sc["last_status"] == "done", hit_sc
+        c_sr, sr_data = st.list_schedule_runs(sid2)
+        assert c_sr == 200 and len(sr_data["data"]) == 1 and sr_data["data"][0]["status"] == "done", sr_data
+        assert st.delete_schedule(sid2)[0] == 200
+        assert st.q1("SELECT id FROM schedule_runs WHERE schedule_id=?", (sid2,)) is None
+        print("[PASS] schedule run history & cascade delete")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

@@ -23,6 +23,8 @@ struct ChatScreen: View {
     @State private var editingMessage: EditingMessageTarget? = nil
     @State private var highlightedStableID: String? = nil
     @State private var selectingText: SelectTextPayload? = nil
+    @State private var showWorkspaceFiles = false
+    @State private var pendingJumpID: String? = nil
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -194,19 +196,13 @@ struct ChatScreen: View {
                     }
                     .onChange(of: jumpTargetID) { _, target in
                         guard let target, !target.isEmpty else { return }
-                        autoScroll = false
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                            proxy.scrollTo(target, anchor: .top)
-                        }
-                        highlightedStableID = target
                         jumpTargetID = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 1_200_000_000)
-                            if highlightedStableID == target {
-                                withAnimation(.easeOut(duration: 0.35)) {
-                                    highlightedStableID = nil
-                                }
-                            }
+                        pendingJumpID = target
+                        attemptPendingJump(proxy: proxy)
+                    }
+                    .onChange(of: messages.count) { _, _ in
+                        if pendingJumpID != nil {
+                            attemptPendingJump(proxy: proxy)
                         }
                     }
                 }
@@ -262,6 +258,9 @@ struct ChatScreen: View {
                                 UIPasteboard.general.string = transcript()
                                 Haptics.success()
                             } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
+                            Button {
+                                showWorkspaceFiles = true
+                            } label: { Label("本对话文件", systemImage: "folder") }
                             if !messages.isEmpty {
                                 ShareLink(
                                     item: markdownDocument(),
@@ -364,6 +363,35 @@ struct ChatScreen: View {
                 TextSelectionSheet(payload: payload)
                     .tint(Theme.accent)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
+            .sheet(isPresented: $showWorkspaceFiles) {
+                if let convID = store.currentID {
+                    WorkspaceFilesSheet(conversationID: convID)
+                        .environment(settings)
+                        .tint(Theme.accent)
+                        .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
+            }
+        }
+    }
+
+    private func attemptPendingJump(proxy: ScrollViewProxy) {
+        guard let target = pendingJumpID, !target.isEmpty else { return }
+        guard let hit = messages.first(where: { $0.stableID == target || $0.id == target }) else { return }
+        let dest = hit.stableID
+        pendingJumpID = nil
+        autoScroll = false
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                proxy.scrollTo(dest, anchor: .top)
+            }
+            highlightedStableID = dest
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if highlightedStableID == dest {
+                withAnimation(.easeOut(duration: 0.35)) {
+                    highlightedStableID = nil
+                }
             }
         }
     }

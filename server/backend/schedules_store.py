@@ -94,8 +94,59 @@ class SchedulesMixin:
         }
 
     def list_schedules(self) -> list[dict]:
-        rows = self.q("SELECT * FROM scheduled_tasks ORDER BY enabled DESC, COALESCE(next_run_at, 9999999999) ASC, created_at DESC")
-        return [self._schedule_dto(r) for r in rows]
+        rows = self.q(
+            """SELECT s.*,
+                      COALESCE((
+                          SELECT r.status FROM schedule_runs sr
+                          LEFT JOIN runs r ON r.id = sr.run_id
+                          WHERE sr.schedule_id = s.id
+                          ORDER BY sr.created_at DESC LIMIT 1
+                      ), '') AS last_status
+               FROM scheduled_tasks s
+               ORDER BY s.enabled DESC, COALESCE(s.next_run_at, 9999999999) ASC, s.created_at DESC"""
+        )
+        out: list[dict] = []
+        for r in rows:
+            d = self._schedule_dto(r)
+            d["last_status"] = str(r.get("last_status") or "")
+            out.append(d)
+        return out
+
+    def list_schedule_runs(self, sid: str, limit: int = 15) -> tuple[int, dict]:
+        if not self.q1("SELECT id FROM scheduled_tasks WHERE id=?", (sid,)):
+            return 404, {"error": {"message": "定时任务不存在。"}}
+        lim = max(1, min(int(limit or 15), 50))
+        rows = self.q(
+            """SELECT sr.id, sr.schedule_id, sr.conv_id, sr.run_id, sr.trigger_type, sr.created_at,
+                      COALESCE(r.status, 'done') AS status,
+                      COALESCE(r.error, '') AS error,
+                      r.finished_at,
+                      COALESCE(c.title, '') AS conv_title
+               FROM schedule_runs sr
+               LEFT JOIN runs r ON r.id = sr.run_id
+               LEFT JOIN conversations c ON c.id = sr.conv_id
+               WHERE sr.schedule_id = ?
+               ORDER BY sr.created_at DESC
+               LIMIT ?""",
+            (sid, lim),
+        )
+        return 200, {
+            "data": [
+                {
+                    "id": str(r["id"]),
+                    "schedule_id": str(r["schedule_id"]),
+                    "conv_id": str(r["conv_id"]),
+                    "conv_title": str(r.get("conv_title") or ""),
+                    "run_id": str(r["run_id"]),
+                    "trigger_type": str(r.get("trigger_type") or "auto"),
+                    "status": str(r.get("status") or ""),
+                    "error": str(r.get("error") or ""),
+                    "created_at": r.get("created_at"),
+                    "finished_at": r.get("finished_at"),
+                }
+                for r in rows
+            ]
+        }
 
     def create_schedule(self, body: dict) -> tuple[int, dict]:
         name = str(body.get("name") or "").strip()[:60]
@@ -170,7 +221,9 @@ class SchedulesMixin:
         cur = self.q1("SELECT id FROM scheduled_tasks WHERE id=?", (sid,))
         if not cur:
             return 404, {"error": {"message": "定时任务不存在。"}}
-        self.x("DELETE FROM scheduled_tasks WHERE id=?", (sid,))
+        with self.lock:
+            self.db.execute("DELETE FROM schedule_runs WHERE schedule_id=?", (sid,))
+            self.db.execute("DELETE FROM scheduled_tasks WHERE id=?", (sid,))
         return 200, {"ok": True}
 
     def _default_schedule_model(self) -> str:
@@ -239,6 +292,10 @@ class SchedulesMixin:
                     (run_id, conv_id, asst_id, model, None, status, None, now, None, trigger_text, "", "[]", progress_init, "phone"),
                 )
                 self.db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id))
+                self.db.execute(
+                    "INSERT INTO schedule_runs(id, schedule_id, conv_id, run_id, trigger_type, created_at) VALUES(?,?,?,?,?,?)",
+                    ("srun_" + uuid.uuid4().hex[:12], sid, conv_id, run_id, "manual" if manual else "auto", now),
+                )
             if status == "running":
                 submit_coro(self.dispatch_run(run_id))
             return 200, {"ok": True, "conv_id": conv_id, "run_id": run_id}
@@ -257,6 +314,10 @@ class SchedulesMixin:
         })
         if code != 200:
             return code, resp
+        self.x(
+            "INSERT INTO schedule_runs(id, schedule_id, conv_id, run_id, trigger_type, created_at) VALUES(?,?,?,?,?,?)",
+            ("srun_" + uuid.uuid4().hex[:12], sid, conv_id, str(resp.get("run_id") or ""), "manual" if manual else "auto", now),
+        )
         return 200, {"ok": True, "conv_id": conv_id, "run_id": resp.get("run_id")}
 
     def fire_due_schedules(self):

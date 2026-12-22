@@ -171,6 +171,99 @@ class SearchMixin:
         lines.append("提示：如需查看某条对话的详细上下文，请调用 read_conversation(conversation=conv_id) 工具。")
         return "\n".join(lines)
 
+    def search_conversations_json(self, query: str, limit: int = 20) -> list[dict]:
+        """跨对话全文检索（返回结构化 JSON，含命中 message_id 与摘要供客户端直跳）。"""
+        q = (query or "").strip()
+        if not q:
+            return []
+        try:
+            lim = max(1, min(int(limit or 20), 40))
+        except (TypeError, ValueError):
+            lim = 20
+
+        terms = [t for t in re.split(r"[\s,，、]+", q) if t][:6]
+        if not terms:
+            return []
+
+        def _escape_like(s: str) -> str:
+            return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+        def _run(match_all: bool) -> list[dict]:
+            joiner = " AND " if match_all else " OR "
+            msg_conds, msg_args = [], []
+            title_conds, title_args = [], []
+            for t in terms:
+                pat = f"%{_escape_like(t)}%"
+                msg_conds.append("m.content LIKE ? ESCAPE '\\'")
+                msg_args.append(pat)
+                title_conds.append("c.title LIKE ? ESCAPE '\\'")
+                title_args.append(pat)
+
+            m_rows = self.q(
+                f"""SELECT m.id AS message_id, m.conv_id, m.ord, m.role, m.content, m.created_at,
+                           c.title, c.updated_at, COALESCE(c.pinned, 0) AS pinned
+                    FROM messages m
+                    JOIN conversations c ON c.id = m.conv_id
+                    WHERE COALESCE(c.ephemeral, 0) = 0
+                      AND m.content != ''
+                      AND m.status IN ('done', 'stopped')
+                      AND ({joiner.join(msg_conds)})
+                    ORDER BY c.updated_at DESC, m.ord DESC
+                    LIMIT 160""",
+                tuple(msg_args),
+            )
+            t_rows = self.q(
+                f"""SELECT c.id AS conv_id, c.title, c.updated_at, COALESCE(c.pinned, 0) AS pinned
+                    FROM conversations c
+                    WHERE COALESCE(c.ephemeral, 0) = 0
+                      AND ({joiner.join(title_conds)})
+                    ORDER BY c.updated_at DESC
+                    LIMIT 40""",
+                tuple(title_args),
+            )
+
+            grouped: dict[str, dict] = {}
+            for r in t_rows:
+                cid = r["conv_id"]
+                grouped[cid] = {
+                    "conv_id": cid,
+                    "title": r["title"] or "新对话",
+                    "updated_at": r["updated_at"] or 0,
+                    "pinned": bool(r.get("pinned")),
+                    "title_hit": True,
+                    "hits": [],
+                }
+            for r in m_rows:
+                cid = r["conv_id"]
+                g = grouped.setdefault(cid, {
+                    "conv_id": cid,
+                    "title": r["title"] or "新对话",
+                    "updated_at": r["updated_at"] or 0,
+                    "pinned": bool(r.get("pinned")),
+                    "title_hit": False,
+                    "hits": [],
+                })
+                if len(g["hits"]) < 3:
+                    g["hits"].append({
+                        "message_id": r["message_id"],
+                        "ord": int(r["ord"] or 0),
+                        "role": str(r["role"] or ""),
+                        "snippet": self._snippet(str(r["content"] or ""), terms, max_len=120),
+                        "created_at": r.get("created_at") or 0,
+                    })
+
+            items = list(grouped.values())
+            items.sort(
+                key=lambda x: (1 if x["pinned"] else 0, 1 if x["title_hit"] else 0, len(x["hits"]), x["updated_at"]),
+                reverse=True,
+            )
+            return items[:lim]
+
+        matches = _run(match_all=True)
+        if not matches and len(terms) > 1:
+            matches = _run(match_all=False)
+        return matches
+
     def recent_conversations(self, limit: int = 10, exclude_conv_id: str = "") -> str:
         """按最近更新时间列出当前账号的其他历史对话。"""
         try:

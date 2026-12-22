@@ -7,12 +7,16 @@ struct ScheduleSettingsView: View {
     @State private var loading = false
     @State private var openRowID: String?
     @State private var editingItem: ScheduledTaskItem?
+    @State private var selectedTemplate: ScheduleTemplate?
+    @State private var runsTarget: ScheduledTaskItem?
     @State private var showCreate = false
     @State private var notice: String?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
+                templateStrip
+
                 if loading && items.isEmpty {
                     ProgressView()
                         .tint(Theme.accent)
@@ -97,7 +101,7 @@ struct ScheduleSettingsView: View {
         .refreshable { await reload() }
         .task { await reload() }
         .sheet(isPresented: $showCreate) {
-            ScheduleEditorSheet(existing: nil) { saved in
+            ScheduleEditorSheet(existing: nil, template: nil) { saved in
                 if let idx = items.firstIndex(where: { $0.id == saved.id }) {
                     items[idx] = saved
                 } else {
@@ -107,14 +111,26 @@ struct ScheduleSettingsView: View {
             .environment(settings)
             .tint(Theme.accent)
         }
+        .sheet(item: $selectedTemplate) { tpl in
+            ScheduleEditorSheet(existing: nil, template: tpl) { saved in
+                items.insert(saved, at: 0)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+        }
         .sheet(item: $editingItem) { target in
-            ScheduleEditorSheet(existing: target) { saved in
+            ScheduleEditorSheet(existing: target, template: nil) { saved in
                 if let idx = items.firstIndex(where: { $0.id == saved.id }) {
                     items[idx] = saved
                 }
             }
             .environment(settings)
             .tint(Theme.accent)
+        }
+        .sheet(item: $runsTarget) { target in
+            ScheduleRunsSheet(schedule: target)
+                .environment(settings)
+                .tint(Theme.accent)
         }
         .alert("提示", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) {}
@@ -149,7 +165,7 @@ struct ScheduleSettingsView: View {
                 .foregroundStyle(Theme.secondaryInk)
                 .lineLimit(2)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let nxt = item.nextRunAt, item.enabled {
                     Label("下次 \(formatTS(nxt))", systemImage: "clock")
                         .font(.system(size: 11.5))
@@ -159,7 +175,31 @@ struct ScheduleSettingsView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.tertiaryInk)
                 }
+                if let st = item.lastStatus, !st.isEmpty {
+                    Text(statusText(st))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(statusColor(st))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor(st).opacity(0.12), in: Capsule())
+                }
                 Spacer()
+                Button {
+                    Haptics.tap()
+                    runsTarget = item
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 10.5))
+                        Text("记录")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.secondaryInk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
                 Button {
                     Haptics.tap()
                     runNow(item)
@@ -228,6 +268,61 @@ struct ScheduleSettingsView: View {
         }
     }
 
+    private var templateStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("常用模板")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Theme.tertiaryInk)
+                .padding(.horizontal, 2)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ScheduleTemplate.presets) { tpl in
+                        Button {
+                            Haptics.selection()
+                            selectedTemplate = tpl
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: tpl.icon)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                                Text(tpl.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Theme.surface, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Theme.hairline, lineWidth: 0.8)
+                            }
+                        }
+                        .buttonStyle(PressableStyle(scale: 0.96))
+                    }
+                }
+            }
+        }
+    }
+
+    private func statusText(_ s: String) -> String {
+        switch s {
+        case "done": return "已完成"
+        case "running": return "运行中"
+        case "queued": return "排队中"
+        case "error", "failed": return "出错"
+        case "stopped": return "已停止"
+        default: return s
+        }
+    }
+
+    private func statusColor(_ s: String) -> Color {
+        switch s {
+        case "done": return Theme.success
+        case "error", "failed": return Theme.destructive
+        case "running", "queued": return Theme.accent
+        default: return Theme.secondaryInk
+        }
+    }
+
     private func formatTS(_ ts: Double) -> String {
         let d = Date(timeIntervalSince1970: ts)
         let f = DateFormatter()
@@ -236,11 +331,159 @@ struct ScheduleSettingsView: View {
     }
 }
 
+private struct ScheduleTemplate: Identifiable {
+    let id: String
+    let name: String
+    let icon: String
+    let kind: String
+    let timeSpec: String
+    let prompt: String
+
+    static let presets: [ScheduleTemplate] = [
+        ScheduleTemplate(
+            id: "brief",
+            name: "每日早报",
+            icon: "sun.horizon",
+            kind: "daily",
+            timeSpec: "08:30",
+            prompt: "帮我整理今天值得关注的科技、AI 与财经要闻，用简洁条列总结核心要点。"
+        ),
+        ScheduleTemplate(
+            id: "watch",
+            name: "网页 / 行情盯梢",
+            icon: "globe",
+            kind: "interval",
+            timeSpec: "2h",
+            prompt: "检查我关注的网页或行情动态；如果有重要变化就简洁汇报结论，没有变化则简短告知一切平稳。"
+        ),
+        ScheduleTemplate(
+            id: "review",
+            name: "晚间复盘",
+            icon: "moon.stars",
+            kind: "daily",
+            timeSpec: "21:30",
+            prompt: "结合我的长期记忆和今天聊过的事，用简短温暖的语气帮我做一次晚间复盘，并列出明天最值得优先做的 3 件事。"
+        ),
+        ScheduleTemplate(
+            id: "remind",
+            name: "定时提醒",
+            icon: "bell",
+            kind: "once",
+            timeSpec: "+30m",
+            prompt: "到时间了，提醒我继续刚才安排的事。"
+        ),
+    ]
+}
+
+private struct ScheduleRunsSheet: View {
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+
+    let schedule: ScheduledTaskItem
+
+    @State private var runs: [ScheduleRunItem] = []
+    @State private var loading = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && runs.isEmpty {
+                    ProgressView().tint(Theme.accent).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if runs.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(Theme.tertiaryInk)
+                        Text("还没有执行记录")
+                            .font(.headline)
+                            .foregroundStyle(Theme.ink)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(runs) { run in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text(run.statusLabel)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(run.status == "done" ? Theme.success : (run.status == "error" || run.status == "failed" ? Theme.destructive : Theme.accent))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Theme.surfaceSubtle, in: Capsule())
+                                Text(run.triggerLabel)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                Spacer()
+                                if let ts = run.createdAt {
+                                    Text(formatRunTime(ts))
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                }
+                            }
+                            if !run.convTitle.isEmpty {
+                                Text(run.convTitle)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                            }
+                            if !run.error.isEmpty {
+                                Text(run.error)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.destructive)
+                                    .lineLimit(2)
+                            }
+                            if !run.convID.isEmpty {
+                                Button {
+                                    Haptics.tap()
+                                    dismiss()
+                                    if let u = URL(string: "xuyu://chat/\(run.convID)") {
+                                        openURL(u)
+                                    }
+                                } label: {
+                                    Label("打开对话", systemImage: "arrow.up.right")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(Theme.surface)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(Theme.background.ignoresSafeArea())
+            .navigationTitle("执行记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .font(.system(size: 15, weight: .semibold))
+                }
+            }
+        }
+        .task {
+            loading = true
+            defer { loading = false }
+            runs = (try? await BackendAPI.listScheduleRuns(id: schedule.id, config: settings.config)) ?? []
+        }
+    }
+
+    private func formatRunTime(_ ts: Double) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: ts))
+    }
+}
+
 private struct ScheduleEditorSheet: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
     let existing: ScheduledTaskItem?
+    let template: ScheduleTemplate?
     let onSaved: (ScheduledTaskItem) -> Void
 
     @State private var name: String
@@ -250,13 +493,14 @@ private struct ScheduleEditorSheet: View {
     @State private var saving = false
     @State private var errorMsg: String?
 
-    init(existing: ScheduledTaskItem?, onSaved: @escaping (ScheduledTaskItem) -> Void) {
+    init(existing: ScheduledTaskItem?, template: ScheduleTemplate? = nil, onSaved: @escaping (ScheduledTaskItem) -> Void) {
         self.existing = existing
+        self.template = template
         self.onSaved = onSaved
-        _name = State(initialValue: existing?.name ?? "")
-        _prompt = State(initialValue: existing?.prompt ?? "")
-        _kind = State(initialValue: existing?.scheduleKind ?? "daily")
-        _timeSpec = State(initialValue: existing?.timeSpec ?? "08:30")
+        _name = State(initialValue: existing?.name ?? template?.name ?? "")
+        _prompt = State(initialValue: existing?.prompt ?? template?.prompt ?? "")
+        _kind = State(initialValue: existing?.scheduleKind ?? template?.kind ?? "daily")
+        _timeSpec = State(initialValue: existing?.timeSpec ?? template?.timeSpec ?? "08:30")
     }
 
     private var placeholderSpec: String {

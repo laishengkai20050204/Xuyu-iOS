@@ -106,6 +106,14 @@ struct RootView: View {
                         store.select(id)
                         setPanel(.none)
                     },
+                    onSelectMessage: { convID, msgID in
+                        store.select(convID)
+                        setPanel(.none)
+                        jumpToMessageID = msgID
+                        Task {
+                            await store.reload(convID)
+                        }
+                    },
                     onNewChat: {
                         startFreshChat()
                         setPanel(.none)
@@ -281,6 +289,17 @@ struct RootView: View {
         }
         .onOpenURL { url in
             handleDeepLink(url)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: XuyuIntentBridge.notification)) { note in
+            if let url = note.object as? URL {
+                _ = XuyuIntentBridge.consumePendingURL()
+                handleDeepLink(url)
+            }
+        }
+        .onAppear {
+            if let url = XuyuIntentBridge.consumePendingURL() {
+                handleDeepLink(url)
+            }
         }
     }
 

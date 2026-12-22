@@ -118,7 +118,10 @@ ROUTES = [
     ("PATCH", re.compile(rf"^/v2/artifacts/{ID_RE}/state$"), "artifact_state"),
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/submit$"), "artifact_submit"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
+    ("GET", re.compile(r"^/v2/search$"), "search_conversations"),
     ("GET", re.compile(rf"^/v2/conversations/{ID_RE}$"), "get"),
+    ("GET", re.compile(rf"^/v2/conversations/{ID_RE}/workspace-files$"), "list_workspace_files"),
+    ("GET", re.compile(rf"^/v2/conversations/{ID_RE}/workspace-file$"), "get_workspace_file"),
     ("PATCH", re.compile(rf"^/v2/conversations/{ID_RE}$"), "rename"),
     ("DELETE", re.compile(rf"^/v2/conversations/{ID_RE}$"), "delete"),
     ("POST", re.compile(rf"^/v2/conversations/{ID_RE}/messages$"), "send"),
@@ -128,6 +131,7 @@ ROUTES = [
     ("PATCH", re.compile(rf"^/v2/schedules/{ID_RE}$"), "update_schedule"),
     ("DELETE", re.compile(rf"^/v2/schedules/{ID_RE}$"), "delete_schedule"),
     ("POST", re.compile(rf"^/v2/schedules/{ID_RE}/run$"), "run_schedule"),
+    ("GET", re.compile(rf"^/v2/schedules/{ID_RE}/runs$"), "list_schedule_runs"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
     ("POST", re.compile(r"^/v2/audio/transcribe$"), "transcribe_audio"),
@@ -800,6 +804,47 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_list(self, query):
         self._send(200, {"data": self.store.list_conversations()})
+
+    def r_search_conversations(self, query):
+        q = (query.get("q") or [""])[0].strip()
+        try:
+            lim = int((query.get("limit") or ["20"])[0] or 20)
+        except ValueError:
+            lim = 20
+        self._send(200, {"query": q, "data": self.store.search_conversations_json(q, limit=lim)})
+
+    def r_list_workspace_files(self, conv_id, query):
+        self._send(200, {"data": self.store.list_workspace_files(conv_id)})
+
+    def r_get_workspace_file(self, conv_id, query):
+        rel = (query.get("path") or [""])[0]
+        resolved = self.store.resolve_workspace_file(conv_id, rel)
+        if not resolved:
+            return self._err(404, "文件不存在或路径无效。")
+        abs_path, fname, mime = resolved
+        total = os.path.getsize(abs_path)
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(total))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "private, max-age=30")
+        self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(fname)}")
+        self.end_headers()
+        if total > 0:
+            with open(abs_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
+    def r_list_schedule_runs(self, schedule_id, query):
+        try:
+            lim = int((query.get("limit") or ["15"])[0] or 15)
+        except ValueError:
+            lim = 15
+        code, resp = self.store.list_schedule_runs(schedule_id, limit=lim)
+        self._send(code, resp)
 
     def r_get(self, conv_id, query):
         out = self.store.get_conversation(conv_id)
