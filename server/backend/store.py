@@ -35,6 +35,7 @@ from .pricing import enrich_stats_with_cost
 from .runtime import LOOP, agent_for, submit_coro
 from .schedules_store import SchedulesMixin
 from .search_store import SearchMixin
+from .project_store import ProjectMixin
 from .usage_store import UsageMixin
 
 _stores_lock = threading.RLock()
@@ -48,6 +49,7 @@ class UserStore(
     ArtifactsMixin,
     SchedulesMixin,
     SearchMixin,
+    ProjectMixin,
     UsageMixin,
 ):
     def __init__(self, user_id: str):
@@ -180,6 +182,7 @@ class UserStore(
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {typ}")
 
         self._init_memory_schema()
+        self._init_project_schema()
         self._init_usage_schema()
 
     def q(self, sql, args=()):
@@ -283,6 +286,7 @@ class UserStore(
             return None
         out = dict(conv)
         out["pinned"] = bool(out.get("pinned"))
+        out["project_id"] = str(out.get("project_id") or "")
         if "running" in out:
             out["running"] = bool(out.get("running"))
         return out
@@ -475,6 +479,15 @@ class UserStore(
 
         is_ephemeral = bool(conv and int(conv.get("ephemeral") or 0))
         effective_system = run["system"] or ""
+        effective_project_id = str((conv or {}).get("project_id") or "").strip()
+        if is_ephemeral and not effective_project_id:
+            p_cid = str((conv or {}).get("parent_conv_id") or "").strip()
+            if p_cid:
+                p_row = self.q1("SELECT project_id FROM conversations WHERE id=?", (p_cid,))
+                effective_project_id = str((p_row or {}).get("project_id") or "").strip()
+        proj_prompt = self.build_project_prompt(effective_project_id) if effective_project_id else ""
+        if proj_prompt:
+            effective_system = f"{proj_prompt}\n\n{effective_system}".strip() if effective_system else proj_prompt
         if is_ephemeral:
             parent_cid = str((conv or {}).get("parent_conv_id") or "").strip()
             ephemeral_parts = [
@@ -1118,22 +1131,32 @@ class UserStore(
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             title_override = str(body.get("title_override") or "").strip()[:60]
+            raw_pid = str(body.get("project_id") or "").strip()[:64]
+            valid_pid = ""
+            if raw_pid and self.q1("SELECT id FROM projects WHERE id=?", (raw_pid,)):
+                valid_pid = raw_pid
             if not conv:
                 tsrc = "manual" if title_override else "default"
                 self.db.execute(
-                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id, title_source) VALUES(?,?,?,?,?,?,?,?)",
-                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id, tsrc),
+                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id, title_source, project_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id, tsrc, valid_pid),
                 )
+                if valid_pid:
+                    self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, valid_pid))
                 if not ephemeral and not title_override and len(text.strip()) >= 4:
                     should_gen_title = True
             else:
+                cur_pid = str(conv.get("project_id") or "").strip()
+                attach_pid = valid_pid if (valid_pid and not cur_pid) else cur_pid
                 if ephemeral and parent_conv_id and not (conv.get("parent_conv_id") or ""):
                     self.db.execute(
-                        "UPDATE conversations SET model=?, updated_at=?, parent_conv_id=? WHERE id=?",
-                        (model, now, parent_conv_id, conv_id),
+                        "UPDATE conversations SET model=?, updated_at=?, parent_conv_id=?, project_id=? WHERE id=?",
+                        (model, now, parent_conv_id, attach_pid, conv_id),
                     )
                 else:
-                    self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+                    self.db.execute("UPDATE conversations SET model=?, updated_at=?, project_id=? WHERE id=?", (model, now, attach_pid, conv_id))
+                if attach_pid:
+                    self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, attach_pid))
             busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
             status = "queued" if busy else "running"
             progress_init = "排队中，等待上一条完成…" if busy else "正在启动…"
@@ -1365,6 +1388,7 @@ class UserStore(
         for r in rows:
             r["running"] = bool(r["running"])
             r["pinned"] = bool(r.get("pinned"))
+            r["project_id"] = str(r.get("project_id") or "")
             r["preview"] = (r["preview"] or "")[:120]
         return rows
 

@@ -12,6 +12,7 @@ private struct SidePendingImage: Identifiable {
 }
 
 struct SideChatDrawer: View {
+    @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
 
     let sideStore: SideChatStore
@@ -78,6 +79,15 @@ struct SideChatDrawer: View {
         SubagentRecord.extract(from: mainMessages)
     }
 
+    private var mainArtifacts: [FileAttachment] {
+        mainMessages.flatMap(\.artifacts)
+    }
+
+    private var currentConversation: Conversation? {
+        guard let cid = conversationID else { return nil }
+        return store.conversations.first { $0.id == cid }
+    }
+
     private var runningSubagentCount: Int {
         subagentRecords.filter(\.running).count
     }
@@ -94,6 +104,11 @@ struct SideChatDrawer: View {
                 chatTabContent
             } else if selectedTab == .outline {
                 outlineTabContent
+            } else if selectedTab == .files {
+                WorkspaceFilesTabView(
+                    conversationID: conversationID,
+                    artifacts: mainArtifacts
+                )
             } else {
                 SubagentsTabView(
                     records: subagentRecords,
@@ -160,8 +175,8 @@ struct SideChatDrawer: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            // 极简双标签切换胶囊（临时对话 ｜ 目录）
+        HStack(spacing: 6) {
+            // 极简四标签切换胶囊（临时 ｜ 目录 ｜ 文件 ｜ 子代理）
             HStack(spacing: 2) {
                 ForEach(RightPanelTab.allCases, id: \.self) { tab in
                     let active = (selectedTab == tab)
@@ -172,35 +187,28 @@ struct SideChatDrawer: View {
                             selectedTab = tab
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: tab.icon)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                             Text(tab.title)
-                                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
-                            if tab == .outline && !outlineTurns.isEmpty {
-                                Text("\(outlineTurns.count)")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .fixedSize()
+                            if tab == .subagents && runningSubagentCount > 0 {
+                                Circle()
+                                    .fill(Theme.accent)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .shimmer(true)
+                            } else if tab == .files && !mainArtifacts.isEmpty {
+                                Text("\(mainArtifacts.count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
                                     .foregroundStyle(active ? Theme.accent : Theme.tertiaryInk)
-                            } else if tab == .subagents {
-                                if runningSubagentCount > 0 {
-                                    Circle()
-                                        .fill(Theme.accent)
-                                        .frame(width: 6, height: 6)
-                                        .shimmer(true)
-                                    Text("\(runningSubagentCount)")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(Theme.accent)
-                                } else if !subagentRecords.isEmpty {
-                                    Text("\(subagentRecords.count)")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(active ? Theme.accent : Theme.tertiaryInk)
-                                }
                             }
                         }
                         .foregroundStyle(active ? Theme.ink : Theme.secondaryInk)
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 7.5)
                         .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
                         .background(
                             active ? Theme.surface : Color.clear,
                             in: Capsule()
@@ -212,8 +220,6 @@ struct SideChatDrawer: View {
             .padding(3)
             .background(Theme.surfaceSubtle, in: Capsule())
 
-            Spacer(minLength: 4)
-
             if selectedTab == .chat && (!messages.isEmpty || !trimmedQuote.isEmpty || !pendingImages.isEmpty) {
                 Button {
                     Haptics.tap()
@@ -223,9 +229,9 @@ struct SideChatDrawer: View {
                     }
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -238,15 +244,15 @@ struct SideChatDrawer: View {
                 onClose()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Theme.secondaryInk)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭侧栏")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.top, 12)
         .padding(.bottom, 10)
     }
@@ -336,79 +342,195 @@ struct SideChatDrawer: View {
 
     private var outlineTabContent: some View {
         ScrollView {
-            if outlineTurns.isEmpty {
-                VStack(spacing: 10) {
-                    Spacer(minLength: 96)
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(Theme.tertiaryInk)
-                    Text("还没有对话轮次")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.secondaryInk)
+            VStack(alignment: .leading, spacing: 12) {
+                if let cur = currentConversation {
+                    conversationToolsBar(cur)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 12)
                 }
-                .frame(maxWidth: .infinity)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(outlineTurns, id: \.user.stableID) { item in
-                        Button {
-                            Haptics.selection()
-                            onJumpToMainMessage(item.user.stableID)
-                        } label: {
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(item.index)")
-                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(Theme.accent)
-                                    .frame(width: 22, height: 22)
-                                    .background(Theme.accentSoft, in: Circle())
-                                    .padding(.top, 1)
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(outlinePreview(item.user))
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(Theme.ink)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
+                if outlineTurns.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer(minLength: 72)
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(Theme.tertiaryInk)
+                        Text("还没有对话轮次")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(outlineTurns, id: \.user.stableID) { item in
+                            Button {
+                                Haptics.selection()
+                                onJumpToMainMessage(item.user.stableID)
+                            } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text("\(item.index)")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Theme.accent)
+                                        .frame(width: 22, height: 22)
+                                        .background(Theme.accentSoft, in: Circle())
+                                        .padding(.top, 1)
 
-                                    HStack(spacing: 8) {
-                                        Text(shortTime(item.user.date))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(Theme.tertiaryInk)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(outlinePreview(item.user))
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(Theme.ink)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
 
-                                        if let rep = item.reply {
-                                            if rep.isActive {
-                                                Text("进行中")
-                                                    .font(.system(size: 10.5, weight: .medium))
-                                                    .foregroundStyle(Theme.accent)
-                                            } else if !rep.artifacts.isEmpty {
-                                                Label("\(rep.artifacts.count) 产物", systemImage: "doc.richtext")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(Theme.secondaryInk)
+                                        HStack(spacing: 8) {
+                                            Text(shortTime(item.user.date))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Theme.tertiaryInk)
+
+                                            if let rep = item.reply {
+                                                if rep.isActive {
+                                                    Text("进行中")
+                                                        .font(.system(size: 10.5, weight: .medium))
+                                                        .foregroundStyle(Theme.accent)
+                                                } else if !rep.artifacts.isEmpty {
+                                                    Label("\(rep.artifacts.count) 产物", systemImage: "doc.richtext")
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(Theme.secondaryInk)
+                                                }
                                             }
                                         }
                                     }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                        .padding(.top, 5)
                                 }
-                                Spacer(minLength: 4)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(Theme.tertiaryInk)
-                                    .padding(.top, 5)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                                }
+                                .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(Theme.hairline, lineWidth: 0.7)
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .buttonStyle(PressableStyle(scale: 0.98))
                         }
-                        .buttonStyle(PressableStyle(scale: 0.98))
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
             }
         }
+    }
+
+    private func conversationToolsBar(_ cur: Conversation) -> some View {
+        let proj = store.project(for: cur.projectID)
+        return HStack(spacing: 6) {
+            Menu {
+                if cur.projectID != nil {
+                    Button {
+                        Haptics.selection()
+                        store.moveConversation(cur.id, toProject: nil, config: settings.config)
+                    } label: {
+                        Label("移出当前项目", systemImage: "folder.badge.minus")
+                    }
+                    Divider()
+                }
+                if store.projects.isEmpty {
+                    Text("暂无项目，可在左栏创建")
+                } else {
+                    ForEach(store.projects) { p in
+                        Button {
+                            Haptics.selection()
+                            store.moveConversation(cur.id, toProject: p.id, config: settings.config)
+                        } label: {
+                            if cur.projectID == p.id {
+                                Label(p.name, systemImage: "checkmark")
+                            } else {
+                                Label(p.name, systemImage: p.safeIcon)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                toolTile(
+                    icon: proj?.safeIcon ?? "folder",
+                    label: proj?.name ?? "项目"
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Haptics.selection()
+                store.togglePin(cur.id)
+            } label: {
+                toolTile(
+                    icon: cur.pinned ? "pin.fill" : "pin",
+                    label: cur.pinned ? "已置顶" : "置顶"
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                let text = mainTranscript()
+                guard !text.isEmpty else { return }
+                UIPasteboard.general.string = text
+                Haptics.success()
+            } label: {
+                toolTile(icon: "doc.on.doc", label: "复制")
+            }
+            .buttonStyle(.plain)
+
+            if !mainMessages.isEmpty {
+                ShareLink(
+                    item: mainMarkdownDocument(title: cur.title),
+                    preview: SharePreview("\(cur.title.isEmpty ? "絮语对话" : cur.title).md")
+                ) {
+                    toolTile(icon: "square.and.arrow.up", label: "导出")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func toolTile(icon: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(Theme.ink)
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.secondaryInk)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+        }
+    }
+
+    private func mainTranscript() -> String {
+        mainMessages.compactMap { m -> String? in
+            let body = m.content.hiddenStripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return nil }
+            return "\(m.role == .user ? "我" : "絮语")：\n\(body)"
+        }.joined(separator: "\n\n")
+    }
+
+    private func mainMarkdownDocument(title: String) -> MarkdownExportDocument {
+        let safeName = title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return MarkdownExportDocument(
+            filename: "\(safeName.isEmpty ? "絮语对话" : safeName).md",
+            content: "# \(title.isEmpty ? "絮语对话" : title)\n\n" + mainTranscript() + "\n"
+        )
     }
 
     private func outlinePreview(_ msg: ChatMessage) -> String {

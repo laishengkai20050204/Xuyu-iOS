@@ -109,6 +109,13 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("GET", re.compile(r"^/v2/usage$"), "get_usage"),
     ("PATCH", re.compile(r"^/v2/usage/budget$"), "update_usage_budget"),
+    ("GET", re.compile(r"^/v2/projects$"), "list_projects"),
+    ("POST", re.compile(r"^/v2/projects$"), "create_project"),
+    ("GET", re.compile(rf"^/v2/projects/{ID_RE}$"), "get_project"),
+    ("PATCH", re.compile(rf"^/v2/projects/{ID_RE}$"), "update_project"),
+    ("DELETE", re.compile(rf"^/v2/projects/{ID_RE}$"), "delete_project"),
+    ("POST", re.compile(rf"^/v2/projects/{ID_RE}/files$"), "add_project_file"),
+    ("DELETE", re.compile(rf"^/v2/projects/{ID_RE}/files/{ID_RE}$"), "delete_project_file"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
     ("GET", re.compile(r"^/v2/account-artifacts$"), "list_account_artifacts"),
@@ -858,19 +865,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_rename(self, conv_id, query):
         body = self._body()
-        row = self.store.q1("SELECT title, COALESCE(pinned, 0) AS pinned, COALESCE(title_source, 'default') AS title_source FROM conversations WHERE id=?", (conv_id,))
+        row = self.store.q1(
+            "SELECT title, COALESCE(pinned, 0) AS pinned, COALESCE(title_source, 'default') AS title_source, COALESCE(project_id, '') AS project_id FROM conversations WHERE id=?",
+            (conv_id,),
+        )
         if not row:
             return self._err(404, "没有这个对话。")
         title = str(row.get("title") or "新对话")
         title_source = str(row.get("title_source") or "default")
         pinned = int(bool(row.get("pinned")))
+        project_id = str(row.get("project_id") or "")
         if "title" in body and body.get("title") is not None:
             title = str(body.get("title") or "").strip()[:60] or "新对话"
             title_source = "manual"
         if "pinned" in body and body.get("pinned") is not None:
             pinned = 1 if body.get("pinned") else 0
-        self.store.x("UPDATE conversations SET title=?, title_source=?, pinned=? WHERE id=?", (title, title_source, pinned, conv_id))
-        self._send(200, {"ok": True, "title": title, "pinned": bool(pinned)})
+        if "project_id" in body:
+            raw_pid = str(body.get("project_id") or "").strip()
+            if raw_pid:
+                if not self.store.q1("SELECT id FROM projects WHERE id=?", (raw_pid,)):
+                    return self._err(404, "目标项目不存在。")
+                project_id = raw_pid
+                self.store.x("UPDATE projects SET updated_at=? WHERE id=?", (time.time(), raw_pid))
+            else:
+                project_id = ""
+        self.store.x(
+            "UPDATE conversations SET title=?, title_source=?, pinned=?, project_id=? WHERE id=?",
+            (title, title_source, pinned, project_id, conv_id),
+        )
+        self._send(200, {"ok": True, "title": title, "pinned": bool(pinned), "project_id": project_id})
 
     def r_delete(self, conv_id, query):
         self.store.delete_conversation(conv_id)
@@ -922,6 +945,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_update_usage_budget(self, query):
         code, obj = self.store.update_usage_budget(self._body())
+        self._send(code, obj)
+
+    def r_list_projects(self, query):
+        self._send(200, {"data": self.store.list_projects()})
+
+    def r_create_project(self, query):
+        code, obj = self.store.create_project(self._body())
+        self._send(code, obj)
+
+    def r_get_project(self, pid, query):
+        obj = self.store.get_project(pid)
+        if not obj:
+            return self._err(404, "项目不存在。")
+        self._send(200, obj)
+
+    def r_update_project(self, pid, query):
+        code, obj = self.store.update_project(pid, self._body())
+        self._send(code, obj)
+
+    def r_delete_project(self, pid, query):
+        code, obj = self.store.delete_project(pid)
+        self._send(code, obj)
+
+    def r_add_project_file(self, pid, query):
+        code, obj = self.store.add_project_file(pid, self._body())
+        self._send(code, obj)
+
+    def r_delete_project_file(self, pid, fid, query):
+        code, obj = self.store.delete_project_file(pid, fid)
         self._send(code, obj)
 
     def r_stop(self, run_id, query):

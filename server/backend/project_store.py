@@ -1,0 +1,253 @@
+"""项目（Projects）系统 Mixin：专属指令、项目知识库文件、对话归属分组与上下文注入。"""
+from __future__ import annotations
+
+import time
+import uuid
+
+_MAX_PROJECT_NAME = 80
+_MAX_PROJECT_DESC = 500
+_MAX_PROJECT_INSTRUCTIONS = 24_000
+_MAX_PROJECT_FILE_CHARS = 200_000
+_PROMPT_FILES_BUDGET = 24_000
+
+
+class ProjectMixin:
+    def _init_project_schema(self):
+        with self.lock:
+            self.db.execute(
+                """CREATE TABLE IF NOT EXISTS projects(
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    instructions TEXT DEFAULT '',
+                    icon TEXT DEFAULT 'folder',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )"""
+            )
+            self.db.execute(
+                """CREATE TABLE IF NOT EXISTS project_files(
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    mime TEXT DEFAULT 'text/plain',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )"""
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_project_files_project ON project_files(project_id, updated_at DESC)")
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(conversations)").fetchall()}
+            if "project_id" not in cols:
+                self.db.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT DEFAULT ''")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id, updated_at DESC)")
+
+    @staticmethod
+    def _project_out(row: dict | None) -> dict | None:
+        if not row:
+            return None
+        return {
+            "id": str(row["id"]),
+            "name": str(row.get("name") or ""),
+            "description": str(row.get("description") or ""),
+            "instructions": str(row.get("instructions") or ""),
+            "icon": str(row.get("icon") or "folder"),
+            "pinned": bool(row.get("pinned")),
+            "created_at": float(row.get("created_at") or 0.0),
+            "updated_at": float(row.get("updated_at") or 0.0),
+            "conv_count": int(row.get("conv_count") or 0),
+            "file_count": int(row.get("file_count") or 0),
+        }
+
+    @staticmethod
+    def _project_file_out(row: dict) -> dict:
+        return {
+            "id": str(row["id"]),
+            "project_id": str(row.get("project_id") or ""),
+            "title": str(row.get("title") or ""),
+            "content": str(row.get("content") or ""),
+            "mime": str(row.get("mime") or "text/plain"),
+            "size": int(row.get("size") or len((row.get("content") or "").encode("utf-8"))),
+            "created_at": float(row.get("created_at") or 0.0),
+            "updated_at": float(row.get("updated_at") or 0.0),
+        }
+
+    def list_projects(self) -> list[dict]:
+        rows = self.q(
+            """SELECT p.*,
+                      (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND COALESCE(c.ephemeral, 0) = 0) AS conv_count,
+                      (SELECT COUNT(*) FROM project_files f WHERE f.project_id = p.id) AS file_count
+               FROM projects p
+               ORDER BY COALESCE(p.pinned, 0) DESC, p.updated_at DESC"""
+        )
+        return [self._project_out(r) for r in rows if r]
+
+    def _get_project_row(self, project_id: str) -> dict | None:
+        return self.q1(
+            """SELECT p.*,
+                      (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND COALESCE(c.ephemeral, 0) = 0) AS conv_count,
+                      (SELECT COUNT(*) FROM project_files f WHERE f.project_id = p.id) AS file_count
+               FROM projects p WHERE p.id=?""",
+            (project_id,),
+        )
+
+    def get_project(self, project_id: str) -> dict | None:
+        row = self._get_project_row(project_id)
+        if not row:
+            return None
+        files = self.q(
+            "SELECT * FROM project_files WHERE project_id=? ORDER BY updated_at DESC",
+            (project_id,),
+        )
+        convs = self.q(
+            """SELECT c.*,
+                      (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
+                      (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role != 'artifact_event' AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
+               FROM conversations c
+               WHERE c.project_id=? AND COALESCE(c.ephemeral, 0) = 0
+               ORDER BY COALESCE(c.pinned, 0) DESC, c.updated_at DESC
+               LIMIT 200""",
+            (project_id,),
+        )
+        for c in convs:
+            c["running"] = bool(c["running"])
+            c["pinned"] = bool(c.get("pinned"))
+            c["project_id"] = str(c.get("project_id") or "")
+            c["preview"] = (c["preview"] or "")[:120]
+        return {
+            "project": self._project_out(row),
+            "files": [self._project_file_out(f) for f in files],
+            "conversations": convs,
+        }
+
+    def create_project(self, body: dict) -> tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": {"message": "请求体格式无效。"}}
+        name = str(body.get("name") or "").strip()[:_MAX_PROJECT_NAME]
+        if not name:
+            return 400, {"error": {"message": "请输入项目名称。"}}
+        description = str(body.get("description") or "").strip()[:_MAX_PROJECT_DESC]
+        instructions = str(body.get("instructions") or "").strip()[:_MAX_PROJECT_INSTRUCTIONS]
+        icon = str(body.get("icon") or "folder").strip()[:40] or "folder"
+        pinned = 1 if body.get("pinned") else 0
+        pid = "prj_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                """INSERT INTO projects(id, name, description, instructions, icon, pinned, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (pid, name, description, instructions, icon, pinned, now, now),
+            )
+        return 201, {"project": self._project_out(self._get_project_row(pid))}
+
+    def update_project(self, project_id: str, body: dict) -> tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": {"message": "请求体格式无效。"}}
+        cur = self.q1("SELECT * FROM projects WHERE id=?", (project_id,))
+        if not cur:
+            return 404, {"error": {"message": "项目不存在。"}}
+        name = str(cur.get("name") or "")
+        if "name" in body and body.get("name") is not None:
+            candidate = str(body.get("name") or "").strip()[:_MAX_PROJECT_NAME]
+            if not candidate:
+                return 400, {"error": {"message": "项目名称不能为空。"}}
+            name = candidate
+        description = str(cur.get("description") or "")
+        if "description" in body and body.get("description") is not None:
+            description = str(body.get("description") or "").strip()[:_MAX_PROJECT_DESC]
+        instructions = str(cur.get("instructions") or "")
+        if "instructions" in body and body.get("instructions") is not None:
+            instructions = str(body.get("instructions") or "").strip()[:_MAX_PROJECT_INSTRUCTIONS]
+        icon = str(cur.get("icon") or "folder")
+        if "icon" in body and body.get("icon") is not None:
+            icon = str(body.get("icon") or "folder").strip()[:40] or "folder"
+        pinned = int(bool(cur.get("pinned")))
+        if "pinned" in body and body.get("pinned") is not None:
+            pinned = 1 if body.get("pinned") else 0
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                """UPDATE projects SET name=?, description=?, instructions=?, icon=?, pinned=?, updated_at=? WHERE id=?""",
+                (name, description, instructions, icon, pinned, now, project_id),
+            )
+        return 200, {"project": self._project_out(self._get_project_row(project_id))}
+
+    def delete_project(self, project_id: str) -> tuple[int, dict]:
+        with self.lock:
+            cur = self.q1("SELECT id FROM projects WHERE id=?", (project_id,))
+            if not cur:
+                return 404, {"error": {"message": "项目不存在。"}}
+            self.db.execute("UPDATE conversations SET project_id='' WHERE project_id=?", (project_id,))
+            self.db.execute("DELETE FROM project_files WHERE project_id=?", (project_id,))
+            self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        return 200, {"ok": True}
+
+    def add_project_file(self, project_id: str, body: dict) -> tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": {"message": "请求体格式无效。"}}
+        if not self.q1("SELECT id FROM projects WHERE id=?", (project_id,)):
+            return 404, {"error": {"message": "项目不存在。"}}
+        title = str(body.get("title") or "").strip()[:120]
+        content = str(body.get("content") or "")[:_MAX_PROJECT_FILE_CHARS]
+        if not title:
+            return 400, {"error": {"message": "请填写资料标题。"}}
+        if not content.strip():
+            return 400, {"error": {"message": "资料内容不能为空。"}}
+        mime = str(body.get("mime") or "text/plain").strip()[:80] or "text/plain"
+        size = len(content.encode("utf-8"))
+        fid = "pf_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        with self.lock:
+            self.db.execute(
+                """INSERT INTO project_files(id, project_id, title, content, mime, size, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (fid, project_id, title, content, mime, size, now, now),
+            )
+            self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
+        row = self.q1("SELECT * FROM project_files WHERE id=?", (fid,))
+        return 201, {"file": self._project_file_out(row)}
+
+    def delete_project_file(self, project_id: str, file_id: str) -> tuple[int, dict]:
+        with self.lock:
+            cur = self.q1("SELECT id FROM project_files WHERE id=? AND project_id=?", (file_id, project_id))
+            if not cur:
+                return 404, {"error": {"message": "资料不存在。"}}
+            self.db.execute("DELETE FROM project_files WHERE id=? AND project_id=?", (file_id, project_id))
+            self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (time.time(), project_id))
+        return 200, {"ok": True}
+
+    def build_project_prompt(self, project_id: str) -> str:
+        pid = (project_id or "").strip()
+        if not pid:
+            return ""
+        proj = self.q1("SELECT * FROM projects WHERE id=?", (pid,))
+        if not proj:
+            return ""
+        parts = [f"【当前所属项目：{proj.get('name') or ''}】"]
+        desc = str(proj.get("description") or "").strip()
+        if desc:
+            parts.append(f"项目简介：{desc}")
+        instr = str(proj.get("instructions") or "").strip()
+        if instr:
+            parts.append(f"项目专属指令：\n{instr}")
+        files = self.q(
+            "SELECT title, content FROM project_files WHERE project_id=? ORDER BY updated_at DESC LIMIT 30",
+            (pid,),
+        )
+        if files:
+            budget = _PROMPT_FILES_BUDGET
+            file_blocks: list[str] = []
+            for f in files:
+                title = str(f.get("title") or "资料")
+                body = str(f.get("content") or "").strip()
+                if not body or budget <= 0:
+                    continue
+                if len(body) > budget:
+                    body = body[:budget] + "\n…（已截断）"
+                budget -= len(body)
+                file_blocks.append(f"### {title}\n{body}")
+            if file_blocks:
+                parts.append("项目知识库资料（回答时优先参考）：\n\n" + "\n\n".join(file_blocks))
+        return "\n\n".join(parts)

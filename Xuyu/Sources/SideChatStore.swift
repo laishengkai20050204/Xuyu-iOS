@@ -7,12 +7,14 @@ import SwiftUI
 enum RightPanelTab: String, CaseIterable, Equatable {
     case chat
     case outline
+    case files
     case subagents
 
     var title: String {
         switch self {
         case .chat: return "临时"
         case .outline: return "目录"
+        case .files: return "文件"
         case .subagents: return "子代理"
         }
     }
@@ -21,6 +23,7 @@ enum RightPanelTab: String, CaseIterable, Equatable {
         switch self {
         case .chat: return "bubble.left.and.text.bubble.right"
         case .outline: return "list.bullet"
+        case .files: return "folder"
         case .subagents: return "person.2"
         }
     }

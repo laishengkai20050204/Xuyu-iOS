@@ -736,6 +736,88 @@ extension BackendAPI {
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await call("PATCH", "/usage/budget", config: config, body: body, as: UsageSummaryResponse.self)
     }
+
+    // MARK: - 项目（Projects）管理
+
+    private struct ProjectListRespDTO: Decodable {
+        let data: [ProjectItem]
+    }
+
+    private struct ProjectSingleRespDTO: Decodable {
+        let project: ProjectItem
+    }
+
+    private struct ProjectFileRespDTO: Decodable {
+        let file: ProjectKnowledgeFile
+    }
+
+    static func listProjects(config: APIConfig) async throws -> [ProjectItem] {
+        try await call("GET", "/projects", config: config, as: ProjectListRespDTO.self).data
+    }
+
+    static func getProject(id: String, config: APIConfig) async throws -> ProjectDetailResponse {
+        try await call("GET", "/projects/\(id)", config: config, as: ProjectDetailResponse.self)
+    }
+
+    static func createProject(
+        name: String,
+        description: String,
+        instructions: String,
+        icon: String,
+        config: APIConfig
+    ) async throws -> ProjectItem {
+        let payload: [String: Any] = [
+            "name": name,
+            "description": description,
+            "instructions": instructions,
+            "icon": icon,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("POST", "/projects", config: config, body: body, as: ProjectSingleRespDTO.self).project
+    }
+
+    static func updateProject(
+        id: String,
+        name: String? = nil,
+        description: String? = nil,
+        instructions: String? = nil,
+        icon: String? = nil,
+        pinned: Bool? = nil,
+        config: APIConfig
+    ) async throws -> ProjectItem {
+        var payload: [String: Any] = [:]
+        if let name { payload["name"] = name }
+        if let description { payload["description"] = description }
+        if let instructions { payload["instructions"] = instructions }
+        if let icon { payload["icon"] = icon }
+        if let pinned { payload["pinned"] = pinned }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("PATCH", "/projects/\(id)", config: config, body: body, as: ProjectSingleRespDTO.self).project
+    }
+
+    static func deleteProject(id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/projects/\(id)", config: config, as: OK.self)
+    }
+
+    static func addProjectFile(
+        projectID: String,
+        title: String,
+        content: String,
+        mime: String = "text/plain",
+        config: APIConfig
+    ) async throws -> ProjectKnowledgeFile {
+        let payload: [String: Any] = [
+            "title": title,
+            "content": content,
+            "mime": mime,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("POST", "/projects/\(projectID)/files", config: config, body: body, as: ProjectFileRespDTO.self).file
+    }
+
+    static func deleteProjectFile(projectID: String, fileID: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/projects/\(projectID)/files/\(fileID)", config: config, as: OK.self)
+    }
 }
 
 struct RecallRunResponse: Decodable {

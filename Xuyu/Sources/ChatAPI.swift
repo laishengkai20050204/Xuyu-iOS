@@ -56,10 +56,11 @@ private struct ConversationDTO: Decodable {
     let updated_at: Double?
     let running: Bool?
     let pinned: Bool?
+    let project_id: String?
     let preview: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, model, updated_at, running, pinned, preview
+        case id, title, model, updated_at, running, pinned, project_id, preview
     }
 
     init(from decoder: Decoder) throws {
@@ -70,6 +71,7 @@ private struct ConversationDTO: Decodable {
         updated_at = try? c.decodeIfPresent(Double.self, forKey: .updated_at)
         running = Self.decodeFlexBool(c, forKey: .running)
         pinned = Self.decodeFlexBool(c, forKey: .pinned)
+        project_id = try? c.decodeIfPresent(String.self, forKey: .project_id)
         preview = try? c.decodeIfPresent(String.self, forKey: .preview)
     }
 
@@ -159,6 +161,7 @@ private struct SendBody: Encodable {
     let client_device: String
     let ephemeral: Bool?
     let parent_conv_id: String?
+    let project_id: String?
 }
 
 private struct EditResendBody: Encodable {
@@ -191,6 +194,7 @@ private struct ArtifactSubmitBody: Encodable {
 private struct RenameBody: Encodable {
     let title: String?
     let pinned: Bool?
+    let project_id: String?
 }
 
 private struct LoginBody: Encodable {
@@ -227,6 +231,7 @@ extension Conversation {
         if let u = d.updated_at { updatedAt = Date(timeIntervalSince1970: u) }
         if let r = d.running { running = r }
         if let pin = d.pinned { pinned = pin }
+        if let pid = d.project_id { projectID = pid.isEmpty ? nil : pid }
         if let p = d.preview { preview = p }
     }
 
@@ -352,10 +357,11 @@ enum BackendAPI {
 
     static func send(_ text: String, attachments: [String], referencedArtifactIDs: [String] = [],
                      conversationID: String, ephemeral: Bool = false,
-                     parentConversationID: String? = nil, config: APIConfig)
+                     parentConversationID: String? = nil, projectID: String? = nil, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let device = await currentClientDevice()
         let parentID = (ephemeral && parentConversationID?.isEmpty == false) ? parentConversationID : nil
+        let cleanPID = (projectID?.isEmpty == false) ? projectID : nil
         let body = try JSONEncoder().encode(SendBody(
             text: text,
             model: config.model.trimmingCharacters(in: .whitespaces),
@@ -365,7 +371,8 @@ enum BackendAPI {
             referenced_artifacts: referencedArtifactIDs.isEmpty ? nil : referencedArtifactIDs,
             client_device: device,
             ephemeral: ephemeral ? true : nil,
-            parent_conv_id: parentID))
+            parent_conv_id: parentID,
+            project_id: cleanPID))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
@@ -426,12 +433,17 @@ enum BackendAPI {
     }
 
     static func rename(_ id: String, to title: String, config: APIConfig) async throws {
-        let body = try JSONEncoder().encode(RenameBody(title: title, pinned: nil))
+        let body = try JSONEncoder().encode(RenameBody(title: title, pinned: nil, project_id: nil))
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 
     static func setPinned(_ id: String, pinned: Bool, config: APIConfig) async throws {
-        let body = try JSONEncoder().encode(RenameBody(title: nil, pinned: pinned))
+        let body = try JSONEncoder().encode(RenameBody(title: nil, pinned: pinned, project_id: nil))
+        _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
+    }
+
+    static func setProject(_ id: String, projectID: String?, config: APIConfig) async throws {
+        let body = try JSONEncoder().encode(RenameBody(title: nil, pinned: nil, project_id: projectID ?? ""))
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 

@@ -13,10 +13,12 @@ final class ChatStore {
     }
 
     private(set) var conversations: [Conversation] = []
+    private(set) var projects: [ProjectItem] = []
     private(set) var accountArtifacts: [AccountArtifact] = []
     private(set) var referencedArtifacts: [AccountArtifact] = []
     private(set) var promotingArtifacts: Set<String> = []
     var currentID: String?
+    var activeProjectID: String?
     private(set) var syncError: String?
     private(set) var stopping: Set<String> = []
     private(set) var submittingArtifacts: Set<String> = []
@@ -62,6 +64,17 @@ final class ChatStore {
     var current: Conversation? {
         guard let currentID else { return nil }
         return conversations.first { $0.id == currentID }
+    }
+
+    var activeProject: ProjectItem? {
+        let pid = current?.projectID ?? activeProjectID
+        guard let pid, !pid.isEmpty else { return nil }
+        return projects.first { $0.id == pid }
+    }
+
+    func project(for id: String?) -> ProjectItem? {
+        guard let id, !id.isEmpty else { return nil }
+        return projects.first { $0.id == id }
     }
 
     var sorted: [Conversation] {
@@ -113,10 +126,12 @@ final class ChatStore {
         stopForegroundSync()
 
         conversations = []
+        projects = []
         accountArtifacts = []
         referencedArtifacts = []
         promotingArtifacts.removeAll()
         currentID = nil
+        activeProjectID = nil
         syncError = nil
         stopping.removeAll()
         submittingArtifacts.removeAll()
@@ -137,6 +152,7 @@ final class ChatStore {
         Task {
             await flushPendingDeletes()
             await refreshList()
+            await refreshProjects()
             await refreshAccountArtifacts()
             if let id = currentID { await reload(id) }
         }
@@ -537,14 +553,59 @@ final class ChatStore {
 
     // MARK: 对话操作
 
-    func startNewConversation() {
+    func startNewConversation(inProject projectID: String? = nil) {
         currentID = nil
+        activeProjectID = (projectID?.isEmpty == false) ? projectID : nil
     }
 
     func select(_ id: String) {
         currentID = id
+        activeProjectID = nil
         if let c = current, !c.loaded || c.running {
             Task { await reload(id) }
+        }
+    }
+
+    func refreshProjects(force: Bool = false) async {
+        guard !Demo.isOn, let config, config.hasAccessCode else { return }
+        do {
+            let list = try await BackendAPI.listProjects(config: config)
+            self.projects = list
+        } catch {
+            // 静默忽略非关键刷新失败
+        }
+    }
+
+    func upsertLocalProject(_ item: ProjectItem) {
+        if let idx = projects.firstIndex(where: { $0.id == item.id }) {
+            projects[idx] = item
+        } else {
+            projects.insert(item, at: 0)
+        }
+    }
+
+    func removeLocalProject(_ projectID: String) {
+        projects.removeAll { $0.id == projectID }
+        if activeProjectID == projectID { activeProjectID = nil }
+        for i in conversations.indices where conversations[i].projectID == projectID {
+            conversations[i].projectID = nil
+        }
+        save()
+    }
+
+    func moveConversation(_ convID: String, toProject projectID: String?, config: APIConfig) {
+        let clean = (projectID?.isEmpty == false) ? projectID : nil
+        guard let i = index(of: convID) else { return }
+        conversations[i].projectID = clean
+        save()
+        guard !Demo.isOn, config.hasAccessCode else { return }
+        Task {
+            do {
+                try await BackendAPI.setProject(convID, projectID: clean, config: config)
+                await refreshProjects(force: true)
+            } catch {
+                self.syncError = error.localizedDescription
+            }
         }
     }
 
@@ -794,10 +855,14 @@ final class ChatStore {
         }
 
         let convID: String
+        let sendProjectID: String?
         if let id = currentID, index(of: id) != nil {
             convID = id
+            sendProjectID = current?.projectID
         } else {
             var conv = Conversation(id: UUID().uuidString.lowercased())
+            conv.projectID = activeProjectID
+            sendProjectID = activeProjectID
             if !trimmed.isEmpty {
                 conv.title = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(24))
             } else if let first = attachments.first {
@@ -808,6 +873,7 @@ final class ChatStore {
             pending.insert(conv.id)
             convID = conv.id
             currentID = conv.id
+            activeProjectID = nil
         }
         guard let i = index(of: convID) else { return }
 
@@ -857,6 +923,7 @@ final class ChatStore {
                     attachments: attachments.map(\.id),
                     referencedArtifactIDs: refArtifactIDs,
                     conversationID: convID,
+                    projectID: sendProjectID,
                     config: config
                 )
                 pending.remove(convID)

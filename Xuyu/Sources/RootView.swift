@@ -10,6 +10,7 @@ struct RootView: View {
     @State private var rightPanelTab: RightPanelTab = .chat
     @State private var jumpToMessageID: String? = nil
     @State private var showSettings = false
+    @State private var showProjects = false
     @State private var showAccountArtifacts = false
     @State private var showCloudBrowser = false
     @State private var leftRefreshTask: Task<Void, Never>? = nil
@@ -92,6 +93,10 @@ struct RootView: View {
                         startFreshChat()
                         setPanel(.none)
                     },
+                    onOpenProjects: {
+                        setPanel(.none)
+                        showProjects = true
+                    },
                     onOpenAccountArtifacts: {
                         setPanel(.none)
                         showAccountArtifacts = true
@@ -116,6 +121,11 @@ struct RootView: View {
                     isSideChatRunning: sideStore.isBusy(for: activeDraftKey) || hasRunningSubagent,
                     openDrawer: { setPanel(.leftHistory) },
                     openSideChat: { snippet in openSideChat(with: snippet) },
+                    onOpenRightTab: { tab in
+                        inputFocused = false
+                        rightPanelTab = tab
+                        setPanel(.rightSide)
+                    },
                     openSettings: { openSettingsSheet() },
                     onNewChat: { startFreshChat() }
                 )
@@ -160,6 +170,24 @@ struct RootView: View {
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
+        .sheet(isPresented: $showProjects) {
+            ProjectsScreen(
+                onStartChatInProject: { project in
+                    store.startNewConversation(inProject: project.id)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 240_000_000)
+                        inputFocused = true
+                    }
+                },
+                onSelectConversation: { convID in
+                    store.select(convID)
+                }
+            )
+            .environment(settings)
+            .environment(store)
+            .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
         .sheet(isPresented: $showAccountArtifacts) {
             AccountArtifactsScreen { artifact in
                 store.attachReferencedArtifact(artifact)
@@ -193,6 +221,7 @@ struct RootView: View {
                 leftRefreshTask?.cancel()
                 leftRefreshTask = nil
                 showSettings = false
+                showProjects = false
                 showAccountArtifacts = false
                 showCloudBrowser = false
                 panel = .none
@@ -210,6 +239,7 @@ struct RootView: View {
                 leftRefreshTask = nil
                 panel = .none
                 showCloudBrowser = false
+                showProjects = false
                 showAccountArtifacts = false
                 sideStore.clearAll(config: nil)
                 quotes.removeAll()
@@ -318,6 +348,8 @@ struct RootView: View {
                 try? await Task.sleep(nanoseconds: 320_000_000)
                 guard !Task.isCancelled, panel == .leftHistory else { return }
                 await store.refreshList()
+                guard !Task.isCancelled, panel == .leftHistory else { return }
+                await store.refreshProjects()
                 guard !Task.isCancelled, panel == .leftHistory else { return }
                 await store.refreshAccountArtifacts()
             }

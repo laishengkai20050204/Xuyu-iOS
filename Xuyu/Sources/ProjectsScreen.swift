@@ -1,0 +1,889 @@
+import SwiftUI
+
+// MARK: - 项目列表与详情工作台（黑曜与象牙单色极简风，对齐 Claude Projects）
+
+struct ProjectsScreen: View {
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let onStartChatInProject: (ProjectItem) -> Void
+    let onSelectConversation: (String) -> Void
+
+    @State private var showCreate = false
+    @State private var loading = false
+    @State private var deletingProject: ProjectItem? = nil
+    @State private var errorMsg: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && store.projects.isEmpty {
+                    ProgressView()
+                        .tint(Theme.accent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if store.projects.isEmpty {
+                    VStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill(Theme.surfaceSubtle)
+                                .frame(width: 58, height: 58)
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 24, weight: .light))
+                                .foregroundStyle(Theme.ink)
+                        }
+                        Text("还没有项目")
+                            .font(.system(size: 18, weight: .medium, design: .serif))
+                            .foregroundStyle(Theme.ink)
+                        Text("为长期主题创建项目，统一管理专属指令、参考资料与相关对话。")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                        Button {
+                            Haptics.tap()
+                            showCreate = true
+                        } label: {
+                            Label("新建项目", systemImage: "plus")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(Theme.onAccent)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(Theme.accent, in: Capsule())
+                        }
+                        .buttonStyle(PressableStyle(scale: 0.96))
+                        .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(store.projects) { project in
+                                NavigationLink {
+                                    ProjectDetailView(
+                                        initialProject: project,
+                                        onStartChat: { p in
+                                            onStartChatInProject(p)
+                                            dismiss()
+                                        },
+                                        onSelectConversation: { cid in
+                                            onSelectConversation(cid)
+                                            dismiss()
+                                        }
+                                    )
+                                    .environment(store)
+                                    .environment(settings)
+                                } label: {
+                                    projectCard(project)
+                                }
+                                .buttonStyle(PressableStyle(scale: 0.985))
+                                .contextMenu {
+                                    Button {
+                                        onStartChatInProject(project)
+                                        dismiss()
+                                    } label: {
+                                        Label("在此项目中新建对话", systemImage: "square.and.pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        deletingProject = project
+                                    } label: {
+                                        Label("删除项目", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                    .refreshable {
+                        await reload()
+                    }
+                }
+            }
+            .background(Theme.background.ignoresSafeArea())
+            .navigationTitle("项目")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                        .font(.system(size: 15))
+                        .foregroundStyle(Theme.secondaryInk)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.tap()
+                        showCreate = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                    }
+                    .accessibilityLabel("新建项目")
+                }
+            }
+        }
+        .task { await reload() }
+        .sheet(isPresented: $showCreate) {
+            ProjectEditorSheet(existing: nil) { saved in
+                store.upsertLocalProject(saved)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+        }
+        .alert("删除项目？", isPresented: Binding(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } })) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                guard let target = deletingProject else { return }
+                deletingProject = nil
+                Task { await deleteProject(target) }
+            }
+        } message: {
+            Text("删除「\(deletingProject?.name ?? "")」会同时移除项目资料，但原有对话会被完整保留。")
+        }
+        .alert("操作失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMsg ?? "")
+        }
+    }
+
+    private func projectCard(_ p: ProjectItem) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Theme.surfaceSubtle)
+                    .frame(width: 44, height: 44)
+                Image(systemName: p.safeIcon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(p.name)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if p.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                }
+                if !p.description.isEmpty {
+                    Text(p.description)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(1)
+                }
+                Text("\(p.convCount) 个对话 · \(p.fileCount) 份资料")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.tertiaryInk)
+                    .monospacedDigit()
+            }
+
+            Spacer(minLength: 4)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Theme.tertiaryInk)
+        }
+        .padding(14)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
+    }
+
+    private func reload() async {
+        loading = true
+        defer { loading = false }
+        await store.refreshProjects(force: true)
+    }
+
+    private func deleteProject(_ p: ProjectItem) async {
+        do {
+            try await BackendAPI.deleteProject(id: p.id, config: settings.config)
+            store.removeLocalProject(p.id)
+            Haptics.soft()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 项目详情页（专属指令 + 知识库资料 + 项目对话）
+
+struct ProjectDetailView: View {
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+
+    let initialProject: ProjectItem
+    let onStartChat: (ProjectItem) -> Void
+    let onSelectConversation: (String) -> Void
+
+    @State private var project: ProjectItem
+    @State private var files: [ProjectKnowledgeFile] = []
+    @State private var loading = false
+    @State private var showEditor = false
+    @State private var showAddNote = false
+    @State private var showAssignConv = false
+    @State private var viewingFile: SelectTextPayload? = nil
+    @State private var errorMsg: String? = nil
+
+    init(
+        initialProject: ProjectItem,
+        onStartChat: @escaping (ProjectItem) -> Void,
+        onSelectConversation: @escaping (String) -> Void
+    ) {
+        self.initialProject = initialProject
+        self.onStartChat = onStartChat
+        self.onSelectConversation = onSelectConversation
+        self._project = State(initialValue: initialProject)
+    }
+
+    private var projectConversations: [Conversation] {
+        store.sorted.filter { ($0.projectID ?? "") == project.id }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                headerCard
+                knowledgeSection
+                conversationsSection
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .background(Theme.background.ignoresSafeArea())
+        .navigationTitle(project.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("编辑") {
+                    Haptics.tap()
+                    showEditor = true
+                }
+                .font(.system(size: 14.5, weight: .medium))
+            }
+        }
+        .refreshable {
+            await loadDetail()
+        }
+        .task {
+            await loadDetail()
+        }
+        .sheet(isPresented: $showEditor) {
+            ProjectEditorSheet(existing: project) { updated in
+                project = updated
+                store.upsertLocalProject(updated)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+        }
+        .sheet(isPresented: $showAddNote) {
+            AddProjectNoteSheet(projectID: project.id) { created in
+                files.insert(created, at: 0)
+                project.fileCount = files.count
+                store.upsertLocalProject(project)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+        }
+        .sheet(isPresented: $showAssignConv) {
+            AssignConversationSheet(project: project)
+                .environment(store)
+                .environment(settings)
+                .tint(Theme.accent)
+        }
+        .sheet(item: $viewingFile) { payload in
+            TextSelectionSheet(payload: payload)
+                .tint(Theme.accent)
+        }
+        .alert("操作失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMsg ?? "")
+        }
+    }
+
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(Theme.surfaceSubtle)
+                        .frame(width: 46, height: 46)
+                    Image(systemName: project.safeIcon)
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(project.name)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    if !project.description.isEmpty {
+                        Text(project.description)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.secondaryInk)
+                    } else {
+                        Text("\(projectConversations.count) 个对话 · \(files.count) 份资料")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.tertiaryInk)
+                            .monospacedDigit()
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            if !project.instructions.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("专属指令")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryInk)
+                    Text(project.instructions)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.secondaryInk)
+                        .lineLimit(4)
+                        .lineSpacing(3)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Button {
+                Haptics.tap()
+                onStartChat(project)
+            } label: {
+                Label("在此项目中新建对话", systemImage: "square.and.pencil")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(Theme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+            .buttonStyle(PressableStyle(scale: 0.98))
+        }
+        .padding(16)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
+    }
+
+    private var knowledgeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("项目知识库")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                Spacer()
+                Button {
+                    Haptics.tap()
+                    showAddNote = true
+                } label: {
+                    Label("笔记", systemImage: "square.and.pencil")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.tap()
+                    importTextFile()
+                } label: {
+                    Label("导入", systemImage: "doc.badge.plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            if files.isEmpty {
+                VStack(spacing: 6) {
+                    Text("暂无资料")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text("添加笔记或导入 txt / md / 代码文件，本项目内所有对话都会自动参考。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .padding(.horizontal, 16)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(files.enumerated()), id: \.element.id) { idx, file in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(Theme.hairline)
+                                .frame(height: 0.6)
+                                .padding(.leading, 50)
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                Haptics.tap()
+                                viewingFile = SelectTextPayload(text: file.content)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Theme.surfaceSubtle)
+                                            .frame(width: 30, height: 30)
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(Theme.ink)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(Theme.ink)
+                                            .lineLimit(1)
+                                        Text("\(file.content.count) 字")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Theme.tertiaryInk)
+                                            .monospacedDigit()
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(role: .destructive) {
+                                Haptics.tap()
+                                Task { await deleteFile(file) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                }
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            }
+        }
+    }
+
+    private var conversationsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("项目对话")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                Spacer()
+                Button {
+                    Haptics.tap()
+                    showAssignConv = true
+                } label: {
+                    Label("移入对话", systemImage: "folder.badge.plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            if projectConversations.isEmpty {
+                Text("还没有归入此项目的对话")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.tertiaryInk)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                    }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(projectConversations.enumerated()), id: \.element.id) { idx, c in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(Theme.hairline)
+                                .frame(height: 0.6)
+                                .padding(.leading, 14)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                Haptics.selection()
+                                onSelectConversation(c.id)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(c.title)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(1)
+                                    Text(XuyuDateFormatters.relativeString(for: c.updatedAt))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.tap()
+                                store.moveConversation(c.id, toProject: nil, config: settings.config)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移出项目")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                }
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            }
+        }
+    }
+
+    private func loadDetail() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let detail = try await BackendAPI.getProject(id: project.id, config: settings.config)
+            project = detail.project
+            files = detail.files
+            store.upsertLocalProject(detail.project)
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func deleteFile(_ file: ProjectKnowledgeFile) async {
+        do {
+            try await BackendAPI.deleteProjectFile(projectID: project.id, fileID: file.id, config: settings.config)
+            files.removeAll { $0.id == file.id }
+            project.fileCount = files.count
+            store.upsertLocalProject(project)
+            Haptics.soft()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func importTextFile() {
+        NativeMediaPresenter.shared.presentFilePicker { urls in
+            guard let url = urls.first else { return }
+            Task { @MainActor in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                    errorMsg = "无法读取所选文件。"
+                    return
+                }
+                guard let text = String(data: data.prefix(180_000), encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    errorMsg = "仅支持导入 UTF-8 文本、Markdown 或代码文件。"
+                    return
+                }
+                do {
+                    let created = try await BackendAPI.addProjectFile(
+                        projectID: project.id,
+                        title: url.lastPathComponent,
+                        content: text,
+                        mime: "text/plain",
+                        config: settings.config
+                    )
+                    files.insert(created, at: 0)
+                    project.fileCount = files.count
+                    store.upsertLocalProject(project)
+                    Haptics.success()
+                } catch {
+                    errorMsg = error.localizedDescription
+                }
+            }
+        } onError: { msg in
+            errorMsg = msg
+        }
+    }
+}
+
+// MARK: - 新建/编辑项目弹窗
+
+private struct ProjectEditorSheet: View {
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let existing: ProjectItem?
+    let onSaved: (ProjectItem) -> Void
+
+    private static let icons = [
+        "folder", "sparkles", "chart.line.uptrend.xyaxis", "chevron.left.forwardslash.chevron.right",
+        "book", "briefcase", "hammer", "brain", "globe", "note.text", "flask", "cpu",
+    ]
+
+    @State private var name: String
+    @State private var description: String
+    @State private var instructions: String
+    @State private var icon: String
+    @State private var saving = false
+    @State private var errorMsg: String? = nil
+
+    init(existing: ProjectItem?, onSaved: @escaping (ProjectItem) -> Void) {
+        self.existing = existing
+        self.onSaved = onSaved
+        self._name = State(initialValue: existing?.name ?? "")
+        self._description = State(initialValue: existing?.description ?? "")
+        self._instructions = State(initialValue: existing?.instructions ?? "")
+        self._icon = State(initialValue: existing?.icon ?? "folder")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本信息") {
+                    TextField("项目名称", text: $name)
+                    TextField("一句话简介（可选）", text: $description)
+                }
+
+                Section("图标") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 10) {
+                        ForEach(Self.icons, id: \.self) { sym in
+                            let selected = icon == sym
+                            Button {
+                                Haptics.selection()
+                                icon = sym
+                            } label: {
+                                Image(systemName: sym)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(selected ? Theme.onAccent : Theme.ink)
+                                    .frame(width: 40, height: 40)
+                                    .background(
+                                        selected ? Theme.accent : Theme.surfaceSubtle,
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("专属指令（本项目所有对话自动生效）") {
+                    TextEditor(text: $instructions)
+                        .frame(minHeight: 140)
+                        .font(.system(size: 14.5))
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(existing == nil ? "新建项目" : "编辑项目")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(saving ? "保存中…" : "保存") {
+                        Task { await save() }
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .alert("保存失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMsg ?? "")
+        }
+    }
+
+    private func save() async {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let saved: ProjectItem
+            if let existing {
+                saved = try await BackendAPI.updateProject(
+                    id: existing.id,
+                    name: trimmedName,
+                    description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                    instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
+                    icon: icon,
+                    config: settings.config
+                )
+            } else {
+                saved = try await BackendAPI.createProject(
+                    name: trimmedName,
+                    description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+                    instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
+                    icon: icon,
+                    config: settings.config
+                )
+            }
+            onSaved(saved)
+            Haptics.success()
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 新增项目笔记弹窗
+
+private struct AddProjectNoteSheet: View {
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let projectID: String
+    let onCreated: (ProjectKnowledgeFile) -> Void
+
+    @State private var title = ""
+    @State private var content = ""
+    @State private var saving = false
+    @State private var errorMsg: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("标题") {
+                    TextField("例如：接口规范、风控规则", text: $title)
+                }
+                Section("内容") {
+                    TextEditor(text: $content)
+                        .frame(minHeight: 200)
+                        .font(.system(size: 14.5))
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("添加项目资料")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(saving ? "保存中…" : "添加") {
+                        Task { await save() }
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .disabled(saving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .alert("添加失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMsg ?? "")
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        do {
+            let file = try await BackendAPI.addProjectFile(
+                projectID: projectID,
+                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                content: content,
+                mime: "text/markdown",
+                config: settings.config
+            )
+            onCreated(file)
+            Haptics.success()
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 移入已有对话
+
+private struct AssignConversationSheet: View {
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let project: ProjectItem
+
+    private var candidates: [Conversation] {
+        store.sorted.filter { ($0.projectID ?? "") != project.id }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if candidates.isEmpty {
+                    Text("没有可移入的对话")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .listRowBackground(Theme.surface)
+                } else {
+                    ForEach(candidates) { c in
+                        Button {
+                            Haptics.selection()
+                            store.moveConversation(c.id, toProject: project.id, config: settings.config)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(c.title)
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Text(XuyuDateFormatters.relativeString(for: c.updatedAt))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                            }
+                        }
+                        .listRowBackground(Theme.surface)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("移入已有对话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}

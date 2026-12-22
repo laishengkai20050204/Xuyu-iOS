@@ -853,12 +853,13 @@ struct Conversation: Identifiable, Codable, Equatable {
     var updatedAt: Date = Date()
     var running: Bool = false
     var pinned: Bool = false
+    var projectID: String? = nil
     var preview: String = ""
     var messages: [ChatMessage] = []
     var loaded: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, title, model, updatedAt, running, pinned, preview, messages, loaded
+        case id, title, model, updatedAt, running, pinned, projectID, preview, messages, loaded
     }
 
     init(
@@ -868,6 +869,7 @@ struct Conversation: Identifiable, Codable, Equatable {
         updatedAt: Date = Date(),
         running: Bool = false,
         pinned: Bool = false,
+        projectID: String? = nil,
         preview: String = "",
         messages: [ChatMessage] = [],
         loaded: Bool = false
@@ -878,6 +880,7 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.updatedAt = updatedAt
         self.running = running
         self.pinned = pinned
+        self.projectID = projectID
         self.preview = preview
         self.messages = messages
         self.loaded = loaded
@@ -891,10 +894,62 @@ struct Conversation: Identifiable, Codable, Equatable {
         updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
         running = (try? c.decodeIfPresent(Bool.self, forKey: .running)) ?? false
         pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+        projectID = try? c.decodeIfPresent(String.self, forKey: .projectID)
         preview = (try? c.decodeIfPresent(String.self, forKey: .preview)) ?? ""
         messages = (try? c.decodeIfPresent([ChatMessage].self, forKey: .messages)) ?? []
         loaded = (try? c.decodeIfPresent(Bool.self, forKey: .loaded)) ?? false
     }
+}
+
+// MARK: - 项目（Projects）模型
+
+struct ProjectItem: Identifiable, Codable, Equatable {
+    let id: String
+    var name: String
+    var description: String
+    var instructions: String
+    var icon: String
+    var pinned: Bool
+    var createdAt: Double
+    var updatedAt: Double
+    var convCount: Int
+    var fileCount: Int
+
+    var safeIcon: String {
+        let s = icon.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "folder" : s
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, instructions, icon, pinned
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case convCount = "conv_count"
+        case fileCount = "file_count"
+    }
+}
+
+struct ProjectKnowledgeFile: Identifiable, Codable, Equatable {
+    let id: String
+    let projectID: String
+    var title: String
+    var content: String
+    var mime: String
+    var size: Int
+    var createdAt: Double
+    var updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, content, mime, size
+        case projectID = "project_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ProjectDetailResponse: Decodable {
+    let project: ProjectItem
+    let files: [ProjectKnowledgeFile]
 }
 
 // MARK: - 输入栏待发送的本地上传项

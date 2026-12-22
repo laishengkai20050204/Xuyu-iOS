@@ -11,6 +11,7 @@ struct HistoryDrawer: View {
     let onSelect: (String) -> Void
     var onSelectMessage: ((String, String) -> Void)? = nil
     let onNewChat: () -> Void
+    let onOpenProjects: () -> Void
     let onOpenAccountArtifacts: () -> Void
     let onOpenCloudBrowser: () -> Void
     let onOpenSettings: () -> Void
@@ -103,72 +104,29 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
-            // 常驻工作台入口（完整权限账号展示「我的工件 | 云浏览器」双列等宽极简液态玻璃入口）
+            // 常驻工作台入口（项目 ｜ 我的工件 ｜ 云浏览器，紧凑纵向排版零截断）
             HStack(spacing: 8) {
-                Button {
-                    Haptics.tap()
-                    onOpenAccountArtifacts()
-                } label: {
-                    HStack(spacing: 0) {
-                        Image(systemName: "square.stack.3d.up.fill")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Theme.accent)
-                        Text("我的工件")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(Theme.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .layoutPriority(1)
-                            .padding(.leading, 5)
-                        Spacer(minLength: 4)
-                        if !store.accountArtifacts.isEmpty {
-                            Text("\(store.accountArtifacts.count)")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(Theme.accentSoft, in: Capsule())
-                                .fixedSize()
-                        }
-                        if settings.currentUser?.isFullTools != true {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.tertiaryInk)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .liquidGlassCard(cornerRadius: 15)
-                    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                }
-                .buttonStyle(PressableStyle(scale: 0.98))
+                quickLaunchTile(
+                    icon: "folder",
+                    title: "项目",
+                    badge: store.projects.isEmpty ? nil : "\(store.projects.count)",
+                    action: onOpenProjects
+                )
+
+                quickLaunchTile(
+                    icon: "square.stack.3d.up.fill",
+                    title: "我的工件",
+                    badge: store.accountArtifacts.isEmpty ? nil : "\(store.accountArtifacts.count)",
+                    action: onOpenAccountArtifacts
+                )
 
                 if settings.currentUser?.isFullTools == true {
-                    Button {
-                        Haptics.tap()
-                        onOpenCloudBrowser()
-                    } label: {
-                        HStack(spacing: 0) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Theme.accent)
-                            Text("云浏览器")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .layoutPriority(1)
-                                .padding(.leading, 5)
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity)
-                        .liquidGlassCard(cornerRadius: 15)
-                        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    }
-                    .buttonStyle(PressableStyle(scale: 0.98))
+                    quickLaunchTile(
+                        icon: "globe",
+                        title: "云浏览器",
+                        badge: nil,
+                        action: onOpenCloudBrowser
+                    )
                 }
             }
             .padding(.horizontal, 14)
@@ -425,8 +383,43 @@ struct HistoryDrawer: View {
         return ModelNameFormatter.displayName(for: settings.model, fallbackLabel: settings.label(settings.model))
     }
 
+    private func quickLaunchTile(icon: String, title: String, badge: String?, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            VStack(spacing: 5) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: icon)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 24, height: 20)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(Theme.onAccent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Theme.accent, in: Capsule())
+                            .offset(x: 11, y: -5)
+                    }
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .liquidGlassCard(cornerRadius: 14)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressableStyle(scale: 0.97))
+    }
+
     private func drawerRow(_ c: Conversation) -> some View {
         let selected = c.id == store.currentID
+        let proj = store.project(for: c.projectID)
         return Button {
             Haptics.selection()
             onSelect(c.id)
@@ -443,6 +436,11 @@ struct HistoryDrawer: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if let proj {
+                    Image(systemName: proj.safeIcon)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
                 if c.pinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10))
@@ -452,6 +450,31 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10.5)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                Menu {
+                    if c.projectID != nil {
+                        Button {
+                            store.moveConversation(c.id, toProject: nil, config: settings.config)
+                        } label: {
+                            Label("移出项目", systemImage: "folder.badge.minus")
+                        }
+                        Divider()
+                    }
+                    ForEach(store.projects) { p in
+                        Button {
+                            store.moveConversation(c.id, toProject: p.id, config: settings.config)
+                        } label: {
+                            if c.projectID == p.id {
+                                Label(p.name, systemImage: "checkmark")
+                            } else {
+                                Label(p.name, systemImage: p.safeIcon)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("移入项目", systemImage: "folder")
+                }
+            }
             .background(
                 selected ? Theme.sidebarActive : Theme.sidebar,
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)

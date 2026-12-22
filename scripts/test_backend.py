@@ -437,6 +437,28 @@ def run_tests() -> None:
         st.update_usage_budget({"weekly_limit_usd": 5.0, "enforced": True})
         print("[PASS] modelflare v2 pricing, long-context tier, group override, weekly $5 quota & zero-token cleanup")
 
+        # 17) 项目系统（CRUD、知识库文件、指令注入、对话归属、删除项目保留对话）
+        c_p, p_res = st.create_project({
+            "name": "量化研究",
+            "description": "策略研发与回测",
+            "instructions": "始终用中文给出夏普比率与最大回撤分析",
+            "icon": "chart.line.uptrend.xyaxis",
+        })
+        assert c_p == 201 and p_res["project"]["name"] == "量化研究", (c_p, p_res)
+        pid = p_res["project"]["id"]
+        c_f, f_res = st.add_project_file(pid, {"title": "风控规范.md", "content": "单笔最大亏损不超过 1.5%"})
+        assert c_f == 201 and f_res["file"]["title"] == "风控规范.md", (c_f, f_res)
+        prompt_txt = st.build_project_prompt(pid)
+        assert "量化研究" in prompt_txt and "夏普比率" in prompt_txt and "1.5%" in prompt_txt, prompt_txt
+        st.x("UPDATE conversations SET project_id=? WHERE id='conv_new'", (pid,))
+        detail = st.get_project(pid)
+        assert detail and detail["project"]["conv_count"] == 1 and detail["project"]["file_count"] == 1, detail
+        c_dp, _ = st.delete_project(pid)
+        assert c_dp == 200
+        surviving = st.q1("SELECT id, project_id FROM conversations WHERE id='conv_new'")
+        assert surviving and surviving["project_id"] == "", surviving
+        print("[PASS] projects CRUD, knowledge files, prompt injection & safe delete")
+
         # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
         import asyncio
         st.x("INSERT INTO conversations(id,title,model,created_at,updated_at) VALUES(?,?,?,?,?)",

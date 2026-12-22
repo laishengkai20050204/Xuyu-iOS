@@ -13,6 +13,7 @@ struct ChatScreen: View {
     let isSideChatRunning: Bool
     let openDrawer: () -> Void
     let openSideChat: (String?) -> Void
+    var onOpenRightTab: ((RightPanelTab) -> Void)? = nil
     let openSettings: () -> Void
     let onNewChat: () -> Void
 
@@ -47,8 +48,12 @@ struct ChatScreen: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         if messages.isEmpty {
-                            EmptyState(configured: settings.isConfigured,
-                                       openSettings: openSettings)
+                            EmptyState(
+                                configured: settings.isConfigured,
+                                activeProject: store.activeProject,
+                                onClearProject: { store.activeProjectID = nil },
+                                openSettings: openSettings
+                            )
                                 .frame(maxWidth: .infinity)
                                 .containerRelativeFrame(.vertical, alignment: .center)
                                 .offset(y: -24)
@@ -302,7 +307,11 @@ struct ChatScreen: View {
                                 Haptics.success()
                             } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
                             Button {
-                                showWorkspaceFiles = true
+                                if let onOpenRightTab {
+                                    onOpenRightTab(.files)
+                                } else {
+                                    showWorkspaceFiles = true
+                                }
                             } label: { Label("本对话文件", systemImage: "folder") }
                             if !messages.isEmpty {
                                 ShareLink(
@@ -466,7 +475,7 @@ struct ChatScreen: View {
     }
 }
 
-private struct MarkdownExportDocument: Transferable {
+struct MarkdownExportDocument: Transferable {
     let filename: String
     let content: String
 
@@ -481,6 +490,8 @@ private struct MarkdownExportDocument: Transferable {
 
 struct EmptyState: View {
     let configured: Bool
+    var activeProject: ProjectItem? = nil
+    var onClearProject: (() -> Void)? = nil
     let openSettings: () -> Void
 
     private var greeting: String {
@@ -504,6 +515,35 @@ struct EmptyState: View {
                 .foregroundStyle(Theme.ink)
                 .multilineTextAlignment(.center)
                 .appearIn(delay: 0.05)
+
+            if let proj = activeProject {
+                HStack(spacing: 7) {
+                    Image(systemName: proj.safeIcon)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    Text("项目：\(proj.name)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                    if let onClearProject {
+                        Button {
+                            Haptics.tap()
+                            onClearProject()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Theme.tertiaryInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Theme.surface, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Theme.hairline, lineWidth: 0.8)
+                }
+                .appearIn(delay: 0.08)
+            }
 
             if !configured {
                 Button(action: openSettings) {
