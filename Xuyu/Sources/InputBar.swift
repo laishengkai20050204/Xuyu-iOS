@@ -122,22 +122,21 @@ struct InputBar: View {
             }
 
             // 2. 上排：干净的多行输入区（未聚焦且空闲时，整块输入区支持长按说话 + 端侧逐字上屏）
-            ZStack {
-                TextField(
-                    inputPlaceholder,
-                    text: $text,
-                    axis: .vertical
-                )
-                    .font(.system(size: 16.5))
-                    .foregroundStyle(Theme.ink)
-                    .tint(Theme.accent)
-                    .lineLimit(1...6)
-                    .focused(focused)
-                    .padding(.horizontal, 16)
-                    .padding(.top, hasTopBarChips ? 6 : 13)
-                    .padding(.bottom, 6)
-                    .submitLabel(.return)
-
+            TextField(
+                inputPlaceholder,
+                text: $text,
+                axis: .vertical
+            )
+            .font(.system(size: 16.5))
+            .foregroundStyle(Theme.ink)
+            .tint(Theme.accent)
+            .lineLimit(1...6)
+            .focused(focused)
+            .padding(.horizontal, 16)
+            .padding(.top, hasTopBarChips ? 6 : 13)
+            .padding(.bottom, 6)
+            .submitLabel(.return)
+            .overlay {
                 if (!focused.wrappedValue && !speech.isActive) || isHoldRecording {
                     Color.clear
                         .contentShape(Rectangle())

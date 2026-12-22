@@ -540,23 +540,22 @@ struct SideChatDrawer: View {
                 .padding(.vertical, 8)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ZStack {
-                        TextField(
-                            isHoldRecording
-                                ? (slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消")
-                                : "临时问一句，长按说话…",
-                            text: draftBinding,
-                            axis: .vertical
-                        )
-                            .font(.system(size: 15.5))
-                            .foregroundStyle(Theme.ink)
-                            .tint(Theme.accent)
-                            .lineLimit(1...5)
-                            .focused(inputFocused)
-                            .padding(.horizontal, 14)
-                            .padding(.top, 10)
-                            .padding(.bottom, 4)
-
+                    TextField(
+                        isHoldRecording
+                            ? (slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消")
+                            : "临时问一句，长按说话…",
+                        text: draftBinding,
+                        axis: .vertical
+                    )
+                    .font(.system(size: 15.5))
+                    .foregroundStyle(Theme.ink)
+                    .tint(Theme.accent)
+                    .lineLimit(1...5)
+                    .focused(inputFocused)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                    .overlay {
                         if (!inputFocused.wrappedValue && !speech.isActive) || isHoldRecording {
                             Color.clear
                                 .contentShape(Rectangle())
