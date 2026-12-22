@@ -90,6 +90,7 @@ ROUTES = [
     ("POST", re.compile(r"^/v2/memories$"), "create_memory"),
     ("DELETE", re.compile(r"^/v2/memories$"), "clear_memories"),
     ("PATCH", re.compile(r"^/v2/memories/settings$"), "update_memory_settings"),
+    ("POST", re.compile(r"^/v2/memories/extract$"), "extract_memories"),
     ("PATCH", re.compile(rf"^/v2/memories/{ID_RE}$"), "update_memory"),
     ("DELETE", re.compile(rf"^/v2/memories/{ID_RE}$"), "delete_memory"),
     ("GET", re.compile(r"^/v2/mcp$"), "list_mcp"),
@@ -316,6 +317,20 @@ class Handler(BaseHTTPRequestHandler):
     def r_update_memory_settings(self, query):
         settings = self.store.update_memory_settings(self._body())
         self._send(200, {"settings": settings})
+
+    def r_extract_memories(self, query):
+        from backend.memory_extractor import extract_and_apply
+        body = self._body()
+        conv_id = str(body.get("conv_id") or "").strip()
+        if not conv_id:
+            row = self.store.q1(
+                "SELECT id FROM conversations WHERE COALESCE(ephemeral, 0)=0 ORDER BY updated_at DESC LIMIT 1"
+            )
+            conv_id = row["id"] if row else ""
+        if not conv_id:
+            return self._err(404, "没有可提炼的对话。")
+        res = extract_and_apply(self.store, conv_id, force=bool(body.get("force", True)))
+        self._send(200 if res.get("ok") else 502, res)
 
     def r_list_mcp(self, query):
         self._send(200, {

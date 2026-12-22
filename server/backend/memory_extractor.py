@@ -1,0 +1,385 @@
+"""对话结束后的后台静默长期记忆自动提取（轻量 HTTP 调用，零子进程、零聊天延迟）。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from engines._common import SEARCH_FALLBACK_MODEL, SEARCH_MODEL, upstream_models
+
+from .config import log, strip_hidden
+from .memory_store import MEMORY_CATEGORY_LABELS
+
+_EXTRACT_SYSTEM = """你是「絮语」的后台长期记忆提炼器。
+你的唯一任务是阅读「已有记忆」和「最近对话」，判断用户是否明确透露了值得跨对话长期保留的稳定信息。
+
+只保留以下 4 类（category）：
+- profile：长期个人背景（阶段、职业、城市、常用技术栈、兴趣等）
+- preference：回答风格、语言、格式、沟通习惯等偏好
+- project：长期维护的项目名称、域名、服务器约定、架构习惯等
+- rule：用户要求 AI 以后始终遵守或避免的规则
+
+严格忽略：
+- 一次性提问、临时报错排查、当天日程/闲聊、AI 自己给出的建议
+- 任何密码、API Key、Token、私钥、手机号、身份证号等敏感凭据
+- 已有记忆中已经涵盖、没有新信息的重复内容
+
+要求：
+- 每条 content 必须是简洁客观的第三人称/陈述句（不超过 120 字）
+- 如果新信息是修正/补充某条已有记忆，使用 op="update" 并带上原 memory_id
+- 如果用户明确说“忘掉某条”或旧记忆明显作废，使用 op="delete" 并带上原 memory_id
+- 最多输出 3 条动作；如果没有值得长期记住的新内容，严格返回 {"actions": []}
+
+只输出合法 JSON，不要任何解释、Markdown 代码块或多余文字：
+{"actions":[{"op":"add","category":"preference","content":"...","memory_id":""}]}"""
+
+_inflight_lock = threading.Lock()
+_inflight_keys: set[tuple[str, str]] = set()
+_last_run_at: dict[tuple[str, str], float] = {}
+_COOLDOWN_SEC = 15.0
+_MIN_USER_CHARS = 6
+_MAX_ACTIONS = 3
+_MAX_CTX_CHARS = 4000
+
+
+def _pick_extract_targets() -> list[tuple[str, str]]:
+    """构造轻量快模型优先的回退调用列表：[(protocol, model_id), ...]。"""
+    override = (os.getenv("XUYU_MEMORY_EXTRACT_MODEL") or "").strip()
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(proto: str, model: str):
+        m = (model or "").strip()
+        if not m:
+            return
+        key = (proto, m)
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+
+    if override:
+        low = override.lower()
+        if "gemini" in low:
+            _add("gemini", override)
+        elif "claude" in low:
+            _add("anthropic", override)
+        else:
+            _add("responses", override)
+
+    try:
+        models = upstream_models() or []
+    except Exception:
+        models = []
+
+    # 1) Gemini flash-lite / flash
+    for m in models:
+        ml = m.lower()
+        if "gemini" in ml and "flash-lite" in ml:
+            _add("gemini", m)
+            break
+    for m in models:
+        ml = m.lower()
+        if "gemini" in ml and "flash" in ml:
+            _add("gemini", m)
+            break
+    _add("gemini", SEARCH_FALLBACK_MODEL)
+
+    # 2) Claude haiku
+    for m in models:
+        ml = m.lower()
+        if "claude" in ml and "haiku" in ml:
+            _add("anthropic", m)
+            break
+
+    # 3) OpenAI Responses fallback
+    _add("responses", SEARCH_MODEL)
+    return targets
+
+
+def _call_gemini(base: str, token: str, model: str, user_prompt: str) -> str:
+    payload = {
+        "systemInstruction": {"parts": [{"text": _EXTRACT_SYSTEM}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 600,
+            "responseMimeType": "application/json",
+        },
+    }
+    req = urllib.request.Request(
+        f"{base}/v1beta/models/{model}:generateContent",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "x-goog-api-key": token,
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "xuyu-backend",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    texts: list[str] = []
+    for cand in data.get("candidates") or []:
+        parts = (cand.get("content") or {}).get("parts") or []
+        for p in parts:
+            if isinstance(p, dict) and p.get("text"):
+                texts.append(str(p["text"]))
+    return "\n".join(texts).strip()
+
+
+def _call_anthropic(base: str, token: str, model: str, user_prompt: str) -> str:
+    payload = {
+        "model": model,
+        "max_tokens": 600,
+        "temperature": 0.1,
+        "system": _EXTRACT_SYSTEM,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/messages",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "x-api-key": token,
+            "Authorization": f"Bearer {token}",
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "User-Agent": "xuyu-backend",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    texts: list[str] = []
+    for block in data.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+            texts.append(str(block["text"]))
+    return "\n".join(texts).strip()
+
+
+def _call_responses(base: str, token: str, model: str, user_prompt: str) -> str:
+    payload = {
+        "model": model,
+        "instructions": _EXTRACT_SYSTEM,
+        "input": user_prompt,
+    }
+    req = urllib.request.Request(
+        f"{base}/v1/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "xuyu-backend",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    texts: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("text"):
+                texts.append(str(part["text"]))
+    if not texts and isinstance(data.get("output_text"), str):
+        texts.append(data["output_text"])
+    return "\n".join(texts).strip()
+
+
+def _parse_actions(raw_text: str) -> list[dict[str, Any]]:
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    # 剥离可能出现的 ```json ... ``` 代码块包裹
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", text)
+        if not m:
+            return []
+        try:
+            parsed = json.loads(m.group(0))
+        except Exception:
+            return []
+    if isinstance(parsed, dict):
+        acts = parsed.get("actions")
+        return acts if isinstance(acts, list) else []
+    if isinstance(parsed, list):
+        return parsed
+    return []
+
+
+def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
+    rows = store.q(
+        """SELECT role, content FROM messages
+           WHERE conv_id=? AND role IN ('user', 'assistant') AND COALESCE(TRIM(content), '') != ''
+           ORDER BY ord DESC LIMIT 6""",
+        (conv_id,),
+    )
+    if not rows:
+        return "", False
+    rows.reverse()
+
+    # 若最新一条用户消息太短（如“好”、“谢谢”、“继续”），直接跳过
+    latest_user = next((str(r["content"] or "") for r in reversed(rows) if r["role"] == "user"), "")
+    compact_user = re.sub(r"\s+", "", strip_hidden(latest_user))
+    if len(compact_user) < _MIN_USER_CHARS:
+        return "", False
+
+    conv_lines: list[str] = []
+    used = 0
+    for r in rows:
+        role_label = "用户" if r["role"] == "user" else "助手"
+        txt = strip_hidden(str(r["content"] or "")).strip()
+        if len(txt) > 900:
+            txt = txt[:900] + "…"
+        line = f"{role_label}：{txt}"
+        if used + len(line) > _MAX_CTX_CHARS:
+            break
+        conv_lines.append(line)
+        used += len(line)
+
+    if not conv_lines:
+        return "", False
+
+    existing = store.list_memories(limit=60)
+    if existing:
+        mem_lines = [
+            f"- [{m['id']}] [{MEMORY_CATEGORY_LABELS.get(m['category'], '背景')}] {m['content']}"
+            for m in existing
+        ]
+        mem_block = "\n".join(mem_lines)
+    else:
+        mem_block = "（当前为空）"
+
+    prompt = f"【已有长期记忆】\n{mem_block}\n\n【最近对话】\n" + "\n\n".join(conv_lines)
+    return prompt, True
+
+
+def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False) -> dict[str, Any]:
+    """执行一次记忆提取并应用新增/更新/删除，返回结构化摘要。"""
+    settings = store.get_memory_settings()
+    if not settings["enabled"]:
+        return {"ok": True, "skipped": "disabled", "added": 0, "updated": 0, "deleted": 0}
+    if not force and not settings["auto_save"]:
+        return {"ok": True, "skipped": "auto_save_off", "added": 0, "updated": 0, "deleted": 0}
+
+    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
+    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
+    if not token:
+        return {"ok": False, "skipped": "no_token", "added": 0, "updated": 0, "deleted": 0}
+
+    user_prompt, should_run = _build_extract_prompt(store, conv_id)
+    if not should_run:
+        return {"ok": True, "skipped": "trivial", "added": 0, "updated": 0, "deleted": 0}
+
+    raw_out = ""
+    used_model = ""
+    last_err = ""
+    for proto, model in _pick_extract_targets():
+        try:
+            if proto == "gemini":
+                raw_out = _call_gemini(base, token, model, user_prompt)
+            elif proto == "anthropic":
+                raw_out = _call_anthropic(base, token, model, user_prompt)
+            else:
+                raw_out = _call_responses(base, token, model, user_prompt)
+            if raw_out:
+                used_model = f"{proto}/{model}"
+                break
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8", "ignore")[:180]
+            except Exception:
+                detail = ""
+            last_err = f"{proto}/{model} HTTP {e.code} {detail}"
+        except Exception as e:
+            last_err = f"{proto}/{model} {type(e).__name__}: {e}"
+
+    if not used_model:
+        log(f"[memory-extract] user={store.user_id} conv={conv_id} failed: {last_err}")
+        return {"ok": False, "error": last_err, "added": 0, "updated": 0, "deleted": 0}
+
+    actions = _parse_actions(raw_out)[:_MAX_ACTIONS]
+    added = 0
+    updated = 0
+    deleted = 0
+    details: list[dict[str, Any]] = []
+
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        op = str(act.get("op") or "").strip().lower()
+        cat = str(act.get("category") or "profile").strip()
+        content = str(act.get("content") or "").strip()
+        mem_id = str(act.get("memory_id") or "").strip()
+
+        if op == "delete" and mem_id:
+            code, _ = store.delete_memory(mem_id)
+            if code == 200:
+                deleted += 1
+                details.append({"op": "delete", "id": mem_id})
+        elif op in ("add", "update") and content:
+            target_id = mem_id if op == "update" else ""
+            code, resp = store.create_or_update_memory(
+                content=content,
+                category=cat,
+                memory_id=target_id,
+                source="ai",
+                source_conv_id=conv_id,
+                reject_secrets=True,
+            )
+            if code < 400:
+                m = resp["memory"]
+                if resp.get("updated"):
+                    updated += 1
+                    details.append({"op": "update", "id": m["id"], "content": m["content"]})
+                else:
+                    added += 1
+                    details.append({"op": "add", "id": m["id"], "content": m["content"]})
+
+    if added or updated or deleted:
+        log(
+            f"[memory-extract] user={store.user_id} conv={conv_id} run={run_id or '-'} "
+            f"model={used_model} add={added} update={updated} delete={deleted}"
+        )
+    return {
+        "ok": True,
+        "model": used_model,
+        "added": added,
+        "updated": updated,
+        "deleted": deleted,
+        "actions": details,
+    }
+
+
+def schedule_extraction(store, conv_id: str, run_id: str = "") -> None:
+    """后台守护线程异步执行记忆提炼，带去重锁与短冷却，绝不阻塞主流程。"""
+    if not conv_id:
+        return
+    key = (store.user_id, conv_id)
+    now = time.monotonic()
+    with _inflight_lock:
+        if key in _inflight_keys:
+            return
+        if now - _last_run_at.get(key, 0.0) < _COOLDOWN_SEC:
+            return
+        _inflight_keys.add(key)
+        _last_run_at[key] = now
+
+    def _worker():
+        try:
+            extract_and_apply(store, conv_id, run_id=run_id, force=False)
+        except Exception as e:
+            log(f"[memory-extract] user={store.user_id} conv={conv_id} err={type(e).__name__}: {e}")
+        finally:
+            with _inflight_lock:
+                _inflight_keys.discard(key)
+
+    threading.Thread(target=_worker, daemon=True, name=f"mem-extract-{store.user_id}").start()

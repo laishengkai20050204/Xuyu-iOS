@@ -28,6 +28,7 @@ from .config import (
     strip_hidden,
 )
 from .mcp_store import MCPMixin
+from .memory_extractor import schedule_extraction
 from .memory_store import MemoryMixin
 from .notifications import NotificationsMixin
 from .runtime import LOOP, agent_for, submit_coro
@@ -463,6 +464,7 @@ class UserStore(
     def sync_run(self, run_id: str) -> tuple[AgentSnapshot | None, list[dict]]:
         next_conv_to_start: str | None = None
         bark_payload: tuple | None = None
+        extract_conv_id: str | None = None
         with self.lock:
             meta = self.live_runs.get(run_id)
             if not meta:
@@ -607,10 +609,27 @@ class UserStore(
                     elapsed,
                     bool(run_row.get("is_scheduled")),
                 )
+                if snap.status == "done" and not run_row.get("is_scheduled"):
+                    conv_meta = self.q1(
+                        "SELECT COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?",
+                        (meta["conv_id"],),
+                    )
+                    is_ephem = bool(conv_meta and conv_meta.get("ephemeral"))
+                    wrote_memory = any(
+                        any(k in str(st.get("name") or "").lower() for k in ("save_memory", "delete_memory", "update_memory"))
+                        for st in steps
+                    )
+                    if not is_ephem and not wrote_memory:
+                        extract_conv_id = meta["conv_id"]
 
         if bark_payload is not None:
             try:
                 self._dispatch_bark_for_run(*bark_payload)
+            except Exception:
+                log(traceback.format_exc())
+        if extract_conv_id:
+            try:
+                schedule_extraction(self, extract_conv_id, run_id=run_id)
             except Exception:
                 log(traceback.format_exc())
         if next_conv_to_start:
