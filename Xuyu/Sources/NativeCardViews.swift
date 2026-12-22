@@ -8,7 +8,9 @@ struct NativeCardView: View {
     @Environment(SettingsStore.self) private var settings
 
     var body: some View {
-        if card.type == "form" {
+        if card.type == "sdui" {
+            SDUICardView(card: card)
+        } else if card.type == "form" {
             InteractiveFormCardView(card: card)
         } else {
             standardCardBody

@@ -277,15 +277,21 @@ class RunEngineMixin:
                 if not cid or cid in reg_cards:
                     continue
                 ctype = c.get("type") or "key_value"
-                cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype == "checklist" else "static"))
+                cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype in ("checklist", "sdui") else "static"))
                 cscope = "account" if c.get("scope") == "account" else "session"
                 if cscope == "account" or cmode in ("synced", "prompt"):
+                    spec_payload = (
+                        {"ui": c.get("ui"), "version": 1}
+                        if ctype == "sdui"
+                        else {"fields": c.get("fields") or [], "items": c.get("items") or []}
+                    )
                     existing = self.q1("SELECT * FROM artifacts WHERE id=?", (cid,))
                     if existing and existing.get("scope") == "account":
                         self.db.execute(
-                            "UPDATE artifacts SET kind=?, title=?, spec_json=?, content_rev=COALESCE(content_rev,1)+1, updated_at=? WHERE id=?",
+                            "UPDATE artifacts SET kind=?, title=?, description=?, spec_json=?, content_rev=COALESCE(content_rev,1)+1, updated_at=? WHERE id=?",
                             (ctype, c.get("title") or existing["title"],
-                             json.dumps({"fields": c.get("fields") or [], "items": c.get("items") or []}, ensure_ascii=False),
+                             c.get("description") if c.get("description") is not None else (existing.get("description") or ""),
+                             json.dumps(spec_payload, ensure_ascii=False),
                              time.time(), cid),
                         )
                     else:
@@ -296,10 +302,11 @@ class RunEngineMixin:
                             kind=ctype,
                             mode=cmode,
                             title=c.get("title") or "卡片",
-                            spec={"fields": c.get("fields") or [], "items": c.get("items") or []},
+                            spec=spec_payload,
                             initial_state=c.get("state") or {},
                             submit_label=c.get("submit_label") or "",
                             scope=cscope,
+                            description=str(c.get("description") or ""),
                         )
                 reg_cards.add(cid)
 

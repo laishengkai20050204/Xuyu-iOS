@@ -85,7 +85,7 @@ class ArtifactsMixin:
             frow = self.q1("SELECT * FROM files WHERE id=?", (row["file_id"],))
             if frow:
                 out["file"] = file_dto(frow, row)
-        if row["kind"] in ("metrics", "key_value", "checklist", "form"):
+        if row["kind"] in ("metrics", "key_value", "checklist", "form", "sdui"):
             out["card"] = {
                 "id": row["id"],
                 "type": row["kind"],
@@ -97,6 +97,7 @@ class ArtifactsMixin:
                 "submit_label": (row.get("submit_label") or None),
                 "items": spec.get("items") or [],
                 "fields": spec.get("fields") or None,
+                "ui": spec.get("ui") or None,
                 "state": state,
                 "state_rev": int(row.get("state_rev") or 1),
                 "content_rev": int(row.get("content_rev") or 1),
@@ -260,14 +261,19 @@ class ArtifactsMixin:
                     ctype = c.get("type") or "key_value"
                     if ctype == "form":
                         return 400, {"error": {"message": "一次性提问表单不支持固定为账号工件。"}}
+                    spec_obj = (
+                        {"ui": c.get("ui"), "version": 1}
+                        if ctype == "sdui"
+                        else {"items": c.get("items") or []}
+                    )
                     fresh = self.register_stateful_artifact(
                         aid=aid,
                         conv_id=m["conv_id"],
                         msg_id=m["id"],
                         kind=ctype,
-                        mode="synced" if ctype == "checklist" else "static",
+                        mode="synced" if ctype in ("checklist", "sdui") else "static",
                         title=title[:80] if title else (c.get("title") or "卡片"),
-                        spec={"items": c.get("items") or []},
+                        spec=spec_obj,
                         initial_state=c.get("state") or {},
                         scope="account",
                         icon=icon[:40],
@@ -322,6 +328,10 @@ class ArtifactsMixin:
                 c2["content_rev"] = int(r.get("content_rev") or 1)
                 if r.get("submit_label"):
                     c2["submit_label"] = r["submit_label"]
+                if r.get("kind") == "sdui":
+                    r_spec = _loads_json(r.get("spec_json"), {})
+                    if isinstance(r_spec, dict) and r_spec.get("ui"):
+                        c2["ui"] = r_spec["ui"]
             merged_cards.append(c2)
 
         return merged_arts, merged_cards

@@ -4,7 +4,7 @@
 - 全局共享并发信号量（防止 3.6GB 宿主机上多引擎叠加超发子进程）；
 - 带锁的上游模型缓存与 OpenAI/GPT 默认模型置顶排序；
 - SSRF URL 防护（兼容本机 Mihomo 198.18.0.0/15 Fake-IP 域名解析，同时拦截元数据/回环/私网地址）；
-- 统一系统提示词构造、跨引擎增量历史桥接、以及 emit_artifact / emit_card / ask_user /
+- 统一系统提示词构造、跨引擎增量历史桥接、以及 emit_artifact / emit_ui / ask_user /
   read_artifact_state / MEMORY.md 纯业务构建函数，杜绝三引擎协议漂移。
 """
 from __future__ import annotations
@@ -408,7 +408,7 @@ def build_system_instructions(
         "      * window.xuyu.state：服务器上保存的最新状态对象（页面重开自动恢复并回填表单）；",
         "      * window.xuyu.setState(obj)：自定义状态变更时调用，350ms 防抖静默同步到服务器，下一轮你能直接看到；",
         "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，静默落库并立刻带着最新状态唤醒你继续执行（聊天界面不产生多余气泡）。",
-        f"  - 遇到核心指标或可勾选待办清单时，调用 {tp}emit_card（checklist 的勾选状态会自动实时同步给你）。",
+        f"  - 【优先用原生界面 emit_ui】凡是需要展示指标看板、键值摘要、进度条、趋势曲线/柱状图（原生 Swift Charts）、可勾选待办清单、多 Tab 切换或轻量参数控制面板时，优先直接调用 {tp}emit_ui 输出极简原生 SDUI 卡片（加载零延迟、自动锁死曜石黑白灰主题，状态自动同步）；仅当需要外部 iframe、自定义 Canvas/SVG 绘图或高度自由的独立网页微应用时，再用 {tp}emit_artifact 交付 HTML。",
         f"  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 {tp}ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑；用户点选提交后你会直接收到最新状态并无缝接话，不要向用户复述原始 JSON。",
         "  - 会话工件 vs 账号工件（scope 解耦）：",
         "      * 默认 scope=\"session\"（随本对话存在、删对话即清理），适合临时分析图表、提问表单（ask_user）、一次性报告；",
@@ -525,71 +525,6 @@ def build_emit_artifact_ref(
         else ("已发布到账号工作台（常驻独立保存）" if t_scope == "account" else "已登记会话产物")
     )
     return ref, f"{scope_note}：{ref.title}（{os.path.basename(resolved)}，{fmt_size(size)}）。用户端将直接展示。"
-
-
-def build_card_dict(
-    *,
-    title: str = "摘要",
-    card_type: str = "key_value",
-    items_json: str = "[]",
-    scope: str = "session",
-    artifact_id: str = "",
-) -> tuple[dict | None, str]:
-    """统一构造 emit_card 结构化卡片，确保 checklist 勾选键三引擎 100% 一致。"""
-    ctype = (card_type or "key_value").strip().lower()
-    if ctype not in ("metrics", "key_value", "checklist"):
-        ctype = "key_value"
-    clean_title = (title or "摘要").strip()[:60] or "摘要"
-    c_scope = (scope or "session").strip().lower()
-    target_aid = (artifact_id or "").strip()
-    if c_scope not in ("session", "account"):
-        c_scope = "account" if target_aid else "session"
-    if target_aid:
-        c_scope = "account"
-    try:
-        items = json.loads((items_json or "[]").strip())
-    except Exception as e:
-        return None, f"添加卡片失败：items_json 解析失败（{e}）。"
-    if not isinstance(items, list) or not items:
-        return None, "添加卡片失败：items_json 必须是非空 JSON 数组。"
-
-    norm: list[dict[str, Any]] = []
-    checked_init: dict[str, bool] = {}
-    for it in items[:30]:
-        if not isinstance(it, dict):
-            continue
-        lbl = str(it.get("label") or "")[:80]
-        val = str(it.get("value"))[:120] if it.get("value") is not None else None
-        det = str(it.get("detail"))[:200] if it.get("detail") is not None else None
-        chk = bool(it.get("checked")) if "checked" in it else None
-        norm.append({
-            "label": lbl,
-            "value": val,
-            "detail": det,
-            "tone": str(it.get("tone")).lower() if it.get("tone") is not None else None,
-            "checked": chk,
-        })
-        if ctype == "checklist":
-            item_key = lbl + "|" + (val or "") + "|" + (det or "")
-            checked_init[item_key] = bool(chk)
-
-    if not norm:
-        return None, "添加卡片失败：没有解析到有效条目。"
-
-    mode = "synced" if ctype == "checklist" else "static"
-    card = {
-        "id": target_aid or ("c_" + uuid.uuid4().hex[:10]),
-        "type": ctype,
-        "mode": mode,
-        "scope": c_scope,
-        "status": "open",
-        "title": clean_title,
-        "items": norm,
-        "state": {"checked": checked_init} if ctype == "checklist" else {},
-        "state_rev": 1,
-    }
-    note = "已更新账号工作台卡片" if target_aid else ("已发布到账号工作台卡片" if c_scope == "account" else "已添加卡片")
-    return card, f"{note}「{clean_title}」（id={card['id']}，{len(norm)} 项）。"
 
 
 def _normalize_option_item(raw: Any) -> tuple[str, list[str]]:

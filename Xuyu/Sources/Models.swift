@@ -236,7 +236,7 @@ struct CardItem: Identifiable, Codable, Equatable {
 
 struct ArtifactCard: Identifiable, Codable, Equatable {
     var id: String
-    var type: String           // metrics / key_value / checklist / form
+    var type: String           // sdui / form / metrics / key_value / checklist
     var scope: String?         // session / account
     var mode: String?          // static / synced / prompt
     var status: String?        // open / submitted
@@ -245,12 +245,13 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
     var submitLabel: String?
     var items: [CardItem]
     var fields: [FormField]?
+    var ui: SDUINode?
     var state: [String: JSONValue]?
     var stateRev: Int?
     var contentRev: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id, type, scope, mode, status, title, description, items, fields, state
+        case id, type, scope, mode, status, title, description, items, fields, ui, state
         case submitLabel = "submit_label"
         case stateRev = "state_rev"
         case contentRev = "content_rev"
@@ -266,6 +267,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
          submitLabel: String? = nil,
          items: [CardItem] = [],
          fields: [FormField]? = nil,
+         ui: SDUINode? = nil,
          state: [String: JSONValue]? = nil,
          stateRev: Int? = 1,
          contentRev: Int? = 1) {
@@ -279,6 +281,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         self.submitLabel = submitLabel
         self.items = items
         self.fields = fields
+        self.ui = ui
         self.state = state
         self.stateRev = stateRev
         self.contentRev = contentRev
@@ -296,6 +299,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         submitLabel = try? c.decodeIfPresent(String.self, forKey: .submitLabel)
         items = (try? c.decodeIfPresent([CardItem].self, forKey: .items)) ?? []
         fields = try? c.decodeIfPresent([FormField].self, forKey: .fields)
+        ui = try? c.decodeIfPresent(SDUINode.self, forKey: .ui)
         state = try? c.decodeIfPresent([String: JSONValue].self, forKey: .state)
         stateRev = try? c.decodeIfPresent(Int.self, forKey: .stateRev)
         contentRev = try? c.decodeIfPresent(Int.self, forKey: .contentRev)
@@ -380,6 +384,7 @@ struct AccountArtifact: Identifiable, Codable, Equatable {
         if !icon.isEmpty { return icon }
         if let f = file { return f.iconName }
         switch kind {
+        case "sdui": return "square.grid.2x2"
         case "html": return "sparkles.rectangle.stack"
         case "svg": return "scribble.variable"
         case "checklist": return "checklist"
@@ -391,6 +396,7 @@ struct AccountArtifact: Identifiable, Codable, Equatable {
 
     var kindLabel: String {
         switch kind {
+        case "sdui": return "原生交互卡片"
         case "html": return "交互微应用"
         case "svg": return "矢量图表"
         case "checklist": return "待办清单"

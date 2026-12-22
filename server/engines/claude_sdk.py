@@ -7,7 +7,7 @@
     * full：完整宿主机能力（禁用失效内置 WebSearch，启用 Modelflare web_search + 全套工具）
     * safe：严格禁用 Bash/宿主机读写/宿主机 MCP（cloud-ai）与宿主 settings，仅开放 WebFetch、
             Modelflare web_search、工作区沙盒文件读写（read_workspace_file / write_outbox_file）、
-            产物与表单（emit_artifact / emit_card / ask_user）及用户专属 MEMORY.md；
+            产物与表单（emit_artifact / emit_ui / ask_user）及用户专属 MEMORY.md；
 - 若旧 session_id 找不到（如迁移 cwd 或过期清理），自动降级用外层 history 重建新会话，无感续聊。
 """
 from __future__ import annotations
@@ -52,7 +52,6 @@ from ._common import (
     SEARCH_MODEL,
     WORKDIR,
     build_ask_user_card,
-    build_card_dict,
     build_emit_artifact_ref,
     build_system_instructions,
     fmt_size,
@@ -66,6 +65,7 @@ from ._common import (
     validate_url_target,
     write_memory_text,
 )
+from .sdui import build_sdui_card
 
 SAFE_DISALLOWED_TOOLS = [
     "WebSearch", "AskUserQuestion", "Bash", "BashOutput", "KillShell",
@@ -86,7 +86,7 @@ PRIMARY = {
     "mcp__xuyu__read_workspace_file": "file_path",
     "mcp__xuyu__write_outbox_file": "filename",
     "mcp__xuyu__emit_artifact": "title",
-    "mcp__xuyu__emit_card": "title",
+    "mcp__xuyu__emit_ui": "title",
     "mcp__xuyu__ask_user": "title",
     "mcp__xuyu__read_artifact_state": "artifact_id",
     "mcp__xuyu__update_memory": "summary",
@@ -110,7 +110,7 @@ TOOL_LABELS = {
     "mcp__xuyu__list_tasks": "查看任务",
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
-    "mcp__xuyu__emit_card": "生成卡片",
+    "mcp__xuyu__emit_ui": "生成原生界面",
     "mcp__xuyu__ask_user": "向你提问",
     "mcp__xuyu__read_artifact_state": "读取交互状态",
     "mcp__xuyu__read_memory": "读取记忆",
@@ -706,20 +706,22 @@ class ClaudeSDKAgent(AgentEngine):
             return {"content": [{"type": "text", "text": msg}]}
 
         @tool(
-            "emit_card",
-            "向用户的 iPhone 手机端交付一张原生结构化卡片（用于展示关键指标、键值摘要或可同步勾选的待办清单）。"
-            "card_type 取值：metrics / key_value / checklist；title 为卡片标题；"
-            "items_json 为 JSON 数组字符串，例如 metrics: [{\"label\":\"总支出\",\"value\":\"¥6420\",\"tone\":\"accent\"}]，"
-            "checklist: [{\"label\":\"步骤一\",\"checked\":false,\"detail\":\"说明\"}]（checklist 用户勾选会自动同步到服务器）；"
-            "scope 选填 session（默认）或 account（常驻账号工作台，如长期待办清单）；"
-            "artifact_id 选填，填已有账号卡片 ID 时原地更新内容。",
-            {"card_type": str, "title": str, "items_json": str, "scope": str, "artifact_id": str},
+            "emit_ui",
+            "向用户的 iPhone 手机端渲染一张极简曜石风格的原生声明式 SDUI 交互界面（自动适配深浅色、零延迟、状态实时同步）。"
+            "支持布局：vstack/hstack/grid(columns:2|3)/box(surface:card|subtle|none)/divider；"
+            "展示：text(style:title|headline|body|caption|mono,tone)/metric(label,value,delta,tone)/kv(label,value,tone)/badge(text,tone)/progress(label,value:0..1,detail)/chart(kind:line|bar|area,series:[{x,y}])；"
+            "交互（用 bind 绑定 state 键）：toggle(style:switch|check,label,default)/choice(options:[纯字符串],multi)/slider(min,max,step,unit)/input(placeholder,multiline)；"
+            "动作：button(label,style:primary|secondary|destructive,action:{type:set_state|submit|copy|open_url,...})；"
+            "任意节点支持 when:{eq:[k,v]|neq:[k,v]|truthy:k|falsy:k} 实现纯端侧多 Tab/筛选/折叠。"
+            "ui_json 示例：{\"state\":{\"tab\":\"概览\"},\"root\":{\"type\":\"vstack\",\"children\":[...]}}；"
+            "scope 选填 session（默认）或 account（常驻账号工作台）；artifact_id 选填以原地更新内容并保留状态。",
+            {"title": str, "ui_json": str, "description": str, "scope": str, "artifact_id": str},
         )
-        async def emit_card(args):
-            card, msg = build_card_dict(
-                title=str(args.get("title") or "摘要"),
-                card_type=str(args.get("card_type") or "key_value"),
-                items_json=str(args.get("items_json") or "[]"),
+        async def emit_ui(args):
+            card, msg = build_sdui_card(
+                title=str(args.get("title") or "界面卡片"),
+                ui_json=str(args.get("ui_json") or "{}"),
+                description=str(args.get("description") or ""),
                 scope=str(args.get("scope") or "session"),
                 artifact_id=str(args.get("artifact_id") or ""),
             )
@@ -923,7 +925,7 @@ class ClaudeSDKAgent(AgentEngine):
             list_tasks,
             task_detail,
             emit_artifact,
-            emit_card,
+            emit_ui,
             ask_user,
             read_artifact_state,
             read_memory,

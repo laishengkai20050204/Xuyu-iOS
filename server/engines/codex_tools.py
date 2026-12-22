@@ -6,7 +6,6 @@ from typing import Any
 
 from ._common import (
     build_ask_user_card,
-    build_card_dict,
     build_emit_artifact_ref,
     fetch_url_text,
     read_artifact_state_text,
@@ -14,6 +13,7 @@ from ._common import (
     write_memory_text,
 )
 from .claude_sdk import modelflare_web_search
+from .sdui import build_sdui_card
 
 
 def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tuple[str, bool]:
@@ -117,11 +117,11 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
             engine._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
             return msg, True
 
-        if tool_name == "emit_card":
-            card, msg = build_card_dict(
-                title=str(args.get("title") or "摘要"),
-                card_type=str(args.get("card_type") or "key_value"),
-                items_json=str(args.get("items_json") or "[]"),
+        if tool_name == "emit_ui":
+            card, msg = build_sdui_card(
+                title=str(args.get("title") or "界面卡片"),
+                ui_json=str(args.get("ui_json") or "{}"),
+                description=str(args.get("description") or ""),
                 scope=str(args.get("scope") or "session"),
                 artifact_id=str(args.get("artifact_id") or ""),
             )

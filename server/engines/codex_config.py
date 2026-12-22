@@ -49,7 +49,7 @@ CODEX_TOOL_LABELS = {
     "list_tasks": "查看任务",
     "task_detail": "任务详情",
     "emit_artifact": "生成产物",
-    "emit_card": "生成卡片",
+    "emit_ui": "生成原生界面",
     "ask_user": "向你提问",
     "read_artifact_state": "读取交互状态",
     "read_memory": "读取记忆",
@@ -81,7 +81,7 @@ CODEX_PRIMARY_ARG = {
     "read_conversation": "conversation",
     "task_detail": "conversation",
     "emit_artifact": "title",
-    "emit_card": "title",
+    "emit_ui": "title",
     "ask_user": "title",
     "read_artifact_state": "artifact_id",
     "update_memory": "summary",
@@ -400,21 +400,29 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
         },
         {
             "type": "function",
-            "name": "emit_card",
+            "name": "emit_ui",
             "description": (
-                "向用户端交付一张原生结构化卡片（metrics 指标网格 / key_value 键值摘要 / checklist 可勾选同步待办清单）。"
-                "checklist 的勾选状态会自动实时同步到服务器。"
+                "向用户端渲染一张极简曜石风格的原生声明式 SDUI 交互界面（自动适配深浅色、零 WebView 延迟、状态实时同步）。"
+                "支持布局：vstack/hstack/grid(columns:2|3)/box(surface:card|subtle|none)/divider；"
+                "展示：text(style:title|headline|body|caption|mono,tone)/metric(label,value,delta,tone)/kv(label,value,tone)/badge(text,tone)/progress(label,value:0..1,detail)/chart(kind:line|bar|area,series:[{x,y}])；"
+                "交互（均用 bind 绑定 state 键）：toggle(style:switch|check,label,default)/choice(options:[纯字符串],multi)/slider(min,max,step,unit)/input(placeholder,multiline)；"
+                "动作：button(label,style:primary|secondary|destructive,action:{type:set_state|submit|copy|open_url,...})；"
+                "任意节点支持 when:{eq:[k,v]|neq:[k,v]|truthy:k|falsy:k} 实现纯端侧多 Tab/筛选/折叠切换。"
+                "语义 tone 仅用 primary/secondary/muted/accent/success/warning/danger，禁止写色值。"
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "卡片标题"},
-                    "card_type": {"type": "string", "description": "metrics / key_value / checklist"},
-                    "items_json": {"type": "string", "description": "JSON 数组字符串"},
-                    "scope": {"type": "string", "description": "session（默认）或 account"},
-                    "artifact_id": {"type": "string", "description": "可选：填已有账号卡片 ID 以原地更新内容"},
+                    "ui_json": {
+                        "type": "string",
+                        "description": "JSON 字符串：{\"state\":{...},\"root\":{\"type\":\"vstack\",\"children\":[...]}}",
+                    },
+                    "description": {"type": "string", "description": "可选：卡片副标题说明"},
+                    "scope": {"type": "string", "description": "session（默认）或 account（保存到我的工件）"},
+                    "artifact_id": {"type": "string", "description": "可选：填已有账号 SDUI 工件 ID 以原地刷新界面并保留状态"},
                 },
-                "required": ["title", "items_json"],
+                "required": ["title", "ui_json"],
             },
         },
         {

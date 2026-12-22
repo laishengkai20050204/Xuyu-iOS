@@ -650,6 +650,98 @@ def run_tests() -> None:
             store_mod.submit_coro = orig_submit_coro
         print("[PASS] ask_user dict-options normalization, create_artifact_resume & schedule/artifact budget guards")
 
+        # 19) SDUI (emit_ui) 校验/归一化、深度与节点数护栏、URL 安全拦截、持久化与原地升级
+        from engines.sdui import build_sdui_card
+
+        sdui_card, sdui_msg = build_sdui_card(
+            title="策略看板",
+            description="极简曜石原生界面",
+            scope="account",
+            ui_json=json.dumps({
+                "state": {"tab": "概览"},
+                "root": {
+                    "type": "column",
+                    "spacing": "md",
+                    "children": [
+                        {
+                            "type": "segmented",
+                            "bind": "tab",
+                            "options": [{"label": "概览", "value": "overview"}, "明细"],
+                        },
+                        {
+                            "type": "grid",
+                            "columns": 2,
+                            "when": {"eq": ["tab", "概览"]},
+                            "children": [
+                                {"type": "kpi", "label": "胜率", "value": "64.2%", "delta": "+3.1%", "tone": "positive"},
+                                {"type": "metric", "label": "回撤", "value": "-1.8%", "tone": "secondary"},
+                            ],
+                        },
+                        {
+                            "type": "chart",
+                            "kind": "area",
+                            "when": {"eq": ["tab", "概览"]},
+                            "series": [{"x": "Mon", "y": 1.2}, {"x": "Tue", "y": 2.4}],
+                        },
+                        {
+                            "type": "checkbox",
+                            "bind": "strict",
+                            "label": "启用严格风控",
+                            "default": True,
+                            "when": {"eq": ["tab", "明细"]},
+                        },
+                        {
+                            "type": "button",
+                            "label": "刷新数据",
+                            "style": "primary",
+                            "action": {"type": "submit", "summary": "刷新看板"},
+                        },
+                        {
+                            "type": "button",
+                            "label": "非法链接",
+                            "action": {"type": "open_url", "url": "javascript:alert(1)"},
+                        },
+                    ],
+                },
+            }, ensure_ascii=False),
+        )
+        assert sdui_card is not None and sdui_card["type"] == "sdui" and sdui_card["mode"] == "synced", (sdui_card, sdui_msg)
+        root_n = sdui_card["ui"]
+        assert root_n["type"] == "vstack"
+        assert root_n["children"][0]["type"] == "choice" and root_n["children"][0]["options"] == ["概览", "明细"]
+        assert root_n["children"][1]["children"][0]["type"] == "metric" and root_n["children"][1]["children"][0]["tone"] == "success"
+        assert root_n["children"][2]["type"] == "chart" and len(root_n["children"][2]["series"]) == 2
+        assert root_n["children"][3]["type"] == "toggle" and root_n["children"][3]["style"] == "check"
+        assert sdui_card["state"]["strict"] is True
+        # javascript: URL 按钮应被安全拦截过滤
+        assert len(root_n["children"]) == 5, root_n["children"]
+
+        # 深度超限护栏（>6 层拒绝）
+        deep = {"type": "text", "text": "leaf"}
+        for _ in range(7):
+            deep = {"type": "vstack", "children": [deep]}
+        bad_card, bad_msg = build_sdui_card(title="太深", ui_json=json.dumps(deep))
+        assert bad_card is None and "嵌套深度" in bad_msg, (bad_card, bad_msg)
+
+        # 持久化注册 + artifact_dto 返回 ui 字段 + 原地升级保留 state
+        st.register_stateful_artifact(
+            aid=sdui_card["id"],
+            conv_id="conv_new",
+            msg_id="msg_sdui_1",
+            kind="sdui",
+            mode="synced",
+            title=sdui_card["title"],
+            spec={"ui": sdui_card["ui"], "version": 1},
+            initial_state=sdui_card["state"],
+            scope="account",
+            description=sdui_card["description"] or "",
+        )
+        acc_sdui = st.get_account_artifact(sdui_card["id"])
+        assert acc_sdui and acc_sdui["kind"] == "sdui" and acc_sdui["card"]["ui"]["type"] == "vstack", acc_sdui
+        merged_a, merged_c = st.merge_artifact_states("msg_sdui_1", [], [dict(sdui_card, ui=None)])
+        assert merged_c[0]["ui"]["type"] == "vstack", merged_c
+        print("[PASS] emit_ui (SDUI) validator, security guardrails & artifact persistence")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")
