@@ -751,7 +751,7 @@ private struct TraceChainView: View {
                         }
 
                     case .steps(_, let list):
-                        VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(list.enumerated()), id: \.element.id) { idx, step in
                                 if idx > 0 {
                                     Rectangle()
@@ -763,6 +763,7 @@ private struct TraceChainView: View {
                             }
                         }
                         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(Theme.hairline, lineWidth: 0.6)
@@ -867,13 +868,17 @@ struct StepRow: View {
         !step.input.isEmpty && step.input != step.detail
     }
 
+    private var hasLongDetail: Bool {
+        step.detail.count > 36 || step.detail.contains("\n")
+    }
+
     private var hasResultDetail: Bool {
         guard let r = step.result else { return false }
         return !r.isEmpty
     }
 
     private var hasExpandableDetail: Bool {
-        hasInputDetail || hasResultDetail
+        hasInputDetail || hasResultDetail || hasLongDetail
     }
 
     var body: some View {
@@ -883,7 +888,7 @@ struct StepRow: View {
                 Haptics.selection()
                 withAnimation(.snappy(duration: 0.22)) { open.toggle() }
             } label: {
-                HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(step.failed ? Theme.destructive.opacity(0.12) : Theme.surfaceSubtle)
@@ -892,6 +897,7 @@ struct StepRow: View {
                             .foregroundStyle(step.failed ? Theme.destructive : (step.running ? Theme.accent : Theme.ink.opacity(0.8)))
                     }
                     .frame(width: 28, height: 28)
+                    .padding(.top, 1)
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -912,7 +918,7 @@ struct StepRow: View {
                             Text(step.detail)
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(Theme.secondaryInk)
-                                .lineLimit(open ? nil : 1)
+                                .lineLimit(open ? 3 : 1)
                                 .truncationMode(.middle)
                         }
                     }
@@ -939,6 +945,7 @@ struct StepRow: View {
                                 .rotationEffect(.degrees(open ? 180 : 0))
                         }
                     }
+                    .padding(.top, 6)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -950,6 +957,8 @@ struct StepRow: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if hasInputDetail {
                         StepCodeSection(title: "输入", content: step.input, tint: Theme.secondaryInk)
+                    } else if hasLongDetail {
+                        StepCodeSection(title: "参数", content: step.detail, tint: Theme.secondaryInk)
                     }
                     if let r = step.result, !r.isEmpty {
                         StepCodeSection(
@@ -959,12 +968,12 @@ struct StepRow: View {
                         )
                     }
                 }
-                .padding(.leading, 50)
-                .padding(.trailing, 12)
+                .padding(.horizontal, 12)
                 .padding(.bottom, 12)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.opacity)
             }
         }
+        .clipped()
     }
 }
 
@@ -977,6 +986,10 @@ private struct StepCodeSection: View {
 
     private var displayContent: String {
         content.count > 2_000 ? String(content.prefix(2_000)) + "\n…" : content
+    }
+
+    private var isScrollable: Bool {
+        displayContent.count > 420 || displayContent.components(separatedBy: "\n").count > 10
     }
 
     var body: some View {
@@ -1005,18 +1018,33 @@ private struct StepCodeSection: View {
                 .accessibilityLabel("复制\(title)")
             }
 
-            Text(displayContent)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(tint)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Theme.hairline, lineWidth: 0.5)
+            Group {
+                if isScrollable {
+                    ScrollView(.vertical) {
+                        codeText
+                    }
+                    .frame(maxHeight: 220)
+                } else {
+                    codeText
                 }
+            }
+            .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.5)
+            }
         }
+    }
+
+    private var codeText: some View {
+        Text(displayContent)
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(tint)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
     }
 }
 
