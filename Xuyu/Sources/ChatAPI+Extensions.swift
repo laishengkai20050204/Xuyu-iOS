@@ -734,7 +734,7 @@ extension BackendAPI {
         if let enforced { payload["enforced"] = enforced }
         if let modelflareGroup { payload["modelflare_group"] = modelflareGroup }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        return try await call("PATCH", "/usage/budget", body: body, config: config, as: UsageSummaryResponse.self)
+        return try await call("PATCH", "/usage/budget", config: config, body: body, as: UsageSummaryResponse.self)
     }
 }
 
