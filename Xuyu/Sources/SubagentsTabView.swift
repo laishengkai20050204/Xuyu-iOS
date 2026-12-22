@@ -25,7 +25,7 @@ struct SubagentRecord: Identifiable, Equatable {
 
     static func hasRunning(in messages: [ChatMessage]) -> Bool {
         messages.contains { m in
-            guard m.role == .assistant else { return false }
+            guard m.role == .assistant && m.isActive else { return false }
             return m.trace.contains { t in
                 t.kind == "step" && (t.running ?? false) && isSubagentName(t.name)
             }
@@ -75,7 +75,7 @@ struct SubagentRecord: Identifiable, Equatable {
                     model: parsed.model,
                     prompt: parsed.prompt,
                     result: step.result,
-                    running: step.running,
+                    running: reply.isActive && step.running,
                     failed: step.failed,
                     children: childMap[step.id] ?? []
                 ))

@@ -1,33 +1,18 @@
 import SwiftUI
 
 struct RootView: View {
-    private enum SidePanel: Equatable {
-        case none
-        case leftHistory
-        case rightSide
-    }
-
-    private enum DrawerDragAxis {
-        case undecided
-        case horizontal
-        case vertical
-    }
-
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var sideStore = SideChatStore()
-    @State private var panel: SidePanel = .none
+    @State private var panel: RootSidePanel = .none
     @State private var rightPanelTab: RightPanelTab = .chat
     @State private var jumpToMessageID: String? = nil
     @State private var showSettings = false
     @State private var showAccountArtifacts = false
     @State private var showCloudBrowser = false
-    @State private var dragTranslation: CGFloat = 0
-    @State private var dragAxis: DrawerDragAxis = .undecided
-    @State private var dragStartXOffset: CGFloat = 0
-    @State private var crossedThreshold = false
+    @State private var leftRefreshTask: Task<Void, Never>? = nil
     @State private var drafts: [String: String] = [:]
     @State private var quotes: [String: String] = [:]
     @FocusState private var inputFocused: Bool
@@ -80,30 +65,15 @@ struct RootView: View {
     }
 
     private var mainWorkspace: some View {
-        GeometryReader { geo in
-            let leftWidth = min(geo.size.width * 0.82, 316)
-            let rightWidth = min(geo.size.width * 0.88, 360)
-            let baseOffset: CGFloat = {
-                switch panel {
-                case .none: return 0
-                case .leftHistory: return leftWidth
-                case .rightSide: return -rightWidth
-                }
-            }()
-            let rawOffset = baseOffset + dragTranslation
-            let clampedOffset: CGFloat = {
-                switch panel {
-                case .leftHistory: return min(max(rawOffset, 0), leftWidth)
-                case .rightSide: return min(max(rawOffset, -rightWidth), 0)
-                case .none: return min(max(rawOffset, -rightWidth), leftWidth)
-                }
-            }()
-            let leftProgress = leftWidth > 0 ? max(0, clampedOffset) / leftWidth : 0
-            let rightProgress = rightWidth > 0 ? max(0, -clampedOffset) / rightWidth : 0
-            let anyProgress = max(leftProgress, rightProgress)
-
-            ZStack(alignment: .leading) {
-                // 左侧滑出历史抽屉（与主对话画布 1:1 联滑）
+        DrawerStageView(
+            panel: $panel,
+            onPanelCommitted: { target in
+                handlePanelCommitted(target)
+            },
+            onBeginDrag: {
+                dismissFocusedInputsForDrag()
+            },
+            left: {
                 HistoryDrawer(
                     isOpen: panel == .leftHistory,
                     onSelect: { id in
@@ -135,12 +105,22 @@ struct RootView: View {
                         showSettings = true
                     }
                 )
-                .frame(width: leftWidth)
-                .offset(x: clampedOffset - leftWidth)
-                .allowsHitTesting(leftProgress > 0.01)
-                .opacity(leftProgress > 0.001 ? 1 : 0)
-
-                // 右侧滑出临时对话 / 本对话目录抽屉（与主对话画布对称 1:1 联滑）
+            },
+            center: {
+                ChatScreen(
+                    draft: activeDraft,
+                    quotedText: activeQuote,
+                    jumpTargetID: $jumpToMessageID,
+                    inputFocused: $inputFocused,
+                    hasSideChatActivity: sideStore.hasActivity(for: activeDraftKey),
+                    isSideChatRunning: sideStore.isBusy(for: activeDraftKey) || hasRunningSubagent,
+                    openDrawer: { setPanel(.leftHistory) },
+                    openSideChat: { snippet in openSideChat(with: snippet) },
+                    openSettings: { openSettingsSheet() },
+                    onNewChat: { startFreshChat() }
+                )
+            },
+            right: {
                 SideChatDrawer(
                     sideStore: sideStore,
                     sessionKey: activeDraftKey,
@@ -165,64 +145,13 @@ struct RootView: View {
                         }
                     }
                 )
-                .frame(width: rightWidth)
-                .offset(x: geo.size.width + clampedOffset)
-                .allowsHitTesting(rightProgress > 0.01)
-                .opacity(rightProgress > 0.001 ? 1 : 0)
-
-                // 主对话界面：左右滑动时整个会话栏 1:1 跟着联滑
-                ChatScreen(
-                    draft: activeDraft,
-                    quotedText: activeQuote,
-                    jumpTargetID: $jumpToMessageID,
-                    inputFocused: $inputFocused,
-                    hasSideChatActivity: sideStore.hasActivity(for: activeDraftKey),
-                    isSideChatRunning: sideStore.isBusy(for: activeDraftKey) || hasRunningSubagent,
-                    openDrawer: { setPanel(.leftHistory) },
-                    openSideChat: { snippet in openSideChat(with: snippet) },
-                    openSettings: { openSettingsSheet() },
-                    onNewChat: { startFreshChat() }
-                )
-                .offset(x: clampedOffset)
-                .allowsHitTesting(panel == .none)
-
-                // 轻量化方向渐变边缘阴影（避免对整个 NavigationStack + 液态玻璃逐帧离屏渲染 shadow）
-                LinearGradient(
-                    colors: [.clear, Color.black.opacity(0.12 * leftProgress)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 18)
-                .ignoresSafeArea()
-                .offset(x: clampedOffset - 18)
-                .allowsHitTesting(false)
-
-                LinearGradient(
-                    colors: [Color.black.opacity(0.12 * rightProgress), .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 18)
-                .ignoresSafeArea()
-                .offset(x: geo.size.width + clampedOffset)
-                .allowsHitTesting(false)
-
-                // 常驻轻暗遮罩（不随进度增删视图，拖拽过程零掉帧）
-                Color.black
-                    .opacity(0.24 * anyProgress)
-                    .ignoresSafeArea()
-                    .offset(x: clampedOffset)
-                    .allowsHitTesting(anyProgress > 0.01)
-                    .onTapGesture { setPanel(.none) }
             }
-            .simultaneousGesture(
-                drawerGesture(
-                    leftWidth: leftWidth,
-                    rightWidth: rightWidth,
-                    screenWidth: geo.size.width,
-                    screenHeight: geo.size.height
-                )
-            )
+        )
+        .onChange(of: panel) { _, newPanel in
+            sideStore.setRightDrawerOpen(newPanel == .rightSide, activeKey: activeDraftKey)
+        }
+        .onChange(of: activeDraftKey) { _, newKey in
+            sideStore.setRightDrawerOpen(panel == .rightSide, activeKey: newKey)
         }
         .sheet(isPresented: $showSettings) {
             SettingsScreen()
@@ -261,6 +190,8 @@ struct RootView: View {
                 _ = try? await settings.refreshModels()
                 store.connect(settings.config)
             } catch APIError.http(401, _) {
+                leftRefreshTask?.cancel()
+                leftRefreshTask = nil
                 showSettings = false
                 showAccountArtifacts = false
                 showCloudBrowser = false
@@ -275,6 +206,8 @@ struct RootView: View {
         }
         .onChange(of: settings.isSignedIn) { _, signedIn in
             if !signedIn {
+                leftRefreshTask?.cancel()
+                leftRefreshTask = nil
                 panel = .none
                 showCloudBrowser = false
                 showAccountArtifacts = false
@@ -362,26 +295,38 @@ struct RootView: View {
         }
     }
 
-    private func setPanel(_ target: SidePanel) {
+    private func setPanel(_ target: RootSidePanel, duration: TimeInterval = 0.28) {
+        handlePanelCommitted(target)
+        withAnimation(.spring(duration: duration, bounce: 0.0)) {
+            panel = target
+        }
+    }
+
+    private func handlePanelCommitted(_ target: RootSidePanel) {
         if target != .none {
             inputFocused = false
         }
         if target != .rightSide {
             sideInputFocused = false
         }
+        sideStore.setRightDrawerOpen(target == .rightSide, activeKey: activeDraftKey)
+        leftRefreshTask?.cancel()
+        leftRefreshTask = nil
         if target == .leftHistory {
-            Task {
+            // 等待 280ms 展开弹簧结束后再刷新，避免动画期间触发列表重排掉帧
+            leftRefreshTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 320_000_000)
+                guard !Task.isCancelled, panel == .leftHistory else { return }
                 await store.refreshList()
+                guard !Task.isCancelled, panel == .leftHistory else { return }
                 await store.refreshAccountArtifacts()
             }
         }
-        dragAxis = .undecided
-        dragStartXOffset = 0
-        crossedThreshold = false
-        withAnimation(.spring(duration: 0.28, bounce: 0.0)) {
-            panel = target
-            dragTranslation = 0
-        }
+    }
+
+    private func dismissFocusedInputsForDrag() {
+        if inputFocused { inputFocused = false }
+        if panel == .rightSide && sideInputFocused { sideInputFocused = false }
     }
 
     private func openSideChat(with snippet: String?) {
@@ -413,114 +358,6 @@ struct RootView: View {
             quotes.removeValue(forKey: "__new__")
             sideStore.clear(for: "__new__", config: settings.config)
         }
-    }
-
-    private func drawerGesture(
-        leftWidth: CGFloat,
-        rightWidth: CGFloat,
-        screenWidth: CGFloat,
-        screenHeight: CGFloat
-    ) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .onChanged { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-
-                if dragAxis == .undecided {
-                    guard abs(dx) >= 6 || abs(dy) >= 6 else { return }
-                    let isHorizontal = abs(dx) > abs(dy) * 1.25
-                    let isValidDirection: Bool = {
-                        switch panel {
-                        case .none:
-                            guard value.startLocation.y < screenHeight - 115 else { return false }
-                            if value.startLocation.x < 48, dx > 0 { return true }
-                            if value.startLocation.x > screenWidth - 48, dx < 0 { return true }
-                            return false
-                        case .leftHistory:
-                            return dx < 0 && value.startLocation.x >= leftWidth - 28
-                        case .rightSide:
-                            let peekRight = screenWidth - rightWidth + 28
-                            return dx > 0 && value.startLocation.x <= peekRight
-                        }
-                    }()
-
-                    if isHorizontal && isValidDirection {
-                        dragAxis = .horizontal
-                        dragStartXOffset = dx
-                        if inputFocused { inputFocused = false }
-                        if panel == .rightSide && sideInputFocused { sideInputFocused = false }
-                    } else {
-                        dragAxis = .vertical
-                        return
-                    }
-                }
-
-                guard dragAxis == .horizontal else { return }
-                let effectiveDX = dx - dragStartXOffset
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    dragTranslation = effectiveDX
-                }
-
-                switch panel {
-                case .none:
-                    if value.startLocation.x < 48, effectiveDX > leftWidth * 0.26 && !crossedThreshold {
-                        crossedThreshold = true
-                        Haptics.selection()
-                    } else if value.startLocation.x > screenWidth - 48, -effectiveDX > rightWidth * 0.24 && !crossedThreshold {
-                        crossedThreshold = true
-                        Haptics.selection()
-                    }
-                case .leftHistory:
-                    if effectiveDX < -leftWidth * 0.24 && !crossedThreshold {
-                        crossedThreshold = true
-                        Haptics.selection()
-                    }
-                case .rightSide:
-                    if effectiveDX > rightWidth * 0.24 && !crossedThreshold {
-                        crossedThreshold = true
-                        Haptics.selection()
-                    }
-                }
-            }
-            .onEnded { value in
-                let wasHorizontal = (dragAxis == .horizontal)
-                let effectiveDX = value.translation.width - dragStartXOffset
-                let predicted = value.predictedEndTranslation.width - dragStartXOffset
-                dragAxis = .undecided
-                dragStartXOffset = 0
-                guard wasHorizontal else { return }
-
-                switch panel {
-                case .none:
-                    let inVerticalZone = value.startLocation.y < screenHeight - 115
-                    if inVerticalZone && value.startLocation.x < 48 && (effectiveDX > leftWidth * 0.26 || predicted > 220) {
-                        setPanel(.leftHistory)
-                    } else if inVerticalZone && value.startLocation.x > screenWidth - 48 && (effectiveDX < -rightWidth * 0.24 || predicted < -220) {
-                        setPanel(.rightSide)
-                    } else {
-                        setPanel(.none)
-                    }
-
-                case .leftHistory:
-                    let onChatPeek = value.startLocation.x >= leftWidth - 28
-                    if onChatPeek && (effectiveDX < -leftWidth * 0.24 || predicted < -220) {
-                        setPanel(.none)
-                    } else {
-                        setPanel(.leftHistory)
-                    }
-
-                case .rightSide:
-                    let peekRight = screenWidth - rightWidth + 28
-                    let onChatPeek = value.startLocation.x <= peekRight
-                    if onChatPeek && (effectiveDX > rightWidth * 0.24 || predicted > 220) {
-                        setPanel(.none)
-                    } else {
-                        setPanel(.rightSide)
-                    }
-                }
-            }
     }
 
     private func runDemo() async {

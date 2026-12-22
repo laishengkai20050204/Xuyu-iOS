@@ -33,6 +33,7 @@ struct SideChatSession: Equatable {
     var messages: [ChatMessage] = []
     var draft: String = ""
     var quotedText: String? = nil
+    var hasUnread: Bool = false
     var stopping: Set<String> = []
 
     var activeReply: ChatMessage? {
@@ -54,6 +55,7 @@ struct SideChatSession: Equatable {
 final class SideChatStore {
     private var sessions: [String: SideChatSession] = [:]
     private(set) var updatePulse: Int = 0
+    @ObservationIgnored private var activeViewedKey: String? = nil
     @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
 
     func ephemeralConvID(for key: String) -> String {
@@ -78,9 +80,15 @@ final class SideChatStore {
     }
 
     func hasActivity(for key: String) -> Bool {
-        guard let s = sessions[key] else { return false }
-        let q = (s.quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return !s.messages.isEmpty || s.isBusy || !q.isEmpty
+        sessions[key]?.hasUnread ?? false
+    }
+
+    func setRightDrawerOpen(_ isOpen: Bool, activeKey: String) {
+        activeViewedKey = isOpen ? activeKey : nil
+        if isOpen, var s = sessions[activeKey], s.hasUnread {
+            s.hasUnread = false
+            sessions[activeKey] = s
+        }
     }
 
     func draftBinding(for key: String) -> Binding<String> {
@@ -170,6 +178,7 @@ final class SideChatStore {
 
         s.draft = ""
         s.quotedText = nil
+        s.hasUnread = false
         s.messages.append(localUser)
         s.messages.append(localAsst)
         sessions[key] = s
@@ -213,6 +222,9 @@ final class SideChatStore {
                 if let ai = cur.messages.firstIndex(where: { $0.clientID == asstTempID }) {
                     cur.messages[ai].status = "error"
                     cur.messages[ai].errorText = error.localizedDescription
+                }
+                if self.activeViewedKey != key {
+                    cur.hasUnread = true
                 }
                 self.sessions[key] = cur
                 self.updatePulse &+= 1
@@ -307,6 +319,9 @@ final class SideChatStore {
                             cur.stopping.remove(oldID)
                             if let newID = finalMsg?.id { cur.stopping.remove(newID) }
                         }
+                        if self.activeViewedKey != key {
+                            cur.hasUnread = true
+                        }
                         self.sessions[key] = cur
                         self.updatePulse &+= 1
                         if self.pollers[key]?.token == token {
@@ -323,6 +338,9 @@ final class SideChatStore {
                            let idx = cur.messages.firstIndex(where: { $0.clientID == asstClientID }) {
                             cur.messages[idx].status = "error"
                             cur.messages[idx].errorText = error.localizedDescription
+                            if self.activeViewedKey != key {
+                                cur.hasUnread = true
+                            }
                             self.sessions[key] = cur
                             self.updatePulse &+= 1
                         }
