@@ -28,7 +28,7 @@ from .config import (
     strip_hidden,
 )
 from .mcp_store import MCPMixin
-from .memory_extractor import schedule_extraction
+from .memory_extractor import schedule_extraction, schedule_title_generation
 from .memory_store import MemoryMixin
 from .notifications import NotificationsMixin
 from .runtime import LOOP, agent_for, submit_coro
@@ -149,6 +149,7 @@ class UserStore(
             ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
             ("parent_conv_id", "TEXT NOT NULL DEFAULT ''"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
         ):
             if col not in conv_cols:
                 self.db.execute(f"ALTER TABLE conversations ADD COLUMN {col} {typ}")
@@ -472,6 +473,7 @@ class UserStore(
         next_conv_to_start: str | None = None
         bark_payload: tuple | None = None
         extract_conv_id: str | None = None
+        title_payload: tuple[str, str, str] | None = None
         with self.lock:
             meta = self.live_runs.get(run_id)
             if not meta:
@@ -618,7 +620,7 @@ class UserStore(
                 )
                 if snap.status == "done" and not run_row.get("is_scheduled"):
                     conv_meta = self.q1(
-                        "SELECT COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?",
+                        "SELECT COALESCE(ephemeral, 0) AS ephemeral, COALESCE(title_source, 'default') AS title_source FROM conversations WHERE id=?",
                         (meta["conv_id"],),
                     )
                     is_ephem = bool(conv_meta and conv_meta.get("ephemeral"))
@@ -628,6 +630,14 @@ class UserStore(
                     )
                     if not is_ephem and not wrote_memory:
                         extract_conv_id = meta["conv_id"]
+                    if not is_ephem and conv_meta and conv_meta.get("title_source") == "default":
+                        first_u = self.q1(
+                            "SELECT content FROM messages WHERE conv_id=? AND role='user' ORDER BY ord ASC LIMIT 1",
+                            (meta["conv_id"],),
+                        )
+                        u_txt = str((first_u or {}).get("content") or "")
+                        if u_txt or content:
+                            title_payload = (meta["conv_id"], u_txt, content)
 
         if bark_payload is not None:
             try:
@@ -637,6 +647,11 @@ class UserStore(
         if extract_conv_id:
             try:
                 schedule_extraction(self, extract_conv_id, run_id=run_id)
+            except Exception:
+                log(traceback.format_exc())
+        if title_payload is not None:
+            try:
+                schedule_title_generation(self, title_payload[0], title_payload[1], assistant_text=title_payload[2])
             except Exception:
                 log(traceback.format_exc())
         if next_conv_to_start:
@@ -836,14 +851,18 @@ class UserStore(
         if not text and not attachments:
             return 400, {"error": {"message": "找不到有效的附件文件。"}}
 
+        should_gen_title = False
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             title_override = str(body.get("title_override") or "").strip()[:60]
             if not conv:
+                tsrc = "manual" if title_override else "default"
                 self.db.execute(
-                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id) VALUES(?,?,?,?,?,?,?)",
-                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id),
+                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id, title_source) VALUES(?,?,?,?,?,?,?,?)",
+                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id, tsrc),
                 )
+                if not ephemeral and not title_override and len(text.strip()) >= 4:
+                    should_gen_title = True
             else:
                 if ephemeral and parent_conv_id and not (conv.get("parent_conv_id") or ""):
                     self.db.execute(
@@ -881,6 +900,11 @@ class UserStore(
 
         if status == "running":
             submit_coro(self.dispatch_run(run_id))
+        if should_gen_title:
+            try:
+                schedule_title_generation(self, conv_id, text, attachments=attachments)
+            except Exception:
+                log(traceback.format_exc())
 
         return 200, {
             "conversation": conv,
@@ -907,6 +931,7 @@ class UserStore(
         now = time.time()
         new_user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         to_stop: list[tuple[AgentEngine, str]] = []
+        regen_title = False
 
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
@@ -946,8 +971,13 @@ class UserStore(
             self.db.execute("DELETE FROM agent_state WHERE conv_id=?", (conv_id,))
 
             if target_ord == 1:
-                new_title = self._conv_title(text, preserved_atts)
-                self.db.execute("UPDATE conversations SET title=?, model=?, updated_at=? WHERE id=?", (new_title, model, now, conv_id))
+                cur_conv = self.q1("SELECT COALESCE(title_source, 'default') AS title_source, COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?", (conv_id,))
+                if cur_conv and cur_conv.get("title_source") == "manual":
+                    self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
+                else:
+                    new_title = self._conv_title(text, preserved_atts)
+                    self.db.execute("UPDATE conversations SET title=?, title_source='default', model=?, updated_at=? WHERE id=?", (new_title, model, now, conv_id))
+                    regen_title = bool(not (cur_conv and cur_conv.get("ephemeral")) and len(text.strip()) >= 4)
             else:
                 self.db.execute("UPDATE conversations SET model=?, updated_at=? WHERE id=?", (model, now, conv_id))
 
@@ -980,6 +1010,11 @@ class UserStore(
             submit_coro(_stop_and_release())
 
         submit_coro(self.dispatch_run(run_id))
+        if regen_title:
+            try:
+                schedule_title_generation(self, conv_id, text, attachments=preserved_atts)
+            except Exception:
+                log(traceback.format_exc())
 
         return 200, {
             "conversation": conv,
@@ -1042,6 +1077,11 @@ class UserStore(
 
         if status == "running":
             submit_coro(self.dispatch_run(run_id))
+        if should_gen_title:
+            try:
+                schedule_title_generation(self, conv_id, text, attachments=attachments)
+            except Exception:
+                log(traceback.format_exc())
 
         return 200, {
             "conversation": conv,

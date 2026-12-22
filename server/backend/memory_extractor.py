@@ -1,4 +1,4 @@
-"""对话结束后的后台静默长期记忆自动提取（轻量 HTTP 调用，零子进程、零聊天延迟）。"""
+"""后台轻量快模型 HTTP 调用器：长期记忆静默提取 & 对话自动生成标题（零子进程、零聊天延迟）。"""
 from __future__ import annotations
 
 import json
@@ -38,9 +38,18 @@ _EXTRACT_SYSTEM = """你是「絮语」的后台长期记忆提炼器。
 只输出合法 JSON，不要任何解释、Markdown 代码块或多余文字：
 {"actions":[{"op":"add","category":"preference","content":"...","memory_id":""}]}"""
 
+_TITLE_SYSTEM = """你是一个对话标题生成器。根据用户的首条消息（以及可选的附件名或回复摘要），生成一个简洁自然的对话标题。
+要求：
+- 与用户语言一致（中文通常 4～14 个字，英文 3～6 个词）
+- 精准概括主题，不要泛泛的“新对话”“问题咨询”
+- 只输出标题本身，不要加引号、不要加“标题：”前缀、不要句尾标点、不要换行。"""
+
 _inflight_lock = threading.Lock()
 _inflight_keys: set[tuple[str, str]] = set()
 _last_run_at: dict[tuple[str, str], float] = {}
+_title_inflight_lock = threading.Lock()
+_title_inflight_keys: set[tuple[str, str]] = set()
+
 _COOLDOWN_SEC = 15.0
 _MIN_USER_CHARS = 6
 _MAX_ACTIONS = 3
@@ -50,6 +59,7 @@ _MAX_CTX_CHARS = 4000
 def _pick_extract_targets() -> list[tuple[str, str]]:
     """构造轻量快模型优先的回退调用列表：[(protocol, model_id), ...]。"""
     override = (os.getenv("XUYU_MEMORY_EXTRACT_MODEL") or "").strip()
+    haiku_env = (os.getenv("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip()
     targets: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -90,6 +100,8 @@ def _pick_extract_targets() -> list[tuple[str, str]]:
     _add("gemini", SEARCH_FALLBACK_MODEL)
 
     # 2) Claude haiku
+    if haiku_env:
+        _add("anthropic", haiku_env)
     for m in models:
         ml = m.lower()
         if "claude" in ml and "haiku" in ml:
@@ -101,15 +113,26 @@ def _pick_extract_targets() -> list[tuple[str, str]]:
     return targets
 
 
-def _call_gemini(base: str, token: str, model: str, user_prompt: str) -> str:
+def _call_gemini(
+    base: str,
+    token: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    json_mode: bool = False,
+    max_tokens: int = 600,
+) -> str:
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0.1 if json_mode else 0.3,
+        "maxOutputTokens": max_tokens,
+    }
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
     payload = {
-        "systemInstruction": {"parts": [{"text": _EXTRACT_SYSTEM}]},
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": 600,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }
     req = urllib.request.Request(
         f"{base}/v1beta/models/{model}:generateContent",
@@ -132,12 +155,20 @@ def _call_gemini(base: str, token: str, model: str, user_prompt: str) -> str:
     return "\n".join(texts).strip()
 
 
-def _call_anthropic(base: str, token: str, model: str, user_prompt: str) -> str:
+def _call_anthropic(
+    base: str,
+    token: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_tokens: int = 600,
+) -> str:
     payload = {
         "model": model,
-        "max_tokens": 600,
-        "temperature": 0.1,
-        "system": _EXTRACT_SYSTEM,
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+        "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
     req = urllib.request.Request(
@@ -160,10 +191,16 @@ def _call_anthropic(base: str, token: str, model: str, user_prompt: str) -> str:
     return "\n".join(texts).strip()
 
 
-def _call_responses(base: str, token: str, model: str, user_prompt: str) -> str:
+def _call_responses(
+    base: str,
+    token: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> str:
     payload = {
         "model": model,
-        "instructions": _EXTRACT_SYSTEM,
+        "instructions": system_prompt,
         "input": user_prompt,
     }
     req = urllib.request.Request(
@@ -189,11 +226,53 @@ def _call_responses(base: str, token: str, model: str, user_prompt: str) -> str:
     return "\n".join(texts).strip()
 
 
+def call_fast_llm(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    json_mode: bool = False,
+    max_tokens: int = 600,
+) -> tuple[str, str, str]:
+    """依次尝试快模型调用上游 HTTP API，返回 (text, used_model, error)。"""
+    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
+    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
+    if not token:
+        return "", "", "no_token"
+
+    last_err = ""
+    for proto, model in _pick_extract_targets():
+        try:
+            if proto == "gemini":
+                out = _call_gemini(
+                    base, token, model, system_prompt, user_prompt,
+                    json_mode=json_mode, max_tokens=max_tokens,
+                )
+            elif proto == "anthropic":
+                out = _call_anthropic(
+                    base, token, model, system_prompt, user_prompt,
+                    max_tokens=max_tokens,
+                )
+            else:
+                out = _call_responses(base, token, model, system_prompt, user_prompt)
+            if out:
+                return out, f"{proto}/{model}", ""
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8", "ignore")[:180]
+            except Exception:
+                detail = ""
+            last_err = f"{proto}/{model} HTTP {e.code} {detail}"
+        except Exception as e:
+            last_err = f"{proto}/{model} {type(e).__name__}: {e}"
+    return "", "", last_err
+
+
+# ---- 1) 后台静默长期记忆自动提取 ----
+
 def _parse_actions(raw_text: str) -> list[dict[str, Any]]:
     text = (raw_text or "").strip()
     if not text:
         return []
-    # 剥离可能出现的 ```json ... ``` 代码块包裹
     text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
     text = re.sub(r"\s*```$", "", text)
     parsed: Any = None
@@ -226,7 +305,6 @@ def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
         return "", False
     rows.reverse()
 
-    # 若最新一条用户消息太短（如“好”、“谢谢”、“继续”），直接跳过
     latest_user = next((str(r["content"] or "") for r in reversed(rows) if r["role"] == "user"), "")
     compact_user = re.sub(r"\s+", "", strip_hidden(latest_user))
     if len(compact_user) < _MIN_USER_CHARS:
@@ -270,41 +348,18 @@ def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False
     if not force and not settings["auto_save"]:
         return {"ok": True, "skipped": "auto_save_off", "added": 0, "updated": 0, "deleted": 0}
 
-    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
-    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
-    if not token:
-        return {"ok": False, "skipped": "no_token", "added": 0, "updated": 0, "deleted": 0}
-
     user_prompt, should_run = _build_extract_prompt(store, conv_id)
     if not should_run:
         return {"ok": True, "skipped": "trivial", "added": 0, "updated": 0, "deleted": 0}
 
-    raw_out = ""
-    used_model = ""
-    last_err = ""
-    for proto, model in _pick_extract_targets():
-        try:
-            if proto == "gemini":
-                raw_out = _call_gemini(base, token, model, user_prompt)
-            elif proto == "anthropic":
-                raw_out = _call_anthropic(base, token, model, user_prompt)
-            else:
-                raw_out = _call_responses(base, token, model, user_prompt)
-            if raw_out:
-                used_model = f"{proto}/{model}"
-                break
-        except urllib.error.HTTPError as e:
-            try:
-                detail = e.read().decode("utf-8", "ignore")[:180]
-            except Exception:
-                detail = ""
-            last_err = f"{proto}/{model} HTTP {e.code} {detail}"
-        except Exception as e:
-            last_err = f"{proto}/{model} {type(e).__name__}: {e}"
-
+    raw_out, used_model, err = call_fast_llm(
+        _EXTRACT_SYSTEM, user_prompt, json_mode=True, max_tokens=600
+    )
+    if err == "no_token":
+        return {"ok": False, "skipped": "no_token", "added": 0, "updated": 0, "deleted": 0}
     if not used_model:
-        log(f"[memory-extract] user={store.user_id} conv={conv_id} failed: {last_err}")
-        return {"ok": False, "error": last_err, "added": 0, "updated": 0, "deleted": 0}
+        log(f"[memory-extract] user={store.user_id} conv={conv_id} failed: {err}")
+        return {"ok": False, "error": err, "added": 0, "updated": 0, "deleted": 0}
 
     actions = _parse_actions(raw_out)[:_MAX_ACTIONS]
     added = 0
@@ -383,3 +438,116 @@ def schedule_extraction(store, conv_id: str, run_id: str = "") -> None:
                 _inflight_keys.discard(key)
 
     threading.Thread(target=_worker, daemon=True, name=f"mem-extract-{store.user_id}").start()
+
+
+# ---- 2) 对话自动生成简洁标题 ----
+
+def _clean_generated_title(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+    s = re.sub(r"\s*```$", "", s)
+    first_line = next((ln.strip() for ln in s.splitlines() if ln.strip()), "")
+    s = re.sub(r"^(?:标题|Title)\s*[：:]\s*", "", first_line, flags=re.I)
+    s = re.sub(r"[。！？!?，,；;：:]+$", "", s).strip()
+    s = s.strip("\"'`“”‘’「」『』《》").strip()
+    s = re.sub(r"[。！？!?，,；;：:]+$", "", s).strip()
+    s = " ".join(s.split())
+    return s[:24]
+
+
+def generate_and_apply_title(
+    store,
+    conv_id: str,
+    user_text: str,
+    assistant_text: str = "",
+    attachments: list[dict] | None = None,
+) -> dict[str, Any]:
+    """用快模型为新对话生成简洁标题，严格尊重手动重命名（title_source='manual'）。"""
+    conv = store.q1(
+        "SELECT id, title, COALESCE(title_source, 'default') AS title_source, COALESCE(ephemeral, 0) AS ephemeral FROM conversations WHERE id=?",
+        (conv_id,),
+    )
+    if not conv:
+        return {"ok": False, "skipped": "not_found"}
+    if conv.get("ephemeral"):
+        return {"ok": True, "skipped": "ephemeral"}
+    if conv.get("title_source") in ("manual", "ai"):
+        return {"ok": True, "skipped": conv.get("title_source")}
+
+    parts: list[str] = []
+    ut = strip_hidden(user_text or "").strip()
+    if ut:
+        parts.append("用户：" + ut[:600])
+    if attachments:
+        names = [str(a.get("name") or "").strip() for a in attachments[:4] if isinstance(a, dict)]
+        names = [n for n in names if n]
+        if names:
+            parts.append("附件：" + "、".join(names))
+    at = strip_hidden(assistant_text or "").strip()
+    if at:
+        parts.append("回复摘要：" + at[:500])
+    if not parts:
+        return {"ok": True, "skipped": "empty"}
+
+    raw, used_model, err = call_fast_llm(
+        _TITLE_SYSTEM, "\n".join(parts), json_mode=False, max_tokens=64
+    )
+    if err == "no_token":
+        return {"ok": False, "skipped": "no_token"}
+    if not used_model:
+        log(f"[title-gen] user={store.user_id} conv={conv_id} failed: {err}")
+        return {"ok": False, "error": err}
+
+    title = _clean_generated_title(raw)
+    if not title or title == "新对话":
+        return {"ok": True, "skipped": "invalid_title"}
+
+    with store.lock:
+        cur = store.q1(
+            "SELECT COALESCE(title_source, 'default') AS title_source FROM conversations WHERE id=?",
+            (conv_id,),
+        )
+        if not cur or cur.get("title_source") == "manual":
+            return {"ok": True, "skipped": "manual"}
+        store.db.execute(
+            "UPDATE conversations SET title=?, title_source='ai' WHERE id=? AND COALESCE(title_source, 'default') != 'manual'",
+            (title, conv_id),
+        )
+    log(f"[title-gen] user={store.user_id} conv={conv_id} model={used_model} title={title}")
+    return {"ok": True, "model": used_model, "title": title}
+
+
+def schedule_title_generation(
+    store,
+    conv_id: str,
+    user_text: str,
+    assistant_text: str = "",
+    attachments: list[dict] | None = None,
+) -> None:
+    """后台异步生成对话标题（按 conv_id 去重防并发）。"""
+    if not conv_id:
+        return
+    key = (store.user_id, conv_id)
+    with _title_inflight_lock:
+        if key in _title_inflight_keys:
+            return
+        _title_inflight_keys.add(key)
+
+    def _worker():
+        try:
+            generate_and_apply_title(
+                store,
+                conv_id,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                attachments=attachments,
+            )
+        except Exception as e:
+            log(f"[title-gen] user={store.user_id} conv={conv_id} err={type(e).__name__}: {e}")
+        finally:
+            with _title_inflight_lock:
+                _title_inflight_keys.discard(key)
+
+    threading.Thread(target=_worker, daemon=True, name=f"title-gen-{store.user_id}").start()

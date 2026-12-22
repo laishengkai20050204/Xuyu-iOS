@@ -160,6 +160,25 @@ def run_tests() -> None:
             notif_mod.shutil.disk_usage = orig_du
         print("[PASS] disk alert threshold & cooldown")
 
+        # 8) 自动生成标题与尊重手动重命名
+        import backend.memory_extractor as ext_mod
+        orig_llm = ext_mod.call_fast_llm
+        try:
+            ext_mod.call_fast_llm = lambda sys_p, usr_p, **kw: ("「量化回测框架选择」。", "mock/fast", "")
+            tr1 = ext_mod.generate_and_apply_title(st, "conv_new", user_text="帮我对比一下 Python 量化回测框架")
+            assert tr1.get("ok") is True and tr1.get("title") == "量化回测框架选择", tr1
+            c_row = st.q1("SELECT title, title_source FROM conversations WHERE id='conv_new'")
+            assert c_row["title"] == "量化回测框架选择" and c_row["title_source"] == "ai", c_row
+
+            st.x("UPDATE conversations SET title='我的自定义标题', title_source='manual' WHERE id='conv_new'")
+            tr2 = ext_mod.generate_and_apply_title(st, "conv_new", user_text="新的提问")
+            assert tr2.get("skipped") == "manual", tr2
+            c_row2 = st.q1("SELECT title FROM conversations WHERE id='conv_new'")
+            assert c_row2["title"] == "我的自定义标题", c_row2
+        finally:
+            ext_mod.call_fast_llm = orig_llm
+        print("[PASS] auto title generation & manual lock")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")
