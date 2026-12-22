@@ -24,6 +24,7 @@ struct RootView: View {
     @State private var showSettings = false
     @State private var showAccountArtifacts = false
     @State private var showCloudBrowser = false
+    @State private var showVoiceCompanion = false
     @State private var dragTranslation: CGFloat = 0
     @State private var dragAxis: DrawerDragAxis = .undecided
     @State private var dragStartXOffset: CGFloat = 0
@@ -169,7 +170,11 @@ struct RootView: View {
                     openDrawer: { setPanel(.leftHistory) },
                     openSideChat: { snippet in openSideChat(with: snippet) },
                     openSettings: { openSettingsSheet() },
-                    onNewChat: { startFreshChat() }
+                    onNewChat: { startFreshChat() },
+                    openVoice: {
+                        inputFocused = false
+                        showVoiceCompanion = true
+                    }
                 )
                 .offset(x: clampedOffset)
                 .allowsHitTesting(panel == .none)
@@ -238,6 +243,20 @@ struct RootView: View {
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
+        .fullScreenCover(isPresented: $showVoiceCompanion) {
+            VoiceCompanionView(initialConvID: store.currentID) { syncedConvID in
+                if let id = syncedConvID, !id.isEmpty {
+                    store.select(id)
+                    Task {
+                        await store.refreshList()
+                        await store.reload(id)
+                    }
+                }
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
         .task(id: settings.baseURL + "|" + settings.apiKey) {
             if Demo.isOn {
                 await runDemo()
@@ -252,6 +271,7 @@ struct RootView: View {
                 showSettings = false
                 showAccountArtifacts = false
                 showCloudBrowser = false
+                showVoiceCompanion = false
                 panel = .none
                 sideStore.clearAll(config: nil)
                 quotes.removeAll()
@@ -266,6 +286,7 @@ struct RootView: View {
                 panel = .none
                 showCloudBrowser = false
                 showAccountArtifacts = false
+                showVoiceCompanion = false
                 sideStore.clearAll(config: nil)
                 quotes.removeAll()
                 drafts.removeAll()
