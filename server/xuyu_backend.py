@@ -116,6 +116,10 @@ ROUTES = [
     ("DELETE", re.compile(rf"^/v2/projects/{ID_RE}$"), "delete_project"),
     ("POST", re.compile(rf"^/v2/projects/{ID_RE}/files$"), "add_project_file"),
     ("DELETE", re.compile(rf"^/v2/projects/{ID_RE}/files/{ID_RE}$"), "delete_project_file"),
+    ("POST", re.compile(rf"^/v2/projects/{ID_RE}/memories$"), "add_project_memory"),
+    ("POST", re.compile(rf"^/v2/projects/{ID_RE}/memories/clear$"), "clear_project_memories"),
+    ("PATCH", re.compile(rf"^/v2/projects/{ID_RE}/memories/{ID_RE}$"), "update_project_memory"),
+    ("DELETE", re.compile(rf"^/v2/projects/{ID_RE}/memories/{ID_RE}$"), "delete_project_memory"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
     ("GET", re.compile(r"^/v2/account-artifacts$"), "list_account_artifacts"),
@@ -974,6 +978,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_delete_project_file(self, pid, fid, query):
         code, obj = self.store.delete_project_file(pid, fid)
+        self._send(code, obj)
+
+    def r_add_project_memory(self, pid, query):
+        body = self._body()
+        code, obj = self.store.create_or_update_project_memory(
+            pid,
+            content=str(body.get("content") or ""),
+            pinned=body.get("pinned") if "pinned" in body else None,
+            source="manual",
+        )
+        self._send(code, obj)
+
+    def r_update_project_memory(self, pid, mid, query):
+        code, obj = self.store.update_project_memory(pid, mid, self._body())
+        self._send(code, obj)
+
+    def r_delete_project_memory(self, pid, mid, query):
+        code, obj = self.store.delete_project_memory(pid, mid)
+        self._send(code, obj)
+
+    def r_clear_project_memories(self, pid, query):
+        code, obj = self.store.clear_project_memories(pid)
         self._send(code, obj)
 
     def r_stop(self, run_id, query):

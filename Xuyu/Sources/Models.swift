@@ -910,10 +910,12 @@ struct ProjectItem: Identifiable, Codable, Equatable {
     var instructions: String
     var icon: String
     var pinned: Bool
+    var memoryEnabled: Bool
     var createdAt: Double
     var updatedAt: Double
     var convCount: Int
     var fileCount: Int
+    var memoryCount: Int
 
     var safeIcon: String {
         let s = icon.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -922,10 +924,45 @@ struct ProjectItem: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, instructions, icon, pinned
+        case memoryEnabled = "memory_enabled"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case convCount = "conv_count"
         case fileCount = "file_count"
+        case memoryCount = "memory_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        instructions = (try? c.decodeIfPresent(String.self, forKey: .instructions)) ?? ""
+        icon = (try? c.decodeIfPresent(String.self, forKey: .icon)) ?? "folder"
+        pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+        memoryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .memoryEnabled)) ?? true
+        createdAt = (try? c.decodeIfPresent(Double.self, forKey: .createdAt)) ?? 0
+        updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+        convCount = (try? c.decodeIfPresent(Int.self, forKey: .convCount)) ?? 0
+        fileCount = (try? c.decodeIfPresent(Int.self, forKey: .fileCount)) ?? 0
+        memoryCount = (try? c.decodeIfPresent(Int.self, forKey: .memoryCount)) ?? 0
+    }
+}
+
+struct ProjectMemoryItem: Identifiable, Codable, Equatable {
+    let id: String
+    let projectID: String
+    var content: String
+    var pinned: Bool
+    var source: String
+    var createdAt: Double
+    var updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, content, pinned, source
+        case projectID = "project_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
     }
 }
 
@@ -950,6 +987,7 @@ struct ProjectKnowledgeFile: Identifiable, Codable, Equatable {
 struct ProjectDetailResponse: Decodable {
     let project: ProjectItem
     let files: [ProjectKnowledgeFile]
+    let memories: [ProjectMemoryItem]?
 }
 
 // MARK: - 输入栏待发送的本地上传项

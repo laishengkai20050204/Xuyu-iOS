@@ -384,7 +384,7 @@ def _parse_actions(raw_text: str) -> list[dict[str, Any]]:
     return []
 
 
-def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
+def _build_recent_conv_block(store, conv_id: str) -> tuple[str, bool]:
     rows = store.q(
         """SELECT role, content FROM messages
            WHERE conv_id=? AND role IN ('user', 'assistant') AND COALESCE(TRIM(content), '') != ''
@@ -412,8 +412,14 @@ def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
             break
         conv_lines.append(line)
         used += len(line)
-
     if not conv_lines:
+        return "", False
+    return "\n\n".join(conv_lines), True
+
+
+def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
+    conv_block, should_run = _build_recent_conv_block(store, conv_id)
+    if not should_run:
         return "", False
 
     existing = store.list_memories(limit=60)
@@ -426,17 +432,98 @@ def _build_extract_prompt(store, conv_id: str) -> tuple[str, bool]:
     else:
         mem_block = "（当前为空）"
 
-    prompt = f"【已有长期记忆】\n{mem_block}\n\n【最近对话】\n" + "\n\n".join(conv_lines)
+    prompt = f"【已有长期记忆】\n{mem_block}\n\n【最近对话】\n" + conv_block
     return prompt, True
 
 
+_PROJECT_EXTRACT_SYSTEM = (
+    "你是严谨的「项目记忆」提炼助手。请根据最近对话和【已有项目记忆】，仅提炼与**当前项目本身**相关的长期事实：\n"
+    "- 技术选型、架构决策、接口/规范约定、重要结论、阶段进展、项目约束与待办共识；\n"
+    "- 严禁记录账号通用个人信息、闲聊、临时情绪、密钥/Token/密码；\n"
+    "- 如果某条已有项目记忆被更新或推翻，请用 update 或 delete 并填入对应 memory_id；\n"
+    "- 没有值得沉淀的新增项目事实时，返回 {\"actions\": []}。\n"
+    "严格只输出 JSON：{\"actions\": [{\"op\": \"add|update|delete\", \"memory_id\": \"\", \"content\": \"精炼中文事实（<=120字）\"}]}"
+)
+
+
+def extract_and_apply_project(store, project_id: str, conv_id: str, run_id: str = "") -> dict[str, Any]:
+    """为指定项目执行一次项目级记忆自动提炼（仅沉淀本项目结论、决策与约定）。"""
+    pid = (project_id or "").strip()
+    if not pid or not hasattr(store, "list_project_memories"):
+        return {"ok": True, "skipped": "no_project", "added": 0, "updated": 0, "deleted": 0}
+    proj = store.q1("SELECT id, name, COALESCE(memory_enabled, 1) AS memory_enabled FROM projects WHERE id=?", (pid,))
+    if not proj:
+        return {"ok": True, "skipped": "project_missing", "added": 0, "updated": 0, "deleted": 0}
+    if not bool(proj.get("memory_enabled")):
+        return {"ok": True, "skipped": "project_memory_disabled", "added": 0, "updated": 0, "deleted": 0}
+
+    conv_block, should_run = _build_recent_conv_block(store, conv_id)
+    if not should_run:
+        return {"ok": True, "skipped": "trivial", "added": 0, "updated": 0, "deleted": 0}
+
+    existing = store.list_project_memories(pid, limit=60)
+    mem_block = "\n".join(f"- [{m['id']}] {m['content']}" for m in existing) if existing else "（当前为空）"
+    user_prompt = f"【所属项目】{proj.get('name') or ''}\n\n【已有项目记忆】\n{mem_block}\n\n【最近对话】\n{conv_block}"
+
+    raw_out, used_model, err, usage = call_fast_llm_with_usage(
+        _PROJECT_EXTRACT_SYSTEM, user_prompt, json_mode=True, max_tokens=600
+    )
+    if err == "no_token":
+        return {"ok": False, "skipped": "no_token", "added": 0, "updated": 0, "deleted": 0}
+    if not used_model:
+        log(f"[project-memory-extract] user={store.user_id} project={pid} conv={conv_id} failed: {err}")
+        return {"ok": False, "error": err, "added": 0, "updated": 0, "deleted": 0}
+    _record_aux_usage(store, source="memory", used_model=used_model, usage=usage, conv_id=conv_id, run_id=run_id)
+
+    actions = _parse_actions(raw_out)[:_MAX_ACTIONS]
+    added = updated = deleted = 0
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        op = str(act.get("op") or "").strip().lower()
+        content = str(act.get("content") or "").strip()
+        mem_id = str(act.get("memory_id") or "").strip()
+        if op == "delete" and mem_id:
+            code, _ = store.delete_project_memory(pid, mem_id)
+            if code == 200:
+                deleted += 1
+        elif op in ("add", "update") and content:
+            target_id = mem_id if op == "update" else ""
+            code, resp = store.create_or_update_project_memory(
+                pid,
+                content=content,
+                memory_id=target_id,
+                source="ai",
+                source_conv_id=conv_id,
+            )
+            if code < 400:
+                if resp.get("updated"):
+                    updated += 1
+                elif not resp.get("deduped"):
+                    added += 1
+
+    if added or updated or deleted:
+        log(
+            f"[project-memory-extract] user={store.user_id} project={pid} conv={conv_id} "
+            f"model={used_model} add={added} update={updated} delete={deleted}"
+        )
+    return {"ok": True, "model": used_model, "added": added, "updated": updated, "deleted": deleted}
+
+
 def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False) -> dict[str, Any]:
-    """执行一次记忆提取并应用新增/更新/删除，返回结构化摘要。"""
+    """执行一次账号记忆提炼；若对话归属某项目，则同步执行项目专属记忆提炼。"""
     settings = store.get_memory_settings()
     if not settings["enabled"]:
         return {"ok": True, "skipped": "disabled", "added": 0, "updated": 0, "deleted": 0}
+
+    conv_row = store.q1("SELECT COALESCE(project_id, '') AS project_id FROM conversations WHERE id=?", (conv_id,))
+    project_id = str((conv_row or {}).get("project_id") or "").strip()
+
     if not force and not settings["auto_save"]:
-        return {"ok": True, "skipped": "auto_save_off", "added": 0, "updated": 0, "deleted": 0}
+        res: dict[str, Any] = {"ok": True, "skipped": "auto_save_off", "added": 0, "updated": 0, "deleted": 0}
+        if project_id:
+            res["project_memory"] = extract_and_apply_project(store, project_id, conv_id, run_id=run_id)
+        return res
 
     user_prompt, should_run = _build_extract_prompt(store, conv_id)
     if not should_run:
@@ -495,7 +582,7 @@ def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False
             f"[memory-extract] user={store.user_id} conv={conv_id} run={run_id or '-'} "
             f"model={used_model} add={added} update={updated} delete={deleted}"
         )
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "model": used_model,
         "added": added,
@@ -503,6 +590,9 @@ def extract_and_apply(store, conv_id: str, run_id: str = "", force: bool = False
         "deleted": deleted,
         "actions": details,
     }
+    if project_id:
+        out["project_memory"] = extract_and_apply_project(store, project_id, conv_id, run_id=run_id)
+    return out
 
 
 def schedule_extraction(store, conv_id: str, run_id: str = "") -> None:

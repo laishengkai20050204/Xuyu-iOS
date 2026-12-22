@@ -176,7 +176,7 @@ struct ProjectsScreen: View {
                         .foregroundStyle(Theme.secondaryInk)
                         .lineLimit(1)
                 }
-                Text("\(p.convCount) 个对话 · \(p.fileCount) 份资料")
+                Text("\(p.convCount) 个对话 · \(p.fileCount) 份资料 · \(p.memoryCount) 条记忆")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Theme.tertiaryInk)
                     .monospacedDigit()
@@ -225,9 +225,12 @@ struct ProjectDetailView: View {
 
     @State private var project: ProjectItem
     @State private var files: [ProjectKnowledgeFile] = []
+    @State private var memories: [ProjectMemoryItem] = []
     @State private var loading = false
     @State private var showEditor = false
     @State private var showAddNote = false
+    @State private var showMemoryEditor = false
+    @State private var editingMemory: ProjectMemoryItem? = nil
     @State private var showAssignConv = false
     @State private var viewingFile: SelectTextPayload? = nil
     @State private var errorMsg: String? = nil
@@ -251,6 +254,7 @@ struct ProjectDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerCard
+                memorySection
                 knowledgeSection
                 conversationsSection
             }
@@ -287,6 +291,23 @@ struct ProjectDetailView: View {
             AddProjectNoteSheet(projectID: project.id) { created in
                 files.insert(created, at: 0)
                 project.fileCount = files.count
+                store.upsertLocalProject(project)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+        }
+        .sheet(isPresented: $showMemoryEditor) {
+            AddProjectMemorySheet(projectID: project.id, existing: editingMemory) { saved in
+                if let idx = memories.firstIndex(where: { $0.id == saved.id }) {
+                    memories[idx] = saved
+                } else {
+                    memories.insert(saved, at: 0)
+                }
+                memories.sort {
+                    if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
+                    return $0.updatedAt > $1.updatedAt
+                }
+                project.memoryCount = memories.count
                 store.upsertLocalProject(project)
             }
             .environment(settings)
@@ -372,6 +393,143 @@ struct ProjectDetailView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.8)
+        }
+    }
+
+    private var memorySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("项目记忆")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                if !memories.isEmpty {
+                    Text("\(memories.count)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .monospacedDigit()
+                }
+                Spacer()
+                Button {
+                    Haptics.selection()
+                    Task { await toggleProjectMemory(!project.memoryEnabled) }
+                } label: {
+                    Text(project.memoryEnabled ? "自动记忆：开" : "自动记忆：关")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(project.memoryEnabled ? Theme.ink : Theme.tertiaryInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.tap()
+                    editingMemory = nil
+                    showMemoryEditor = true
+                } label: {
+                    Label("添加", systemImage: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surfaceSubtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+
+            if memories.isEmpty {
+                VStack(spacing: 6) {
+                    Text("暂无项目记忆")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryInk)
+                    Text("仅在本项目对话中自动沉淀决策、规范与关键结论，不会混入账号通用记忆。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tertiaryInk)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+                .padding(.horizontal, 16)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(memories.enumerated()), id: \.element.id) { idx, mem in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(Theme.hairline)
+                                .frame(height: 0.6)
+                                .padding(.leading, 14)
+                        }
+                        HStack(alignment: .top, spacing: 8) {
+                            Button {
+                                Haptics.tap()
+                                editingMemory = mem
+                                showMemoryEditor = true
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(mem.content)
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(3)
+                                        .multilineTextAlignment(.leading)
+                                    HStack(spacing: 6) {
+                                        Text(mem.source == "ai" ? "AI 提炼" : "手动")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(Theme.secondaryInk)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Theme.surfaceSubtle, in: Capsule())
+                                        if mem.pinned {
+                                            Image(systemName: "pin.fill")
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(Theme.tertiaryInk)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            VStack(spacing: 4) {
+                                Button {
+                                    Haptics.selection()
+                                    Task { await toggleMemoryPin(mem) }
+                                } label: {
+                                    Image(systemName: mem.pinned ? "pin.fill" : "pin")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(mem.pinned ? Theme.ink : Theme.tertiaryInk)
+                                        .frame(width: 26, height: 26)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(role: .destructive) {
+                                    Haptics.tap()
+                                    Task { await deleteMemory(mem) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                        .frame(width: 26, height: 26)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                }
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                }
+            }
         }
     }
 
@@ -584,7 +742,58 @@ struct ProjectDetailView: View {
             let detail = try await BackendAPI.getProject(id: project.id, config: settings.config)
             project = detail.project
             files = detail.files
+            memories = detail.memories ?? []
             store.upsertLocalProject(detail.project)
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func toggleProjectMemory(_ enabled: Bool) async {
+        do {
+            let updated = try await BackendAPI.updateProject(
+                id: project.id,
+                memoryEnabled: enabled,
+                config: settings.config
+            )
+            project = updated
+            store.upsertLocalProject(updated)
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func toggleMemoryPin(_ mem: ProjectMemoryItem) async {
+        do {
+            let updated = try await BackendAPI.updateProjectMemory(
+                projectID: project.id,
+                memoryID: mem.id,
+                pinned: !mem.pinned,
+                config: settings.config
+            )
+            if let idx = memories.firstIndex(where: { $0.id == updated.id }) {
+                memories[idx] = updated
+            }
+            memories.sort {
+                if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
+                return $0.updatedAt > $1.updatedAt
+            }
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func deleteMemory(_ mem: ProjectMemoryItem) async {
+        do {
+            try await BackendAPI.deleteProjectMemory(
+                projectID: project.id,
+                memoryID: mem.id,
+                config: settings.config
+            )
+            memories.removeAll { $0.id == mem.id }
+            project.memoryCount = memories.count
+            store.upsertLocalProject(project)
+            Haptics.soft()
         } catch {
             errorMsg = error.localizedDescription
         }
@@ -825,6 +1034,98 @@ private struct AddProjectNoteSheet: View {
                 config: settings.config
             )
             onCreated(file)
+            Haptics.success()
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 新增/编辑项目记忆弹窗
+
+private struct AddProjectMemorySheet: View {
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    let projectID: String
+    let existing: ProjectMemoryItem?
+    let onSaved: (ProjectMemoryItem) -> Void
+
+    @State private var content: String
+    @State private var pinned: Bool
+    @State private var saving = false
+    @State private var errorMsg: String? = nil
+
+    init(projectID: String, existing: ProjectMemoryItem?, onSaved: @escaping (ProjectMemoryItem) -> Void) {
+        self.projectID = projectID
+        self.existing = existing
+        self.onSaved = onSaved
+        self._content = State(initialValue: existing?.content ?? "")
+        self._pinned = State(initialValue: existing?.pinned ?? false)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("记忆内容") {
+                    TextEditor(text: $content)
+                        .frame(minHeight: 160)
+                        .font(.system(size: 14.5))
+                }
+                Section {
+                    Toggle("置顶（优先注入对话上下文）", isOn: $pinned)
+                        .tint(Theme.accent)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(existing == nil ? "添加项目记忆" : "编辑项目记忆")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(saving ? "保存中…" : "保存") {
+                        Task { await save() }
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .disabled(saving || content.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
+                }
+            }
+        }
+        .alert("保存失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMsg ?? "")
+        }
+    }
+
+    private func save() async {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let saved: ProjectMemoryItem
+            if let existing {
+                saved = try await BackendAPI.updateProjectMemory(
+                    projectID: projectID,
+                    memoryID: existing.id,
+                    content: trimmed,
+                    pinned: pinned,
+                    config: settings.config
+                )
+            } else {
+                saved = try await BackendAPI.addProjectMemory(
+                    projectID: projectID,
+                    content: trimmed,
+                    pinned: pinned,
+                    config: settings.config
+                )
+            }
+            onSaved(saved)
             Haptics.success()
             dismiss()
         } catch {

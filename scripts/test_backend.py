@@ -448,16 +448,37 @@ def run_tests() -> None:
         pid = p_res["project"]["id"]
         c_f, f_res = st.add_project_file(pid, {"title": "风控规范.md", "content": "单笔最大亏损不超过 1.5%"})
         assert c_f == 201 and f_res["file"]["title"] == "风控规范.md", (c_f, f_res)
+        # 项目记忆 CRUD、密钥拦截、去重、开关注入与自动提炼
+        c_pm, pm_res = st.create_or_update_project_memory(pid, content="回测基准统一使用沪深300", source="manual")
+        assert c_pm == 201, (c_pm, pm_res)
+        c_dup, dup_res = st.create_or_update_project_memory(pid, content="回测基准统一使用沪深300", source="manual")
+        assert c_dup == 200 and dup_res.get("deduped") is True, (c_dup, dup_res)
+        c_sec, _ = st.create_or_update_project_memory(pid, content="token sk-1234567890abcdefghijklmnop", source="ai")
+        assert c_sec == 400, c_sec
         prompt_txt = st.build_project_prompt(pid)
-        assert "量化研究" in prompt_txt and "夏普比率" in prompt_txt and "1.5%" in prompt_txt, prompt_txt
+        assert "量化研究" in prompt_txt and "夏普比率" in prompt_txt and "1.5%" in prompt_txt and "沪深300" in prompt_txt, prompt_txt
+        st.update_project(pid, {"memory_enabled": False})
+        prompt_off = st.build_project_prompt(pid)
+        assert "沪深300" not in prompt_off, prompt_off
+        st.update_project(pid, {"memory_enabled": True})
         st.x("UPDATE conversations SET project_id=? WHERE id='conv_new'", (pid,))
+        orig_llm_u = ext_mod.call_fast_llm_with_usage
+        try:
+            ext_mod.call_fast_llm_with_usage = lambda sys_p, usr_p, **kw: (
+                '{"actions": [{"op": "add", "content": "滑点参数默认设为千分之一"}]}', "mock/luna", "", {}
+            )
+            pm_ext = ext_mod.extract_and_apply_project(st, pid, "conv_new")
+            assert pm_ext.get("added") == 1, pm_ext
+        finally:
+            ext_mod.call_fast_llm_with_usage = orig_llm_u
         detail = st.get_project(pid)
-        assert detail and detail["project"]["conv_count"] == 1 and detail["project"]["file_count"] == 1, detail
+        assert detail and detail["project"]["conv_count"] == 1 and detail["project"]["file_count"] == 1 and detail["project"]["memory_count"] == 2, detail
         c_dp, _ = st.delete_project(pid)
         assert c_dp == 200
+        assert st.list_project_memories(pid) == []
         surviving = st.q1("SELECT id, project_id FROM conversations WHERE id='conv_new'")
         assert surviving and surviving["project_id"] == "", surviving
-        print("[PASS] projects CRUD, knowledge files, prompt injection & safe delete")
+        print("[PASS] projects CRUD, project memory, auto-extract, knowledge files, prompt injection & safe delete")
 
         # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
         import asyncio

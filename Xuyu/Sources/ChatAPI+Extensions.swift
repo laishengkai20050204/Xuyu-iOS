@@ -783,6 +783,7 @@ extension BackendAPI {
         instructions: String? = nil,
         icon: String? = nil,
         pinned: Bool? = nil,
+        memoryEnabled: Bool? = nil,
         config: APIConfig
     ) async throws -> ProjectItem {
         var payload: [String: Any] = [:]
@@ -791,6 +792,7 @@ extension BackendAPI {
         if let instructions { payload["instructions"] = instructions }
         if let icon { payload["icon"] = icon }
         if let pinned { payload["pinned"] = pinned }
+        if let memoryEnabled { payload["memory_enabled"] = memoryEnabled }
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await call("PATCH", "/projects/\(id)", config: config, body: body, as: ProjectSingleRespDTO.self).project
     }
@@ -817,6 +819,46 @@ extension BackendAPI {
 
     static func deleteProjectFile(projectID: String, fileID: String, config: APIConfig) async throws {
         _ = try await call("DELETE", "/projects/\(projectID)/files/\(fileID)", config: config, as: OK.self)
+    }
+
+    private struct ProjectMemoryRespDTO: Decodable {
+        let memory: ProjectMemoryItem
+    }
+
+    static func addProjectMemory(
+        projectID: String,
+        content: String,
+        pinned: Bool = false,
+        config: APIConfig
+    ) async throws -> ProjectMemoryItem {
+        let payload: [String: Any] = [
+            "content": content,
+            "pinned": pinned,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("POST", "/projects/\(projectID)/memories", config: config, body: body, as: ProjectMemoryRespDTO.self).memory
+    }
+
+    static func updateProjectMemory(
+        projectID: String,
+        memoryID: String,
+        content: String? = nil,
+        pinned: Bool? = nil,
+        config: APIConfig
+    ) async throws -> ProjectMemoryItem {
+        var payload: [String: Any] = [:]
+        if let content { payload["content"] = content }
+        if let pinned { payload["pinned"] = pinned }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("PATCH", "/projects/\(projectID)/memories/\(memoryID)", config: config, body: body, as: ProjectMemoryRespDTO.self).memory
+    }
+
+    static func deleteProjectMemory(projectID: String, memoryID: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/projects/\(projectID)/memories/\(memoryID)", config: config, as: OK.self)
+    }
+
+    static func clearProjectMemories(projectID: String, config: APIConfig) async throws {
+        _ = try await call("POST", "/projects/\(projectID)/memories/clear", config: config, body: Data("{}".utf8), as: OK.self)
     }
 }
 
