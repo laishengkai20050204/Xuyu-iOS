@@ -1267,6 +1267,7 @@ class ClaudeSDKAgent(AgentEngine):
         out_tok = _uval("output_tokens")
         sdk_cost = float(result.total_cost_usd or 0.0)
         has_tokens = bool(in_tok or cache_read or cache_write or out_tok)
+        avg_ctx = (in_tok + cache_read + cache_write) // max(1, int(result.num_turns or 1))
         pricing_provider = ""
         if has_tokens and is_modelflare_upstream():
             cost_usd = estimate_cost_usd(
@@ -1276,9 +1277,10 @@ class ClaudeSDKAgent(AgentEngine):
                 cache_write_tokens=cache_write,
                 output_tokens=out_tok,
                 cached_included_in_input=False,
+                context_tokens=avg_ctx,
             )
             cost_estimated = True
-            pricing_provider = "modelflare"
+            pricing_provider = "modelflare-v2"
         elif sdk_cost > 0.0:
             cost_usd = round(sdk_cost, 6)
             cost_estimated = False
@@ -1290,6 +1292,7 @@ class ClaudeSDKAgent(AgentEngine):
                 cache_write_tokens=cache_write,
                 output_tokens=out_tok,
                 cached_included_in_input=False,
+                context_tokens=avg_ctx,
             )
             cost_estimated = True
         else:

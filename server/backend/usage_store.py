@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import datetime
+import os
 import time
 import uuid
 
 from .config import _loads_json
-from .pricing import enrich_stats_with_cost, estimate_cost_usd, get_usd_to_cny, normalize_model_name
+from .pricing import (
+    enrich_stats_with_cost,
+    estimate_cost_usd,
+    get_usd_to_cny,
+    is_modelflare_upstream,
+    lookup_group_ratio,
+    normalize_model_name,
+)
 
-_USAGE_PRICING_VERSION = "modelflare-v1"
+_USAGE_PRICING_VERSION = "modelflare-v2"
 
 SOURCE_LABELS: dict[str, str] = {
     "chat": "主对话",
@@ -44,23 +52,60 @@ class UsageMixin:
             self._backfill_api_usage_locked()
             self._reprice_api_usage_locked()
 
-    def _reprice_api_usage_locked(self):
-        """一次性按 Modelflare 定价重算所有含 token 数据的历史记录。"""
+    def get_modelflare_group(self) -> str:
+        """读取账号级 Modelflare 分组倍率覆盖（回退至环境变量 XUYU_MODELFLARE_GROUP）。"""
+        row = self.q1("SELECT value FROM user_prefs WHERE key='modelflare_group'")
+        val = str(row["value"]).strip() if row and row.get("value") is not None else ""
+        return val or (os.getenv("XUYU_MODELFLARE_GROUP") or "").strip()
+
+    def set_modelflare_group(self, groups: str) -> None:
+        """设置账号级 Modelflare 分组倍率并立即重算历史含 token 记录。"""
+        val = (groups or "").strip().lower()
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES('modelflare_group', ?, ?)",
+                (val, time.time()),
+            )
+            self._reprice_api_usage_locked(force=True)
+
+    def _reprice_api_usage_locked(self, force: bool = False):
+        """按 Modelflare v2 定价（含分组倍率与长上下文阶梯）重算历史记录，并清理旧版无 token 的虚高官方原价行。"""
         row = self.db.execute("SELECT value FROM user_prefs WHERE key='usage_pricing_ver'").fetchone()
-        if row and str(row["value"]) == _USAGE_PRICING_VERSION:
+        if not force and row and str(row["value"]) == _USAGE_PRICING_VERSION:
             return
+        if is_modelflare_upstream():
+            self.db.execute(
+                "DELETE FROM api_usage WHERE estimated=0 AND input_tokens=0 AND output_tokens=0"
+            )
+        group_override = self.get_modelflare_group()
         rows = self.db.execute(
-            "SELECT id, model, input_tokens, cached_input_tokens, output_tokens FROM api_usage "
-            "WHERE input_tokens > 0 OR output_tokens > 0"
+            """SELECT u.id, u.model, u.input_tokens, u.cached_input_tokens, u.output_tokens, m.stats_json
+               FROM api_usage u
+               LEFT JOIN messages m ON m.id = u.msg_id
+               WHERE u.input_tokens > 0 OR u.output_tokens > 0"""
         ).fetchall()
         for r in rows:
-            new_cost = estimate_cost_usd(
-                str(r["model"] or ""),
-                input_tokens=int(r["input_tokens"] or 0),
-                cached_input_tokens=int(r["cached_input_tokens"] or 0),
-                output_tokens=int(r["output_tokens"] or 0),
-                cached_included_in_input=True,
-            )
+            stats = _loads_json(r["stats_json"], {}) if r["stats_json"] else {}
+            if not isinstance(stats, dict):
+                stats = {}
+            base_cost = float(stats.get("base_cost_usd") or 0.0)
+            in_tok = int(r["input_tokens"] or 0)
+            cached_tok = int(r["cached_input_tokens"] or 0)
+            out_tok = int(r["output_tokens"] or 0)
+            turns = max(1, int(stats.get("turns") or 1))
+            if base_cost > 0.0:
+                _, ratio = lookup_group_ratio(str(r["model"] or ""), group_override=group_override)
+                new_cost = round(base_cost * ratio, 6)
+            else:
+                new_cost = estimate_cost_usd(
+                    str(r["model"] or ""),
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cached_included_in_input=True,
+                    context_tokens=in_tok // turns,
+                    group_override=group_override,
+                )
             if new_cost > 0.0:
                 self.db.execute(
                     "UPDATE api_usage SET cost_usd=?, estimated=1 WHERE id=?",
@@ -73,6 +118,8 @@ class UsageMixin:
 
     def _backfill_api_usage_locked(self):
         """幂等补齐历史消息中已有的 stats_json 用量与费用记录。"""
+        group_override = self.get_modelflare_group()
+        mf_mode = is_modelflare_upstream()
         rows = self.db.execute(
             """SELECT m.id AS msg_id, m.conv_id, m.run_id, m.model, m.stats_json, m.created_at,
                       COALESCE(c.ephemeral, 0) AS ephemeral,
@@ -90,13 +137,19 @@ class UsageMixin:
             stats = _loads_json(row["stats_json"], {})
             if not isinstance(stats, dict) or not stats:
                 continue
-            enriched = enrich_stats_with_cost(stats, fallback_model=str(row["model"] or ""))
+            enriched = enrich_stats_with_cost(
+                stats,
+                fallback_model=str(row["model"] or ""),
+                group_override=group_override,
+            )
             if not enriched:
                 continue
             in_tok = max(0, int(enriched.get("input_tokens") or 0))
             cached_tok = max(0, int(enriched.get("cached_input_tokens") or 0))
             out_tok = max(0, int(enriched.get("output_tokens") or 0))
             cost_usd = max(0.0, float(enriched.get("cost_usd") or 0.0))
+            if mf_mode and in_tok <= 0 and out_tok <= 0:
+                continue
             if cost_usd <= 0.0 and in_tok <= 0 and out_tok <= 0:
                 continue
             source = "schedule" if row["is_scheduled"] else ("side_chat" if row["ephemeral"] else "chat")
@@ -307,6 +360,7 @@ class UsageMixin:
 
         return {
             "usd_to_cny": get_usd_to_cny(),
+            "pricing_group": self.get_modelflare_group() or "default (*-stable)",
             "today": self._usage_bucket(today_start),
             "last_7d": self._usage_bucket(last_7d_ts),
             "last_30d": self._usage_bucket(last_30d_ts),

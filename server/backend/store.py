@@ -668,7 +668,11 @@ class UserStore(
                     if it.get("kind") == "step"
                 ]
                 now = snap.finished_at or time.time()
-                final_stats = enrich_stats_with_cost(snap.stats or {}, fallback_model=str(run_row.get("model") or "")) or {}
+                final_stats = enrich_stats_with_cost(
+                    snap.stats or {},
+                    fallback_model=str(run_row.get("model") or ""),
+                    group_override=self.get_modelflare_group(),
+                ) or {}
                 self.db.execute(
                     "UPDATE runs SET status=?, error=?, finished_at=?, progress_text='', step_count=?, rev=? WHERE id=?",
                     (snap.status, snap.error, now, len(steps), snap.rev, run_id),
@@ -1041,7 +1045,11 @@ class UserStore(
             "steps": _loads_json(m.get("steps_json"), []),
             "trace": live_trace if live_trace is not None else self._synthesize_trace(m),
             "thinking": m.get("thinking_text") or "",
-            "stats": enrich_stats_with_cost(_loads_json(m.get("stats_json"), None) or None, fallback_model=str(m.get("model") or "")),
+            "stats": enrich_stats_with_cost(
+                _loads_json(m.get("stats_json"), None) or None,
+                fallback_model=str(m.get("model") or ""),
+                group_override=self.get_modelflare_group(),
+            ),
             "error": error_text,
             "progress": progress,
         }

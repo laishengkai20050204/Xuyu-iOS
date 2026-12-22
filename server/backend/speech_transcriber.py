@@ -472,12 +472,15 @@ def transcribe_audio(
             in_tok = int(usage.get("input_tokens") or 0)
             cached_tok = int(usage.get("cached_input_tokens") or 0)
             out_tok = int(usage.get("output_tokens") or 0)
+            group_override = store.get_modelflare_group() if hasattr(store, "get_modelflare_group") else None
             cost = estimate_cost_usd(
                 used_model,
                 input_tokens=in_tok,
                 cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
                 cached_included_in_input=True,
+                context_tokens=in_tok,
+                group_override=group_override,
             )
             store.record_api_usage(
                 source="stt",

@@ -30,7 +30,7 @@ from openai_codex.client import CodexClient, CodexConfig
 from openai_codex.errors import TransportClosedError
 
 from . import AgentEngine, AgentInput, AgentSnapshot, InputFile, is_openai_model
-from backend.pricing import estimate_cost_usd
+from backend.pricing import estimate_cost_usd, lookup_group_ratio
 from ._common import (
     FORCE_STOP_AFTER,
     HISTORY_CHARS,
@@ -615,6 +615,7 @@ class _CodexTaskState:
     out_tokens: int = 0
     reasoning_tokens: int = 0
     turns: int = 0
+    step_base_cost_usd: float = 0.0
 
 
 class CodexSDKEngine(AgentEngine):
@@ -883,6 +884,7 @@ class CodexSDKEngine(AgentEngine):
             r.out_tokens = 0
             r.reasoning_tokens = 0
             r.turns = 0
+            r.step_base_cost_usd = 0.0
             r.thread_id = None
             r.turn_id = None
 
@@ -1383,14 +1385,20 @@ class CodexSDKEngine(AgentEngine):
             out_tok = rec.out_tokens
             reasoning_tok = rec.reasoning_tokens
             turns = rec.turns or 1
-        cost_usd = estimate_cost_usd(
-            model_id,
-            input_tokens=in_tok,
-            cached_input_tokens=cached_tok,
-            output_tokens=out_tok,
-            cached_included_in_input=True,
-        )
-        return {
+            base_cost = rec.step_base_cost_usd
+        if base_cost > 0.0:
+            _, ratio = lookup_group_ratio(model_id)
+            cost_usd = round(base_cost * ratio, 6)
+        else:
+            cost_usd = estimate_cost_usd(
+                model_id,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                cached_included_in_input=True,
+                context_tokens=in_tok // max(1, turns),
+            )
+        out: dict[str, Any] = {
             "duration_ms": int((time.time() - t0) * 1000),
             "turns": turns,
             "input_tokens": in_tok,
@@ -1399,9 +1407,12 @@ class CodexSDKEngine(AgentEngine):
             "reasoning_tokens": reasoning_tok,
             "cost_usd": cost_usd,
             "cost_estimated": True,
-            "pricing_provider": "modelflare",
+            "pricing_provider": "modelflare-v2",
             "model": model_id,
         }
+        if base_cost > 0.0:
+            out["base_cost_usd"] = round(base_cost, 6)
+        return out
 
     async def _consume_turn(
         self,
@@ -1442,12 +1453,26 @@ class CodexSDKEngine(AgentEngine):
                     self._handle_item_completed(rec, it)
                 elif method == "thread/tokenUsage/updated":
                     last = payload.token_usage.last
+                    s_in = int(getattr(last, "input_tokens", 0) or 0)
+                    s_cached = int(getattr(last, "cached_input_tokens", 0) or 0)
+                    s_out = int(getattr(last, "output_tokens", 0) or 0)
+                    s_reason = int(getattr(last, "reasoning_output_tokens", 0) or 0)
+                    step_base = estimate_cost_usd(
+                        model_id,
+                        input_tokens=s_in,
+                        cached_input_tokens=s_cached,
+                        output_tokens=s_out,
+                        cached_included_in_input=True,
+                        context_tokens=s_in,
+                        apply_group_ratio=False,
+                    )
                     with self._lock:
                         rec.turns += 1
-                        rec.in_tokens += int(getattr(last, "input_tokens", 0) or 0)
-                        rec.cached_tokens += int(getattr(last, "cached_input_tokens", 0) or 0)
-                        rec.out_tokens += int(getattr(last, "output_tokens", 0) or 0)
-                        rec.reasoning_tokens += int(getattr(last, "reasoning_output_tokens", 0) or 0)
+                        rec.in_tokens += s_in
+                        rec.cached_tokens += s_cached
+                        rec.out_tokens += s_out
+                        rec.reasoning_tokens += s_reason
+                        rec.step_base_cost_usd += step_base
                 elif method == "turn/completed":
                     turn = payload.turn
                     status = _enum_val(turn.status)

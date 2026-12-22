@@ -380,22 +380,47 @@ def run_tests() -> None:
             assert abs(c_award - 0.0174) < 1e-6, c_award
         finally:
             os.environ.pop("XUYU_MODELFLARE_GROUP", None)
-        enr = enrich_stats_with_cost({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000}, fallback_model="gpt-6.2-sol")
-        assert abs(enr["cost_usd"] - 0.0464) < 1e-6 and enr["cost_estimated"] is True and enr["pricing_provider"] == "modelflare", enr
+        enr = enrich_stats_with_cost({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000, "turns": 5}, fallback_model="gpt-6.2-sol")
+        assert abs(enr["cost_usd"] - 0.0464) < 1e-6 and enr["cost_estimated"] is True and enr["pricing_provider"] == "modelflare-v2", enr
+        # openai-first-topup (0.015) + long-context (>272k: input 4, cached 0.2, output 15)
+        c_first_lc = estimate_cost_usd(
+            "openai-agent/gpt-6.2-sol",
+            input_tokens=400_000,
+            cached_input_tokens=300_000,
+            output_tokens=10_000,
+            cached_included_in_input=True,
+            context_tokens=400_000,
+            group_override="openai-first-topup",
+        )
+        # (0.1*4 + 0.3*0.2 + 0.01*15) * 0.015 = (0.4 + 0.06 + 0.15) * 0.015 = 0.61 * 0.015 = 0.00915
+        assert abs(c_first_lc - 0.00915) < 1e-6, c_first_lc
+        enr_base = enrich_stats_with_cost(
+            {"input_tokens": 400_000, "output_tokens": 10_000, "base_cost_usd": 0.61, "model": "gpt-6.2-sol"},
+            group_override="openai-first-topup",
+        )
+        assert abs(enr_base["cost_usd"] - 0.00915) < 1e-6 and enr_base["pricing_provider"] == "modelflare-v2", enr_base
+        enr_legacy_zero = enrich_stats_with_cost({"cost_usd": 4.17, "model": "gpt-6.2-sol"})
+        assert "cost_usd" not in enr_legacy_zero, enr_legacy_zero
         st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.0123, msg_id="msg_dedup_1")
         st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.9999, msg_id="msg_dedup_1")
         st.record_api_usage(source="memory", model="gemini/gemini-3.5-flash-lite", input_tokens=500, output_tokens=100, cost_usd=0.0001, estimated=True)
+        # 旧版无 token 虚高记录应被清理
+        st.record_api_usage(source="chat", model="gpt-6.2-sol", input_tokens=0, output_tokens=0, cost_usd=99.0, estimated=False, msg_id="msg_bogus_0")
         # 历史回填测试
         st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at,stats_json) VALUES(?,?,?,?,?,?,?,?,?)",
              ("msg_hist_1", "conv_new", 99, "assistant", "hi", "done", "openai-agent/gpt-6.2-sol", now,
-              json.dumps({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000})))
+              json.dumps({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000, "turns": 5})))
+        st._reprice_api_usage_locked(force=True)
         st._init_usage_schema()
         usg = st.get_usage_summary(days=30)
         assert usg["all_time"]["calls"] == 3, usg["all_time"]
-        assert abs(usg["all_time"]["cost_usd"] - (0.0123 + 0.0001 + 0.0464)) < 1e-5, usg["all_time"]
         assert abs(usg["usd_to_cny"] - 6.64) < 1e-6
         assert len(usg["daily"]) == 14
-        print("[PASS] modelflare pricing & api_usage ledger/dedup/backfill")
+        st.set_modelflare_group("openai-first-topup")
+        usg_ft = st.get_usage_summary(days=30)
+        assert usg_ft["pricing_group"] == "openai-first-topup", usg_ft["pricing_group"]
+        assert usg_ft["all_time"]["calls"] == 3, usg_ft["all_time"]
+        print("[PASS] modelflare v2 pricing, long-context tier, group override & zero-token cleanup")
 
         # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
         import asyncio

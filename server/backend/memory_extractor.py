@@ -330,6 +330,7 @@ def _record_aux_usage(store, *, source: str, used_model: str, usage: dict[str, A
         cw_tok = int(usage.get("cache_write_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
         cached_incl = bool(usage.get("cached_included_in_input", True))
+        group_override = store.get_modelflare_group() if hasattr(store, "get_modelflare_group") else None
         cost = estimate_cost_usd(
             used_model,
             input_tokens=in_tok,
@@ -337,6 +338,8 @@ def _record_aux_usage(store, *, source: str, used_model: str, usage: dict[str, A
             cache_write_tokens=cw_tok,
             output_tokens=out_tok,
             cached_included_in_input=cached_incl,
+            context_tokens=in_tok if cached_incl else (in_tok + cached_tok + cw_tok),
+            group_override=group_override,
         )
         total_in = in_tok if cached_incl else (in_tok + cached_tok + cw_tok)
         store.record_api_usage(
