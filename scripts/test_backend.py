@@ -179,7 +179,10 @@ def run_tests() -> None:
             ext_mod.call_fast_llm = orig_llm
         print("[PASS] auto title generation & manual lock")
 
-        # 9) 多模态 AI 语音转写：静音哨兵清理、词库提示注入与体积校验
+        # 9) AI 语音转写：本地 SenseVoice 优先、长音频切分、术语修正与 Gemini 回退
+        import io as _io
+        import wave as _wave
+        import numpy as _np
         import backend.speech_transcriber as stt_mod
         assert stt_mod._clean_transcript("[EMPTY]") == ""
         assert stt_mod._clean_transcript("[SILENCE]") == ""
@@ -187,15 +190,46 @@ def run_tests() -> None:
         assert stt_mod._clean_transcript("无有效人声。") == ""
         assert stt_mod._clean_transcript("```text\n帮我检查 Docker 和 MCP 配置。\n```") == "帮我检查 Docker 和 MCP 配置。"
         assert stt_mod._clean_transcript("「今天用 SideStore 更新絮语」") == "今天用 SideStore 更新絮语"
+        assert stt_mod._polish_tech_terms("帮我看下 docker 和 sidestore 的 api") == "帮我看下 Docker 和 SideStore 的 API"
+
+        # 校验 WAV 解码与长音频切分
+        def _make_wav_bytes(secs: float, sr: int = 16000) -> bytes:
+            b = _io.BytesIO()
+            samples = _np.zeros(int(sr * secs), dtype="<i2")
+            with _wave.open(b, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(samples.tobytes())
+            return b.getvalue()
+
+        short_arr, short_sr = stt_mod._decode_wav_mono_float32(_make_wav_bytes(1.0))
+        assert short_sr == 16000 and len(stt_mod._split_audio_chunks(short_arr, short_sr)) == 1
+        long_arr, long_sr = stt_mod._decode_wav_mono_float32(_make_wav_bytes(35.0))
+        assert len(stt_mod._split_audio_chunks(long_arr, long_sr)) == 2
 
         st.create_or_update_memory("正在维护 Xuyu-iOS 量化项目", category="project", pinned=True, source="manual")
         captured_stt: list[tuple[bytes, str, str]] = []
         orig_stt = stt_mod.call_gemini_audio_stt
+        orig_local = stt_mod.call_local_sense_voice
+        orig_has_local = stt_mod._has_local_model
         try:
+            # 9a) 本地 SenseVoice 优先（跳过 Gemini）
+            stt_mod._has_local_model = lambda: True
+            stt_mod.call_local_sense_voice = lambda b: ("本地识别 sidestore 完成。", "local/sense-voice-int8")
+            stt_mod.call_gemini_audio_stt = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不应调用 Gemini"))
+            res_local = stt_mod.transcribe_audio(st, b"RIFFfakewavdata", mime="audio/x-wav; charset=binary")
+            assert res_local["model"] == "local/sense-voice-int8" and "本地识别" in res_local["text"], res_local
+
+            # 9b) 本地失败自动回退 Gemini
+            def _boom(_b):
+                raise RuntimeError("local boom")
+
             def _fake_stt(audio_bytes, mime, vocab_hint=""):
                 captured_stt.append((audio_bytes, mime, vocab_hint))
-                return "帮我看看 Xuyu-iOS 的 Docker 日志。", "gemini-3.5-flash-lite"
+                return "帮我看看 Xuyu-iOS 的 docker 日志。", "gemini-3.5-flash-lite"
 
+            stt_mod.call_local_sense_voice = _boom
             stt_mod.call_gemini_audio_stt = _fake_stt
             res = stt_mod.transcribe_audio(st, b"RIFFfakewavdata", mime="audio/x-wav; charset=binary", hint="部署排查")
             assert res["text"] == "帮我看看 Xuyu-iOS 的 Docker 日志。", res
@@ -212,7 +246,9 @@ def run_tests() -> None:
                     pass
         finally:
             stt_mod.call_gemini_audio_stt = orig_stt
-        print("[PASS] AI audio transcription cleaning, vocab hints & validation")
+            stt_mod.call_local_sense_voice = orig_local
+            stt_mod._has_local_model = orig_has_local
+        print("[PASS] AI audio transcription (local SenseVoice + chunking + Gemini fallback)")
 
         st.db.close()
         st_safe.db.close()

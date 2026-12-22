@@ -1,17 +1,27 @@
-"""多模态 AI 语音转写模块（基于 Gemini 原生音频输入 + 个人长期记忆词库提示）。"""
+"""多引擎 AI 语音转写模块：优先本地 sherpa-onnx SenseVoiceSmall INT8（~0.3–0.8s，零费用），异常或非 WAV 自动回退 Gemini。"""
 from __future__ import annotations
 
 import base64
+import gc
+import io
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
+import wave
 
 from .config import log
 
 MAX_AUDIO_BYTES = 12 * 1024 * 1024  # 12 MB（约 6 分钟以上 16kHz 单声道 16-bit PCM WAV）
+
+SENSE_VOICE_DIR = os.getenv("XUYU_SENSE_VOICE_DIR", "/opt/xuyu-backend/models/sense-voice")
+STT_ENGINE = os.getenv("XUYU_STT_ENGINE", "local").strip().lower()
+_IDLE_UNLOAD_SEC = max(60, int(os.getenv("XUYU_STT_IDLE_SEC", "600")))
+_LOCAL_MODEL_NAME = "local/sense-voice-int8"
+_SILENCE_RMS_THRESHOLD = 0.0025
 
 _MIME_ALIASES = {
     "audio/x-wav": "audio/wav",
@@ -68,6 +78,36 @@ _SILENCE_MARKERS = {
     "【空】",
 }
 
+_TECH_TERM_MAP: tuple[tuple[str, str], ...] = (
+    ("sidestore", "SideStore"),
+    ("modelflare", "Modelflare"),
+    ("github", "GitHub"),
+    ("iphone", "iPhone"),
+    ("macos", "macOS"),
+    ("ios", "iOS"),
+    ("docker", "Docker"),
+    ("python", "Python"),
+    ("sqlite", "SQLite"),
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("gemini", "Gemini"),
+    ("openai", "OpenAI"),
+    ("oauth", "OAuth"),
+    ("xuyu", "Xuyu"),
+    ("mcp", "MCP"),
+    ("api", "API"),
+)
+_TECH_TERM_PATTERNS = [
+    (re.compile(rf"(?<![A-Za-z0-9_]){re.escape(k)}(?![A-Za-z0-9_])", re.I), v)
+    for k, v in _TECH_TERM_MAP
+]
+
+_local_lock = threading.Lock()
+_infer_lock = threading.Lock()
+_local_recognizer = None
+_local_last_used = 0.0
+_unload_timer: threading.Timer | None = None
+
 
 def _normalize_mime(mime: str) -> str:
     raw = (mime or "").split(";")[0].strip().lower()
@@ -76,6 +116,194 @@ def _normalize_mime(mime: str) -> str:
     if raw not in ALLOWED_AUDIO_MIMES:
         raise ValueError(f"不支持的音频格式：{raw}")
     return _MIME_ALIASES.get(raw, raw)
+
+
+def _polish_tech_terms(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    for pat, repl in _TECH_TERM_PATTERNS:
+        s = pat.sub(repl, s)
+    return s
+
+
+def _local_model_paths() -> tuple[str, str]:
+    model_path = os.path.join(SENSE_VOICE_DIR, "model.int8.onnx")
+    if not os.path.isfile(model_path):
+        alt = os.path.join(SENSE_VOICE_DIR, "model.onnx")
+        if os.path.isfile(alt):
+            model_path = alt
+    tokens_path = os.path.join(SENSE_VOICE_DIR, "tokens.txt")
+    return model_path, tokens_path
+
+
+def _has_local_model() -> bool:
+    mp, tp = _local_model_paths()
+    return os.path.isfile(mp) and os.path.isfile(tp)
+
+
+def _schedule_idle_unload() -> None:
+    global _unload_timer
+    if _unload_timer is not None:
+        try:
+            _unload_timer.cancel()
+        except Exception:
+            pass
+    timer = threading.Timer(_IDLE_UNLOAD_SEC, _maybe_unload_local_recognizer)
+    timer.daemon = True
+    timer.name = "stt-idle-unload"
+    _unload_timer = timer
+    timer.start()
+
+
+def _maybe_unload_local_recognizer() -> None:
+    global _local_recognizer, _unload_timer
+    with _local_lock:
+        if _local_recognizer is None:
+            _unload_timer = None
+            return
+        idle = time.monotonic() - _local_last_used
+        if idle < _IDLE_UNLOAD_SEC - 1.0:
+            _schedule_idle_unload()
+            return
+        _local_recognizer = None
+        _unload_timer = None
+    gc.collect()
+    log(f"[stt] 已闲置释放本地 SenseVoice 模型（idle={idle:.0f}s）")
+
+
+def _get_local_recognizer():
+    global _local_recognizer, _local_last_used
+    with _local_lock:
+        if _local_recognizer is None:
+            import sherpa_onnx
+
+            model_path, tokens_path = _local_model_paths()
+            if not (os.path.isfile(model_path) and os.path.isfile(tokens_path)):
+                raise FileNotFoundError(f"SenseVoice 模型缺失：{SENSE_VOICE_DIR}")
+            t0 = time.monotonic()
+            threads = max(1, min(4, os.cpu_count() or 2))
+            _local_recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=model_path,
+                tokens=tokens_path,
+                language="auto",
+                use_itn=True,
+                num_threads=threads,
+                provider="cpu",
+            )
+            log(f"[stt] 已加载本地 SenseVoiceSmall INT8（threads={threads}，{(time.monotonic()-t0)*1000:.0f}ms）")
+        _local_last_used = time.monotonic()
+        _schedule_idle_unload()
+        return _local_recognizer
+
+
+def _decode_wav_mono_float32(audio_bytes: bytes):
+    import numpy as np
+
+    with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sample_width = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+
+    if channels <= 0 or sample_rate <= 0 or not raw:
+        return np.zeros(0, dtype=np.float32), max(1, sample_rate)
+
+    if sample_width == 2:
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sample_width == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sample_width == 4:
+        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"不支持的 WAV 位深：{sample_width * 8}-bit")
+
+    if channels > 1:
+        usable = (data.size // channels) * channels
+        data = data[:usable].reshape(-1, channels).mean(axis=1)
+    return data.astype(np.float32, copy=False), int(sample_rate)
+
+
+def _split_audio_chunks(samples, sample_rate: int, max_sec: float = 25.0) -> list:
+    if sample_rate <= 0 or samples.size == 0:
+        return []
+    max_len = int(max_sec * sample_rate)
+    if samples.size <= max_len:
+        return [samples]
+
+    import numpy as np
+
+    min_len = int(18.0 * sample_rate)
+    win = max(1, int(0.2 * sample_rate))
+    chunks: list = []
+    pos = 0
+    total = samples.size
+    while pos < total:
+        if total - pos <= max_len:
+            chunks.append(samples[pos:])
+            break
+        search_start = pos + min_len
+        search_end = pos + max_len
+        region = samples[search_start:search_end]
+        best_cut = search_end
+        if region.size >= win:
+            # 用 200ms 滑动窗口能量最小值寻找自然停顿处切分
+            sq = region * region
+            csum = np.cumsum(np.concatenate(([0.0], sq)))
+            energies = csum[win:] - csum[:-win]
+            min_idx = int(np.argmin(energies))
+            best_cut = search_start + min_idx + win // 2
+        chunks.append(samples[pos:best_cut])
+        pos = best_cut
+    return chunks
+
+
+def _join_chunk_texts(parts: list[str]) -> str:
+    out = ""
+    for p in parts:
+        t = p.strip()
+        if not t:
+            continue
+        if not out:
+            out = t
+        elif out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+            out += " " + t
+        else:
+            out += t
+    return out
+
+
+def call_local_sense_voice(audio_bytes: bytes) -> tuple[str, str]:
+    """使用本地 SenseVoiceSmall INT8 识别 WAV 音频，返回 (text, used_model)。"""
+    import numpy as np
+
+    samples, sample_rate = _decode_wav_mono_float32(audio_bytes)
+    if samples.size == 0:
+        return "", _LOCAL_MODEL_NAME
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms < _SILENCE_RMS_THRESHOLD:
+        return "", _LOCAL_MODEL_NAME
+
+    chunks = _split_audio_chunks(samples, sample_rate, max_sec=25.0)
+    recognizer = _get_local_recognizer()
+    texts: list[str] = []
+    with _infer_lock:
+        for chunk in chunks:
+            stream = recognizer.create_stream()
+            stream.accept_waveform(sample_rate, chunk)
+            recognizer.decode_stream(stream)
+            piece = _clean_transcript(getattr(stream.result, "text", "") or "")
+            if piece:
+                texts.append(piece)
+
+    global _local_last_used
+    with _local_lock:
+        _local_last_used = time.monotonic()
+        _schedule_idle_unload()
+
+    merged = _polish_tech_terms(_join_chunk_texts(texts))
+    return merged, _LOCAL_MODEL_NAME
 
 
 def _pick_stt_models() -> list[str]:
@@ -203,7 +431,7 @@ def transcribe_audio(
     mime: str = "audio/wav",
     hint: str = "",
 ) -> dict:
-    """校验音频并调用 Gemini 多模态语音转写。"""
+    """校验音频并转写：默认优先本地 SenseVoiceSmall INT8，异常或非 WAV 自动回退 Gemini。"""
     t0 = time.monotonic()
     if not audio_bytes:
         raise ValueError("音频内容为空，请重新录音。")
@@ -211,9 +439,22 @@ def transcribe_audio(
         raise ValueError("录音文件太大，请控制在 6 分钟以内。")
 
     norm_mime = _normalize_mime(mime)
+    if STT_ENGINE != "gemini" and norm_mime == "audio/wav" and _has_local_model():
+        try:
+            text, used_model = call_local_sense_voice(audio_bytes)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            return {
+                "text": text,
+                "model": used_model,
+                "elapsed_ms": elapsed_ms,
+                "bytes": len(audio_bytes),
+            }
+        except Exception as e:
+            log(f"[stt] local SenseVoice failed, falling back to Gemini: {type(e).__name__}: {e}")
+
     vocab_hint = _build_vocab_hint(store, extra_hint=hint)
     raw_text, used_model = call_gemini_audio_stt(audio_bytes, norm_mime, vocab_hint=vocab_hint)
-    text = _clean_transcript(raw_text)
+    text = _polish_tech_terms(_clean_transcript(raw_text))
     elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
     return {
         "text": text,
