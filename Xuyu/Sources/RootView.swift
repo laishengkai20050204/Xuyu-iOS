@@ -36,16 +36,7 @@ struct RootView: View {
     private var activeDraftKey: String { store.currentID ?? "__new__" }
 
     private var hasRunningSubagent: Bool {
-        guard let msgs = store.current?.messages else { return false }
-        return msgs.contains { m in
-            guard m.role == .assistant else { return false }
-            let subRunning = m.trace.contains { t in
-                t.kind == "step" && (t.running ?? false) && (
-                    t.name == "Agent" || t.name == "Task" || (t.name?.hasPrefix("Agent.") ?? false) || t.name == "spawnAgent" || t.name == "collabAgentToolCall"
-                )
-            }
-            return subRunning
-        }
+        SubagentRecord.hasRunning(in: store.current?.messages ?? [])
     }
 
     private var activeDraft: Binding<String> {
