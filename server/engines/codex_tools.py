@@ -1,0 +1,207 @@
+"""Codex SDK 动态业务工具分发器（联网检索、跨对话搜索、工件/卡片/提问、记忆与定时任务）。"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ._common import (
+    build_ask_user_card,
+    build_card_dict,
+    build_emit_artifact_ref,
+    fetch_url_text,
+    read_artifact_state_text,
+    read_memory_text,
+    write_memory_text,
+)
+from .claude_sdk import modelflare_web_search
+
+
+def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tuple[str, bool]:
+    inspector = engine.inspector
+    inp = rec.inp
+    args = arguments if isinstance(arguments, dict) else {}
+    cur_conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+
+    try:
+        if tool_name == "web_search":
+            q = str(args.get("query") or "").strip()
+            if not q:
+                return "搜索关键词不能为空。", False
+            res = modelflare_web_search(q)
+            failed = res.startswith("联网搜索失败") or res.startswith("联网搜索未配置")
+            return res, not failed
+
+        if tool_name == "fetch_url":
+            return fetch_url_text(str(args.get("url") or ""), allow_private=True), True
+
+        if tool_name == "search_conversations":
+            if inspector is None:
+                return "当前未接入历史对话查询。", False
+            return inspector.search_conversations(
+                user_id=inp.user_id,
+                query=str(args.get("query") or "").strip(),
+                limit=args.get("limit", 8),
+                exclude_conv_id=cur_conv_id,
+            ), True
+
+        if tool_name == "recent_conversations":
+            if inspector is None:
+                return "当前未接入历史对话查询。", False
+            return inspector.recent_conversations(
+                user_id=inp.user_id,
+                limit=args.get("limit", 10),
+                exclude_conv_id=cur_conv_id,
+            ), True
+
+        if tool_name == "read_conversation":
+            if inspector is None:
+                return "当前未接入历史对话查询。", False
+            return inspector.read_conversation(
+                user_id=inp.user_id,
+                conversation=str(args.get("conversation") or "").strip(),
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 12),
+                from_end=bool(args.get("from_end", False)),
+            ), True
+
+        if tool_name == "list_tasks":
+            if inspector is None:
+                return "当前未接入任务查询。", False
+            return inspector.describe_tasks(user_id=inp.user_id, current_task=rec.task_id), True
+
+        if tool_name == "task_detail":
+            if inspector is None:
+                return "当前未接入任务查询。", False
+            return inspector.task_detail(user_id=inp.user_id, key=str(args.get("conversation") or "").strip()), True
+
+        if tool_name == "create_schedule":
+            if inspector is None:
+                return "当前未接入定时任务服务。", False
+            conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+            return inspector.create_schedule(
+                user_id=inp.user_id,
+                name=str(args.get("name") or "").strip(),
+                prompt=str(args.get("prompt") or "").strip(),
+                schedule_kind=str(args.get("schedule_kind") or "daily").strip(),
+                time_spec=str(args.get("time_spec") or "").strip(),
+                model=inp.model,
+                target_conv_id=conv_id,
+            ), True
+
+        if tool_name == "list_schedules":
+            if inspector is None:
+                return "当前未接入定时任务服务。", False
+            return inspector.list_schedules(user_id=inp.user_id), True
+
+        if tool_name == "delete_schedule":
+            if inspector is None:
+                return "当前未接入定时任务服务。", False
+            return inspector.delete_schedule(
+                user_id=inp.user_id,
+                schedule_id=str(args.get("schedule_id") or "").strip(),
+            ), True
+
+        if tool_name == "emit_artifact":
+            ref, msg = build_emit_artifact_ref(
+                inp,
+                file_path=str(args.get("file_path") or ""),
+                title=str(args.get("title") or ""),
+                kind=str(args.get("kind") or ""),
+                mode=str(args.get("mode") or ""),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+                description=str(args.get("description") or ""),
+            )
+            if ref is None:
+                return msg, False
+            engine._mutate(rec, lambda r: r.snapshot.artifacts.append(ref))
+            return msg, True
+
+        if tool_name == "emit_card":
+            card, msg = build_card_dict(
+                title=str(args.get("title") or "摘要"),
+                card_type=str(args.get("card_type") or "key_value"),
+                items_json=str(args.get("items_json") or "[]"),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+            )
+            if card is None:
+                return msg, False
+            engine._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return msg, True
+
+        if tool_name == "ask_user":
+            card, msg = build_ask_user_card(
+                title=str(args.get("title") or "请确认以下信息"),
+                fields_json=str(args.get("fields_json") or "[]"),
+                description=str(args.get("description") or ""),
+                submit_label=str(args.get("submit_label") or "提交并继续"),
+            )
+            if card is None:
+                return msg, False
+            engine._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return msg, True
+
+        if tool_name == "read_artifact_state":
+            return read_artifact_state_text(inp, str(args.get("artifact_id") or ""))
+
+        if tool_name == "read_memory":
+            if inspector is not None:
+                return inspector.read_memories(user_id=inp.user_id)
+            return read_memory_text(inp.memory_path)
+
+        if tool_name == "search_memory":
+            if inspector is None:
+                return "当前未接入记忆检索服务。", False
+            return inspector.search_memory(
+                user_id=inp.user_id,
+                query=str(args.get("query") or "").strip(),
+                category=str(args.get("category") or "").strip(),
+            )
+
+        if tool_name == "save_memory":
+            if not inp.memory_enabled:
+                return "当前账号已关闭长期记忆功能。", False
+            if inp.memory_read_only:
+                return "临时对话中长期记忆为只读，无法写入。", False
+            if inspector is None:
+                return "当前未接入记忆保存服务。", False
+            conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+            return inspector.save_memory(
+                user_id=inp.user_id,
+                content=str(args.get("content") or ""),
+                category=str(args.get("category") or "profile"),
+                memory_id=str(args.get("memory_id") or ""),
+                source_conv_id=conv_id,
+            )
+
+        if tool_name == "delete_memory":
+            if not inp.memory_enabled:
+                return "当前账号已关闭长期记忆功能。", False
+            if inp.memory_read_only:
+                return "临时对话中长期记忆为只读，无法删除。", False
+            if inspector is None:
+                return "当前未接入记忆删除服务。", False
+            return inspector.delete_memory(
+                user_id=inp.user_id,
+                memory_id=str(args.get("memory_id") or "").strip(),
+            )
+
+        if tool_name == "update_memory":
+            if not inp.memory_enabled:
+                return "当前账号已关闭长期记忆功能。", False
+            if inp.memory_read_only:
+                return "临时对话中长期记忆为只读，无法写入。", False
+            if inspector is not None:
+                conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+                return inspector.save_memory(
+                    user_id=inp.user_id,
+                    content=str(args.get("content") or ""),
+                    category="profile",
+                    source_conv_id=conv_id,
+                )
+            return write_memory_text(inp.memory_path, str(args.get("content") or ""))
+
+        return f"未知的动态工具：{tool_name}", False
+    except Exception as e:
+        return f"工具 {tool_name} 执行失败：{type(e).__name__}: {e}", False
