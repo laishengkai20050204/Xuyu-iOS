@@ -22,7 +22,6 @@ struct InputBar: View {
     @Binding var editingMessage: EditingMessageTarget?
     var focused: FocusState<Bool>.Binding
     let openSettings: () -> Void
-    var onOpenVoice: (() -> Void)? = nil
 
     @State private var textBeforeSpeech = ""
     @State private var uploads: [PendingUpload] = []
@@ -317,46 +316,28 @@ struct InputBar: View {
             .buttonStyle(PressableStyle(scale: 0.92))
             .accessibilityLabel("停止")
         } else {
-            HStack(spacing: 6) {
-                Button {
-                    Haptics.tap()
-                    if speech.isRecording {
-                        speech.stop()
-                    } else {
-                        textBeforeSpeech = text
-                        speech.start()
-                    }
-                } label: {
-                    Image(systemName: speech.isRecording ? "stop.fill" : "mic")
-                        .font(.system(size: speech.isRecording ? 12 : 16, weight: speech.isRecording ? .bold : .medium))
-                        .foregroundStyle(speech.isRecording ? Theme.onAccent : Theme.ink)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            speech.isRecording ? Theme.accent : Color.clear,
-                            in: Circle()
-                        )
-                        .contentShape(Circle())
+            Button {
+                Haptics.tap()
+                if speech.isRecording {
+                    speech.stop()
+                } else {
+                    textBeforeSpeech = text
+                    speech.start()
                 }
-                .buttonStyle(PressableStyle(scale: 0.92))
-                .accessibilityLabel(speech.isRecording ? "停止语音输入" : "语音输入")
-
-                if !speech.isRecording, let onOpenVoice {
-                    Button {
-                        Haptics.tap()
-                        dismissKeyboard()
-                        onOpenVoice()
-                    } label: {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Theme.onAccent)
-                            .frame(width: 34, height: 34)
-                            .background(Theme.accent, in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(PressableStyle(scale: 0.92))
-                    .accessibilityLabel("语音陪伴")
-                }
+            } label: {
+                Image(systemName: speech.isRecording ? "waveform" : "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(speech.isRecording ? Theme.onAccent : Theme.ink)
+                    .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        speech.isRecording ? Theme.accent : Color.clear,
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
             }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
         }
     }
 

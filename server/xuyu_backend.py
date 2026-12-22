@@ -130,9 +130,6 @@ ROUTES = [
     ("POST", re.compile(rf"^/v2/schedules/{ID_RE}/run$"), "run_schedule"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
-    ("GET", re.compile(r"^/v2/voice/voices$"), "voice_voices"),
-    ("POST", re.compile(r"^/v2/voice/turn$"), "voice_turn"),
-    ("POST", re.compile(r"^/v2/voice/tts$"), "voice_tts"),
 ]
 
 
@@ -334,52 +331,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(404, "没有可提炼的对话。")
         res = extract_and_apply(self.store, conv_id, force=bool(body.get("force", True)))
         self._send(200 if res.get("ok") else 502, res)
-
-    def r_voice_voices(self, query):
-        from backend.voice_companion import PERSONA_PRESETS, VOICE_PRESETS
-        self._send(200, {"voices": VOICE_PRESETS, "personas": PERSONA_PRESETS})
-
-    def r_voice_turn(self, query):
-        from backend.voice_companion import handle_voice_turn
-        body = self._body()
-        try:
-            res = handle_voice_turn(
-                self.store,
-                conv_id=str(body.get("conv_id") or ""),
-                text=str(body.get("text") or ""),
-                voice=str(body.get("voice") or ""),
-                persona=str(body.get("persona") or ""),
-                rate=str(body.get("rate") or ""),
-            )
-        except RuntimeError as e:
-            return self._err(502, str(e))
-        self._send(200, res)
-
-    def r_voice_tts(self, query):
-        from backend.voice_companion import synthesize_speech
-        body = self._body()
-        text = str(body.get("text") or "").strip()
-        if not text:
-            return self._err(400, "缺少要朗读的文本。")
-        if len(text) > 1500:
-            text = text[:1500]
-        try:
-            audio = synthesize_speech(
-                text,
-                voice=str(body.get("voice") or ""),
-                rate=str(body.get("rate") or ""),
-            )
-        except Exception as e:
-            log(f"[voice] /v2/voice/tts error: {type(e).__name__}: {e}")
-            return self._err(502, "语音合成暂时不可用。")
-        if not audio:
-            return self._err(502, "语音合成返回为空。")
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Content-Length", str(len(audio)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(audio)
 
     def r_list_mcp(self, query):
         self._send(200, {

@@ -179,65 +179,6 @@ def run_tests() -> None:
             ext_mod.call_fast_llm = orig_llm
         print("[PASS] auto title generation & manual lock")
 
-        # 9) 实时语音陪伴：文本清理、分句、多轮上下文、长期记忆注入与 MP3 返回
-        import base64
-        import backend.voice_companion as voice_mod
-        assert voice_mod.clean_for_tts("**你好**（轻笑），看 [这里](https://example.com)！```py\nx=1\n```") == "你好，看 这里！"
-        chunks = voice_mod.split_spoken_sentences("今天天气真不错。晚上想去公园散步吗？顺便买杯热饮吧。")
-        assert len(chunks) >= 2 and "今天天气真不错。" in chunks[0], chunks
-
-        st.create_or_update_memory("喜欢晚上散步", category="preference", pinned=True, source="manual")
-        captured_prompts: list[tuple[str, list[dict]]] = []
-        orig_voice_llm = voice_mod.call_voice_llm
-        orig_voice_tts = voice_mod.synthesize_speech
-        orig_sched_title = voice_mod.schedule_title_generation
-        orig_sched_ext = voice_mod.schedule_extraction
-        try:
-            def _fake_llm(sys_p, msgs):
-                captured_prompts.append((sys_p, list(msgs)))
-                return "听起来很惬意呀。**晚上散步**挺解压的。", "mock/voice-fast"
-
-            voice_mod.call_voice_llm = _fake_llm
-            voice_mod.synthesize_speech = lambda text, voice="", rate="": b"ID3\x03\x00\x00\x00fake-mp3-data"
-            voice_mod.schedule_title_generation = lambda *a, **kw: None
-            voice_mod.schedule_extraction = lambda *a, **kw: None
-
-            r1 = voice_mod.handle_voice_turn(
-                st,
-                conv_id="",
-                text="今天好累啊",
-                voice="zh-CN-YunxiNeural",
-                persona="warm",
-            )
-            assert r1["conv_id"].startswith("c_"), r1
-            assert r1["voice"] == "zh-CN-YunxiNeural"
-            assert "**" not in r1["reply"], r1["reply"]
-            assert base64.b64decode(r1["first_audio_b64"]).startswith(b"ID3"), r1
-            assert r1["first_audio_covers_all"] is True
-            assert "喜欢晚上散步" in captured_prompts[0][0], captured_prompts[0][0]
-
-            r2 = voice_mod.handle_voice_turn(
-                st,
-                conv_id=r1["conv_id"],
-                text="那我一会儿出门走走",
-                voice="invalid-voice-id",
-                persona="casual",
-            )
-            assert r2["conv_id"] == r1["conv_id"]
-            assert r2["voice"] == voice_mod.DEFAULT_VOICE_ID
-            assert len(captured_prompts[1][1]) == 3, captured_prompts[1][1]
-            assert captured_prompts[1][1][0]["content"] == "今天好累啊"
-            assert captured_prompts[1][1][1]["role"] == "assistant"
-            assert captured_prompts[1][1][2]["content"] == "那我一会儿出门走走"
-        finally:
-            voice_mod.call_voice_llm = orig_voice_llm
-            voice_mod.synthesize_speech = orig_voice_tts
-            voice_mod.schedule_title_generation = orig_sched_title
-            voice_mod.schedule_extraction = orig_sched_ext
-
-        assert len(voice_mod.VOICE_PRESETS) == 5 and len(voice_mod.PERSONA_PRESETS) == 3
-        print("[PASS] voice companion cleaning, multi-turn history, memory & TTS")
-
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

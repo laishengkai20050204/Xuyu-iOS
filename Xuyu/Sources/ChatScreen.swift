@@ -15,7 +15,6 @@ struct ChatScreen: View {
     let openSideChat: (String?) -> Void
     let openSettings: () -> Void
     let onNewChat: () -> Void
-    var openVoice: (() -> Void)? = nil
 
     @State private var renaming = false
     @State private var atBottom = true
@@ -218,8 +217,7 @@ struct ChatScreen: View {
                     quotedText: $quotedText,
                     editingMessage: $editingMessage,
                     focused: inputFocused,
-                    openSettings: openSettings,
-                    onOpenVoice: openVoice
+                    openSettings: openSettings
                 )
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
