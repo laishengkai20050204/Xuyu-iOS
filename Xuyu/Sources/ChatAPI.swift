@@ -55,6 +55,7 @@ private struct ConversationDTO: Decodable {
     let model: String?
     let updated_at: Double?
     let running: Bool?
+    let pinned: Bool?
     let preview: String?
 }
 
@@ -166,7 +167,10 @@ private struct ArtifactSubmitBody: Encodable {
     let client_device: String
 }
 
-private struct RenameBody: Encodable { let title: String }
+private struct RenameBody: Encodable {
+    let title: String?
+    let pinned: Bool?
+}
 
 private struct LoginBody: Encodable {
     let username: String
@@ -201,6 +205,7 @@ extension Conversation {
         if let m = d.model { model = m }
         if let u = d.updated_at { updatedAt = Date(timeIntervalSince1970: u) }
         if let r = d.running { running = r }
+        if let pin = d.pinned { pinned = pin }
         if let p = d.preview { preview = p }
     }
 
@@ -400,7 +405,12 @@ enum BackendAPI {
     }
 
     static func rename(_ id: String, to title: String, config: APIConfig) async throws {
-        let body = try JSONEncoder().encode(RenameBody(title: title))
+        let body = try JSONEncoder().encode(RenameBody(title: title, pinned: nil))
+        _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
+    }
+
+    static func setPinned(_ id: String, pinned: Bool, config: APIConfig) async throws {
+        let body = try JSONEncoder().encode(RenameBody(title: nil, pinned: pinned))
         _ = try await call("PATCH", "/conversations/\(id)", config: config, body: body, as: OK.self)
     }
 

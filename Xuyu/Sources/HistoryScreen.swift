@@ -33,13 +33,14 @@ struct HistoryDrawer: View {
 
     private var sections: [(String, [Conversation])] {
         let cal = Calendar.current
-        var today: [Conversation] = [], week: [Conversation] = [], older: [Conversation] = []
+        var pinned: [Conversation] = [], today: [Conversation] = [], week: [Conversation] = [], older: [Conversation] = []
         for c in filtered {
-            if cal.isDateInToday(c.updatedAt) { today.append(c) }
+            if c.pinned { pinned.append(c) }
+            else if cal.isDateInToday(c.updatedAt) { today.append(c) }
             else if let d = cal.dateComponents([.day], from: c.updatedAt, to: Date()).day, d < 7 { week.append(c) }
             else { older.append(c) }
         }
-        return [("今天", today), ("最近 7 天", week), ("更早", older)].filter { !$0.1.isEmpty }
+        return [("置顶", pinned), ("今天", today), ("最近 7 天", week), ("更早", older)].filter { !$0.1.isEmpty }
     }
 
     var body: some View {
@@ -203,10 +204,19 @@ struct HistoryDrawer: View {
                                     actionWidth: 52,
                                     actions: [
                                         SwipeRowAction(
+                                            id: "pin-\(c.id)",
+                                            title: c.pinned ? "取消" : "置顶",
+                                            icon: c.pinned ? "pin.slash" : "pin",
+                                            tint: Theme.accent
+                                        ) {
+                                            openRowID = nil
+                                            store.togglePin(c.id)
+                                        },
+                                        SwipeRowAction(
                                             id: "rename-\(c.id)",
                                             title: "重命名",
                                             icon: "pencil",
-                                            tint: Theme.accent
+                                            tint: Theme.secondaryInk
                                         ) {
                                             renameDraft = c.title
                                             renamingConv = c
@@ -415,6 +425,11 @@ struct HistoryDrawer: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if c.pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10.5)

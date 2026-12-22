@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import threading
 import time
 import urllib.error
@@ -256,3 +258,48 @@ class NotificationsMixin:
                 log(f"[bark] user={self.user_id} conv={conv_id} 推送失败：{msg}")
 
         threading.Thread(target=_worker, daemon=True, name="bark-push").start()
+
+    def check_disk_alert(
+        self,
+        path: str = "/",
+        threshold_pct: int | None = None,
+        cooldown_sec: float = 43200.0,
+    ) -> tuple[bool, str]:
+        """检查磁盘使用率，超过阈值且开启 Bark 通知时推送告警（带 12 小时冷却）。"""
+        usage = shutil.disk_usage(path)
+        if usage.total <= 0:
+            return False, "invalid_disk"
+        used_pct = int(round((usage.used / usage.total) * 100))
+        limit = int(os.getenv("XUYU_DISK_ALERT_PCT", "85")) if threshold_pct is None else int(threshold_pct)
+        if used_pct < limit:
+            return False, f"ok ({used_pct}% < {limit}%)"
+
+        cfg = self.get_notification_settings()
+        if not cfg.get("bark_enabled") or not cfg.get("bark_url"):
+            return False, "bark_disabled"
+
+        now = time.time()
+        try:
+            last_sent = float(self._get_pref("sys.disk_alert_at", "0") or 0)
+        except ValueError:
+            last_sent = 0.0
+        if cooldown_sec > 0 and now - last_sent < cooldown_sec:
+            return False, "cooldown"
+
+        free_gb = usage.free / (1024 ** 3)
+        total_gb = usage.total / (1024 ** 3)
+        prof = REGISTRY.get(self.user_id)
+        allow_priv = bool(prof and prof.tools_mode == "full")
+        ok, msg = send_bark_push(
+            cfg["bark_url"],
+            "服务器磁盘空间告警",
+            f"根分区已使用 {used_pct}%（剩余 {free_gb:.1f} GB / 总计 {total_gb:.1f} GB），建议清理旧缓存或备份。",
+            group=cfg.get("bark_group") or "絮语",
+            allow_private=allow_priv,
+        )
+        if ok:
+            self._set_pref("sys.disk_alert_at", str(now))
+            log(f"[disk] 磁盘告警已推送：{used_pct}%（剩余 {free_gb:.1f} GB）")
+            return True, f"alerted ({used_pct}%)"
+        log(f"[disk] 磁盘告警推送失败：{msg}")
+        return False, msg

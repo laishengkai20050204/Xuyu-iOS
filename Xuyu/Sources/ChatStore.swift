@@ -54,7 +54,10 @@ final class ChatStore {
     }
 
     var sorted: [Conversation] {
-        conversations.sorted { $0.updatedAt > $1.updatedAt }
+        conversations.sorted {
+            if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
+            return $0.updatedAt > $1.updatedAt
+        }
     }
 
     private var activeReply: ChatMessage? {
@@ -506,6 +509,16 @@ final class ChatStore {
         guard !Demo.isOn, let config else { return }
         let newTitle = conversations[i].title
         Task { try? await BackendAPI.rename(id, to: newTitle, config: config) }
+    }
+
+    func togglePin(_ id: String) {
+        guard let i = index(of: id) else { return }
+        let next = !conversations[i].pinned
+        conversations[i].pinned = next
+        Haptics.selection()
+        save()
+        guard !Demo.isOn, let config else { return }
+        Task { try? await BackendAPI.setPinned(id, pinned: next, config: config) }
     }
 
     // MARK: 双向同步 Artifact 状态与提问提交

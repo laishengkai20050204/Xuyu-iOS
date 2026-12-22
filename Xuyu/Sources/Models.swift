@@ -640,9 +640,49 @@ struct Conversation: Identifiable, Codable, Equatable {
     var model: String? = nil
     var updatedAt: Date = Date()
     var running: Bool = false
+    var pinned: Bool = false
     var preview: String = ""
     var messages: [ChatMessage] = []
     var loaded: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, model, updatedAt, running, pinned, preview, messages, loaded
+    }
+
+    init(
+        id: String,
+        title: String = Conversation.defaultTitle,
+        model: String? = nil,
+        updatedAt: Date = Date(),
+        running: Bool = false,
+        pinned: Bool = false,
+        preview: String = "",
+        messages: [ChatMessage] = [],
+        loaded: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.model = model
+        self.updatedAt = updatedAt
+        self.running = running
+        self.pinned = pinned
+        self.preview = preview
+        self.messages = messages
+        self.loaded = loaded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? Conversation.defaultTitle
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+        running = (try? c.decodeIfPresent(Bool.self, forKey: .running)) ?? false
+        pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+        preview = (try? c.decodeIfPresent(String.self, forKey: .preview)) ?? ""
+        messages = (try? c.decodeIfPresent([ChatMessage].self, forKey: .messages)) ?? []
+        loaded = (try? c.decodeIfPresent(Bool.self, forKey: .loaded)) ?? false
+    }
 }
 
 // MARK: - 输入栏待发送的本地上传项

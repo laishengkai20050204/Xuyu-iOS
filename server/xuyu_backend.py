@@ -770,9 +770,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, out)
 
     def r_rename(self, conv_id, query):
-        title = str(self._body().get("title") or "").strip()[:60] or "新对话"
-        self.store.x("UPDATE conversations SET title=? WHERE id=?", (title, conv_id))
-        self._send(200, {"ok": True, "title": title})
+        body = self._body()
+        row = self.store.q1("SELECT title, COALESCE(pinned, 0) AS pinned FROM conversations WHERE id=?", (conv_id,))
+        if not row:
+            return self._err(404, "没有这个对话。")
+        title = str(row.get("title") or "新对话")
+        pinned = int(bool(row.get("pinned")))
+        if "title" in body and body.get("title") is not None:
+            title = str(body.get("title") or "").strip()[:60] or "新对话"
+        if "pinned" in body and body.get("pinned") is not None:
+            pinned = 1 if body.get("pinned") else 0
+        self.store.x("UPDATE conversations SET title=?, pinned=? WHERE id=?", (title, pinned, conv_id))
+        self._send(200, {"ok": True, "title": title, "pinned": bool(pinned)})
 
     def r_delete(self, conv_id, query):
         self.store.delete_conversation(conv_id)

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ChatScreen: View {
     @Environment(ChatStore.self) private var store
@@ -247,18 +248,31 @@ struct ChatScreen: View {
 
                 ToolbarItem(placement: .principal) {
                     Menu {
-                        if store.current != nil {
+                        if let cur = store.current {
                             Button {
-                                newTitle = store.current?.title ?? ""
+                                store.togglePin(cur.id)
+                            } label: {
+                                Label(cur.pinned ? "取消置顶" : "置顶对话", systemImage: cur.pinned ? "pin.slash" : "pin")
+                            }
+                            Button {
+                                newTitle = cur.title
                                 renaming = true
                             } label: { Label("重命名对话", systemImage: "pencil") }
                             Button {
                                 UIPasteboard.general.string = transcript()
                                 Haptics.success()
                             } label: { Label("复制整段对话", systemImage: "doc.on.doc") }
+                            if !messages.isEmpty {
+                                ShareLink(
+                                    item: markdownDocument(),
+                                    preview: SharePreview("\(sanitizedFilename(headerTitle)).md")
+                                ) {
+                                    Label("导出 Markdown", systemImage: "square.and.arrow.up")
+                                }
+                            }
                             Divider()
                             Button(role: .destructive) {
-                                if let id = store.currentID { store.delete(id) }
+                                store.delete(cur.id)
                             } label: { Label("删除这个对话", systemImage: "trash") }
                             Divider()
                         }
@@ -356,6 +370,41 @@ struct ChatScreen: View {
 
     private func transcript() -> String {
         messages.map { ($0.role == .user ? "我：" : "AI：") + $0.content.hiddenStripped }.joined(separator: "\n\n")
+    }
+
+    private func sanitizedFilename(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        let cleaned = raw.components(separatedBy: invalid).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "xuyu-chat" : String(cleaned.prefix(48))
+    }
+
+    private func markdownDocument() -> MarkdownExportDocument {
+        var lines: [String] = ["# \(headerTitle)", ""]
+        for m in messages {
+            let body = m.content.hiddenStripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            lines.append(m.role == .user ? "## 我" : "## 絮语")
+            lines.append("")
+            lines.append(body)
+            lines.append("")
+        }
+        return MarkdownExportDocument(
+            filename: "\(sanitizedFilename(headerTitle)).md",
+            content: lines.joined(separator: "\n")
+        )
+    }
+}
+
+private struct MarkdownExportDocument: Transferable {
+    let filename: String
+    let content: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .plainText) { doc in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(doc.filename)
+            try doc.content.write(to: url, atomically: true, encoding: .utf8)
+            return SentTransferredFile(url)
+        }
     }
 }
 

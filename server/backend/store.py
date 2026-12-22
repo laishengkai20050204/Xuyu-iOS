@@ -148,11 +148,13 @@ class UserStore(
         for col, typ in (
             ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
             ("parent_conv_id", "TEXT NOT NULL DEFAULT ''"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in conv_cols:
                 self.db.execute(f"ALTER TABLE conversations ADD COLUMN {col} {typ}")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_ephemeral ON conversations(ephemeral, updated_at DESC)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_conv_id)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned DESC, updated_at DESC)")
 
         msg_cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
         for col, typ in (
@@ -255,6 +257,11 @@ class UserStore(
         self.cleanup_staging()
         self.cleanup_ephemeral()
         self.cleanup_codex_tmp()
+        if self.user_id == "admin":
+            try:
+                self.check_disk_alert()
+            except Exception as e:
+                log(f"[disk] 磁盘巡检提示：{e}")
         try:
             with self.lock:
                 self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -1047,10 +1054,11 @@ class UserStore(
             """SELECT c.*,
                (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running,
                (SELECT content FROM messages m WHERE m.conv_id=c.id AND m.role != 'artifact_event' AND m.content != '' ORDER BY ord DESC LIMIT 1) AS preview
-               FROM conversations c WHERE COALESCE(c.ephemeral, 0) = 0 ORDER BY updated_at DESC LIMIT 500"""
+               FROM conversations c WHERE COALESCE(c.ephemeral, 0) = 0 ORDER BY COALESCE(c.pinned, 0) DESC, updated_at DESC LIMIT 500"""
         )
         for r in rows:
             r["running"] = bool(r["running"])
+            r["pinned"] = bool(r.get("pinned"))
             r["preview"] = (r["preview"] or "")[:120]
         return rows
 
@@ -1058,6 +1066,7 @@ class UserStore(
         conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         if not conv:
             return None
+        conv["pinned"] = bool(conv.get("pinned"))
         msgs = self.q("SELECT * FROM messages WHERE conv_id=? AND role != 'artifact_event' ORDER BY ord", (conv_id,))
         return {"conversation": conv, "messages": [self.message_out(m) for m in msgs]}
 
