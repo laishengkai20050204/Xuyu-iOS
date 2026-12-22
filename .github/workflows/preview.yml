@@ -5,7 +5,7 @@ name: Simulator preview
 # 浅色、深色各录一段视频并截几张图，放在这次运行的附件里。
 
 on:
-  push:
+  pull_request:
     branches: [main]
     paths:
       - 'Xuyu/**'
