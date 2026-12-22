@@ -121,16 +121,14 @@ struct SideChatDrawer: View {
             isHoldRecording = false
             slideToCancel = false
         }
+        .onChange(of: speech.liveTranscript) { _, live in
+            guard speech.isRecording else { return }
+            draftBinding.wrappedValue = Self.composeSpeechText(base: textBeforeSpeech, incoming: live)
+        }
         .onChange(of: speech.resultPulse) { _, _ in
             let t = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
-            let base = textBeforeSpeech
-            let sep: String = {
-                guard let last = base.last else { return "" }
-                if last.isWhitespace || last.isNewline { return "" }
-                return base.hasSuffix("，") || base.hasSuffix("。") ? "" : " "
-            }()
-            draftBinding.wrappedValue = base + sep + t
+            draftBinding.wrappedValue = Self.composeSpeechText(base: textBeforeSpeech, incoming: t)
             textBeforeSpeech = draftBinding.wrappedValue
             inputFocused.wrappedValue = true
         }
@@ -521,13 +519,14 @@ struct SideChatDrawer: View {
                     ProgressView()
                         .controlSize(.small)
                         .tint(Theme.accent)
-                    Text("AI 正在精准转写…")
+                    Text("正在精修标点与术语…")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
                     Spacer()
                     Button {
                         Haptics.tap()
                         speech.cancel()
+                        inputFocused.wrappedValue = true
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -540,112 +539,129 @@ struct SideChatDrawer: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             } else {
-                if isHoldRecording {
-                    Text(slideToCancel ? "松手取消录音" : "松手转写 · 上滑取消")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(slideToCancel ? Theme.destructive : Theme.surfaceSubtle, in: Capsule())
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 8)
-                }
-                HStack(alignment: .bottom, spacing: 6) {
-                    if isHoldRecording {
-                        Circle()
-                            .fill(Theme.destructive)
-                            .frame(width: 6.5, height: 6.5)
-                            .shimmer(true)
-                            .padding(.leading, 12)
-                            .padding(.bottom, 18)
-                        HStack(alignment: .center, spacing: 2) {
-                            ForEach(Array(speech.levels.suffix(18).enumerated()), id: \.offset) { _, lvl in
-                                Capsule()
-                                    .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
-                                    .frame(width: 2.5, height: max(4, lvl * 20))
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .center)
-                        .padding(.bottom, 6)
-                        .animation(.easeOut(duration: 0.08), value: speech.levels)
-                        Text(String(format: "%d:%02d", speech.elapsedSeconds / 60, speech.elapsedSeconds % 60))
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
-                            .padding(.bottom, 13)
-                        sideMicButton
-                    } else {
-                        Menu {
-                            Button {
-                                Haptics.tap()
-                                showPhotoPicker = true
-                            } label: {
-                                Label("从相册选图", systemImage: "photo")
-                            }
-                            if UIPasteboard.general.hasImages {
-                                Button {
-                                    pasteClipboardImage()
-                                } label: {
-                                    Label("粘贴剪贴板图片", systemImage: "doc.on.clipboard")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "photo.badge.plus")
-                                .font(.system(size: 15.5, weight: .medium))
-                                .foregroundStyle(Theme.secondaryInk)
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                        }
-                        .padding(.leading, 6)
-                        .padding(.bottom, 6)
-                        .accessibilityLabel("添加图片")
-
-                        TextField("临时问一句…", text: draftBinding, axis: .vertical)
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack {
+                        TextField(
+                            isHoldRecording
+                                ? (slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消")
+                                : "临时问一句，长按说话…",
+                            text: draftBinding,
+                            axis: .vertical
+                        )
                             .font(.system(size: 15.5))
                             .foregroundStyle(Theme.ink)
                             .tint(Theme.accent)
                             .lineLimit(1...5)
                             .focused(inputFocused)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
 
-                        if hasUploadingImage {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.accent)
-                                .frame(width: 32, height: 32)
-                                .padding(.trailing, 7)
-                                .padding(.bottom, 6)
-                        } else if isBusy {
-                            Button {
-                                Haptics.tap()
-                                sideStore.stop(for: sessionKey, config: settings.config)
-                            } label: {
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(Theme.surface)
-                                    .frame(width: 32, height: 32)
-                                    .background(Theme.ink, in: Circle())
-                            }
-                            .buttonStyle(PressableStyle(scale: 0.92))
-                            .padding(.trailing, 7)
-                            .padding(.bottom, 6)
-                            .accessibilityLabel("停止")
-                        } else if canSend {
-                            Button {
-                                triggerSend()
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(Theme.onAccent)
-                                    .frame(width: 32, height: 32)
-                                    .background(Theme.accent, in: Circle())
-                            }
-                            .buttonStyle(PressableStyle(scale: 0.92))
-                            .padding(.trailing, 7)
-                            .padding(.bottom, 6)
-                            .accessibilityLabel("发送")
-                        } else {
-                            sideMicButton
+                        if (!inputFocused.wrappedValue && !speech.isActive) || isHoldRecording {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(sideInputHoldGesture)
+                                .accessibilityLabel("临时对话框（轻点打字，长按说话）")
                         }
+                    }
+
+                    if isHoldRecording {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(Theme.destructive)
+                                .frame(width: 6.5, height: 6.5)
+                                .shimmer(true)
+                                .padding(.leading, 12)
+                            HStack(alignment: .center, spacing: 2) {
+                                ForEach(Array(speech.levels.suffix(18).enumerated()), id: \.offset) { _, lvl in
+                                    Capsule()
+                                        .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
+                                        .frame(width: 2.5, height: max(4, lvl * 20))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
+                            .animation(.easeOut(duration: 0.08), value: speech.levels)
+                            Text(String(format: "%d:%02d", speech.elapsedSeconds / 60, speech.elapsedSeconds % 60))
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
+                            Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(slideToCancel ? Theme.destructive : Theme.surfaceSubtle, in: Capsule())
+                                .padding(.trailing, 9)
+                        }
+                        .frame(height: 36)
+                        .padding(.bottom, 6)
+                    } else {
+                        HStack(alignment: .center, spacing: 6) {
+                            Menu {
+                                Button {
+                                    Haptics.tap()
+                                    showPhotoPicker = true
+                                } label: {
+                                    Label("从相册选图", systemImage: "photo")
+                                }
+                                if UIPasteboard.general.hasImages {
+                                    Button {
+                                        pasteClipboardImage()
+                                    } label: {
+                                        Label("粘贴剪贴板图片", systemImage: "doc.on.clipboard")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Circle())
+                            }
+                            .padding(.leading, 6)
+                            .accessibilityLabel("添加图片")
+
+                            Spacer(minLength: 4)
+
+                            if hasUploadingImage {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(Theme.accent)
+                                    .frame(width: 32, height: 32)
+                                    .padding(.trailing, 7)
+                            } else if isBusy {
+                                Button {
+                                    Haptics.tap()
+                                    sideStore.stop(for: sessionKey, config: settings.config)
+                                } label: {
+                                    Image(systemName: "stop.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(Theme.surface)
+                                        .frame(width: 32, height: 32)
+                                        .background(Theme.ink, in: Circle())
+                                }
+                                .buttonStyle(PressableStyle(scale: 0.92))
+                                .padding(.trailing, 7)
+                                .accessibilityLabel("停止")
+                            } else if canSend {
+                                Button {
+                                    triggerSend()
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(Theme.onAccent)
+                                        .frame(width: 32, height: 32)
+                                        .background(Theme.accent, in: Circle())
+                                }
+                                .buttonStyle(PressableStyle(scale: 0.92))
+                                .padding(.trailing, 7)
+                                .accessibilityLabel("发送")
+                            } else {
+                                sideMicButton
+                                    .padding(.trailing, 7)
+                            }
+                        }
+                        .frame(height: 36)
+                        .padding(.bottom, 6)
                     }
                 }
             }
@@ -656,75 +672,90 @@ struct SideChatDrawer: View {
         .animation(.snappy(duration: 0.2), value: canSend)
         .animation(.snappy(duration: 0.2), value: isBusy)
         .animation(.snappy(duration: 0.2), value: speech.state)
+        .animation(.snappy(duration: 0.16), value: isHoldRecording)
+        .animation(.snappy(duration: 0.16), value: slideToCancel)
     }
 
     private var sideMicButton: some View {
-        Image(systemName: isHoldRecording ? (slideToCancel ? "xmark" : "mic.fill") : "mic")
-            .font(.system(size: isHoldRecording ? 14 : 15, weight: isHoldRecording ? .bold : .medium))
-            .foregroundStyle(isHoldRecording ? Color.white : Theme.ink)
-            .frame(width: 32, height: 32)
-            .background(
-                isHoldRecording
-                    ? (slideToCancel ? Theme.destructive : Theme.accent)
-                    : Color.clear,
-                in: Circle()
-            )
-            .scaleEffect(isHoldRecording ? 1.1 : 1.0)
-            .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if dragStartedAt == nil {
-                            dragStartedAt = Date()
-                            slideToCancel = false
-                            holdArmTask?.cancel()
-                            holdArmTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 200_000_000)
-                                guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
-                                isHoldRecording = true
-                                Haptics.tap()
-                                inputFocused.wrappedValue = false
-                                textBeforeSpeech = draftBinding.wrappedValue
-                                speech.start(config: settings.config, hint: textBeforeSpeech)
-                            }
-                        }
-                        if isHoldRecording {
-                            let shouldCancel = value.translation.height < -48
-                            if shouldCancel != slideToCancel {
-                                slideToCancel = shouldCancel
-                                Haptics.selection()
-                            }
-                        }
+        Button {
+            guard !speech.isActive else { return }
+            Haptics.tap()
+            inputFocused.wrappedValue = false
+            textBeforeSpeech = draftBinding.wrappedValue
+            speech.start(config: settings.config, hint: textBeforeSpeech)
+        } label: {
+            Image(systemName: "mic")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Theme.ink)
+                .frame(width: 32, height: 32)
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressableStyle(scale: 0.92))
+        .padding(.trailing, 7)
+        .padding(.bottom, 6)
+        .accessibilityLabel("轻点开始免提语音输入")
+    }
+
+    private var sideInputHoldGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if dragStartedAt == nil {
+                    dragStartedAt = Date()
+                    slideToCancel = false
+                    holdArmTask?.cancel()
+                    holdArmTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 220_000_000)
+                        guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
+                        isHoldRecording = true
+                        Haptics.tap()
+                        textBeforeSpeech = draftBinding.wrappedValue
+                        speech.start(config: settings.config, hint: textBeforeSpeech)
                     }
-                    .onEnded { _ in
-                        let wasHold = isHoldRecording
-                        let shouldCancel = slideToCancel
+                }
+                if !isHoldRecording {
+                    if abs(value.translation.width) > 18 || abs(value.translation.height) > 18 {
                         holdArmTask?.cancel()
                         holdArmTask = nil
-                        dragStartedAt = nil
-                        isHoldRecording = false
-                        slideToCancel = false
-                        if wasHold {
-                            if shouldCancel {
-                                Haptics.soft()
-                                speech.cancel()
-                            } else {
-                                Haptics.tap()
-                                speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
-                            }
-                        } else if !speech.isActive {
-                            Haptics.tap()
-                            inputFocused.wrappedValue = false
-                            textBeforeSpeech = draftBinding.wrappedValue
-                            speech.start(config: settings.config, hint: textBeforeSpeech)
-                        }
                     }
-            )
-            .padding(.trailing, 7)
-            .padding(.bottom, 6)
-            .animation(.snappy(duration: 0.16), value: isHoldRecording)
-            .animation(.snappy(duration: 0.16), value: slideToCancel)
-            .accessibilityLabel("AI 语音输入")
+                } else {
+                    let shouldCancel = value.translation.height < -48
+                    if shouldCancel != slideToCancel {
+                        slideToCancel = shouldCancel
+                        Haptics.selection()
+                    }
+                }
+            }
+            .onEnded { value in
+                let wasHold = isHoldRecording
+                let shouldCancel = slideToCancel
+                holdArmTask?.cancel()
+                holdArmTask = nil
+                dragStartedAt = nil
+                isHoldRecording = false
+                slideToCancel = false
+                if wasHold {
+                    if shouldCancel {
+                        Haptics.soft()
+                        speech.cancel()
+                        draftBinding.wrappedValue = textBeforeSpeech
+                    } else {
+                        Haptics.tap()
+                        speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
+                    }
+                } else if !speech.isActive && abs(value.translation.width) < 16 && abs(value.translation.height) < 16 {
+                    inputFocused.wrappedValue = true
+                }
+            }
+    }
+
+    private static func composeSpeechText(base: String, incoming: String) -> String {
+        let trimmed = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return base }
+        guard let last = base.last else { return trimmed }
+        if last.isWhitespace || last.isNewline || "，。！？；：、".contains(last) {
+            return base + trimmed
+        }
+        return base + " " + trimmed
     }
 
     private var sideRecordingBar: some View {
@@ -733,6 +764,7 @@ struct SideChatDrawer: View {
             Button {
                 Haptics.tap()
                 speech.cancel()
+                draftBinding.wrappedValue = textBeforeSpeech
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))

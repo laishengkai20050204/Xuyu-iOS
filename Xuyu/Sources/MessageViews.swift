@@ -473,7 +473,7 @@ struct AssistantBody: View {
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(26)
+                    .presentationCornerRadius(28)
                 }
             }
 
@@ -572,7 +572,7 @@ struct AssistantBody: View {
     }
 }
 
-/// 独立弹出式思考与工具调用卡片（替代原有向下内联展开）
+/// 独立弹出式思考与工具调用卡片（Obsidian & Ivory 编辑风重构版）
 private struct TraceDetailSheet: View {
     let message: ChatMessage
     let blocks: [TraceBlock]
@@ -580,10 +580,46 @@ private struct TraceDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    private var modelBadge: String? {
+    private var subtitleText: String {
+        var parts: [String] = []
         let raw = message.stats?.model ?? message.model ?? ""
-        guard !raw.isEmpty else { return nil }
-        return ModelNameFormatter.compactPillName(for: raw, fallbackLabel: raw)
+        if !raw.isEmpty {
+            parts.append(ModelNameFormatter.compactPillName(for: raw, fallbackLabel: raw))
+        }
+        if message.isActive {
+            parts.append(title)
+        } else {
+            let stepCount = blocks.reduce(0) { acc, b in
+                if case .steps(_, let list) = b { return acc + list.count }
+                return acc
+            }
+            let thoughtCount = blocks.reduce(0) { acc, b in
+                if case .thinking = b { return acc + 1 }
+                return acc
+            }
+            if thoughtCount > 0 { parts.append("\(thoughtCount) 段思考") }
+            if stepCount > 0 { parts.append("\(stepCount) 次工具调用") }
+            if thoughtCount == 0 && stepCount == 0 { parts.append(title) }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var statItems: [(label: String, value: String)] {
+        guard let s = message.stats else { return [] }
+        var items: [(String, String)] = []
+        if let ms = s.durationMs, ms > 0 {
+            items.append(("耗时", String(format: "%.1fs", Double(ms) / 1000.0)))
+        }
+        if let t = s.turns, t > 0 {
+            items.append(("轮次", "\(t)"))
+        }
+        if s.totalTokens > 0 {
+            items.append(("Token", fmtTokens(s.totalTokens)))
+        }
+        if let cost = s.costLabel {
+            items.append(("费用", cost))
+        }
+        return items
     }
 
     private func fmtTokens(_ n: Int) -> String {
@@ -594,17 +630,18 @@ private struct TraceDetailSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Mascot(size: 18, active: message.isActive)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 15.5, weight: .semibold))
+            // 极简顶部标题区
+            HStack(alignment: .center, spacing: 12) {
+                Mascot(size: 20, active: message.isActive)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(message.isActive ? "正在思考" : "思考过程")
+                        .font(.system(size: 17.5, weight: .semibold))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
-                    if let badge = modelBadge {
-                        Text(badge)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Theme.tertiaryInk)
+                    if !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.secondaryInk)
                             .lineLimit(1)
                     }
                 }
@@ -614,7 +651,7 @@ private struct TraceDetailSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Theme.secondaryInk)
                         .frame(width: 28, height: 28)
                         .background(Theme.surfaceSubtle, in: Circle())
@@ -622,133 +659,131 @@ private struct TraceDetailSheet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
 
-            if let stats = message.stats, hasMetrics(stats) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if let ms = stats.durationMs, ms > 0 {
-                            metricChip(label: "耗时", value: String(format: "%.1fs", Double(ms) / 1000.0))
+            // 统计摘要卡片（单层细线分栏，替代杂乱横向胶囊）
+            let stats = statItems
+            if !stats.isEmpty {
+                HStack(spacing: 0) {
+                    ForEach(Array(stats.enumerated()), id: \.offset) { idx, item in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(Theme.hairline)
+                                .frame(width: 0.6, height: 26)
                         }
-                        if let t = stats.turns, t > 0 {
-                            metricChip(label: "轮次", value: "\(t)")
+                        VStack(spacing: 3) {
+                            Text(item.label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Theme.tertiaryInk)
+                            Text(item.value)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Theme.ink)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
-                        if let inp = stats.inputTokens, inp > 0 {
-                            metricChip(label: "输入", value: fmtTokens(inp))
-                        }
-                        if let cached = stats.cachedInputTokens, cached > 0 {
-                            metricChip(label: "缓存", value: fmtTokens(cached))
-                        }
-                        if let out = stats.outputTokens, out > 0 {
-                            metricChip(label: "输出", value: fmtTokens(out))
-                        }
-                        if let cost = stats.costLabel {
-                            metricChip(label: "费用", value: cost)
-                        }
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 12)
                 }
+                .padding(.vertical, 11)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.6)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
             }
 
-            Rectangle()
-                .fill(Theme.hairline)
-                .frame(height: 0.6)
-
+            // 正文滚动时间线（留白充足，无硬分割线与粗左竖条）
             ScrollView {
                 TraceChainView(blocks: blocks, isActive: message.isActive)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .padding(.bottom, 28)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(Theme.background.ignoresSafeArea())
     }
-
-    private func hasMetrics(_ s: MessageStats) -> Bool {
-        (s.durationMs ?? 0) > 0 || (s.turns ?? 0) > 0 || s.totalTokens > 0 || s.costLabel != nil
-    }
-
-    private func metricChip(label: String, value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.tertiaryInk)
-            Text(value)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Theme.ink)
-                .monospacedDigit()
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(Theme.surface, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(Theme.hairline, lineWidth: 0.6)
-        }
-    }
 }
 
-/// 展开后的完整思维链时间线（思考文字直接可读、工具步骤按序排列，无二次折叠）
+/// 展开后的完整思维链（思考为干净编辑风正文，工具步骤聚合在单层细线分组卡片内）
 private struct TraceChainView: View {
     let blocks: [TraceBlock]
     let isActive: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 18) {
             if blocks.isEmpty {
-                Text("正在准备思考与工具步骤…")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.tertiaryInk)
-                    .padding(.vertical, 2)
+                VStack(spacing: 10) {
+                    Spacer(minLength: 40)
+                    Mascot(size: 24, active: isActive)
+                    Text("正在整理思路…")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Theme.tertiaryInk)
+                }
+                .frame(maxWidth: .infinity)
             } else {
                 ForEach(blocks) { block in
                     let isLatest = (block.id == blocks.last?.id)
                     switch block {
                     case .thinking(_, let text):
-                        VStack(alignment: .leading, spacing: 4) {
-                            if isActive && isLatest {
-                                Text("正在思考…")
+                        let streaming = isActive && isLatest
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(streaming ? Theme.accent : Theme.tertiaryInk.opacity(0.55))
+                                    .frame(width: 5, height: 5)
+                                Text(streaming ? "正在思考…" : "思考")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(Theme.tertiaryInk)
-                                    .shimmer(true)
+                                    .shimmer(streaming)
                             }
                             Text(text)
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(Theme.secondaryInk)
-                                .lineSpacing(4)
+                                .font(.system(size: 14.5))
+                                .foregroundStyle(Theme.ink.opacity(0.86))
+                                .lineSpacing(5.5)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+
                     case .steps(_, let list):
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(list) { step in
+                        VStack(spacing: 0) {
+                            ForEach(Array(list.enumerated()), id: \.element.id) { idx, step in
+                                if idx > 0 {
+                                    Rectangle()
+                                        .fill(Theme.hairline)
+                                        .frame(height: 0.5)
+                                        .padding(.leading, 50)
+                                }
                                 StepRow(step: step)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Theme.surfaceSubtle.opacity(0.6), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(Theme.hairline, lineWidth: 0.6)
                         }
+
                     case .note(_, let text):
-                        Text(text)
-                            .font(.footnote)
-                            .foregroundStyle(Theme.secondaryInk)
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Theme.tertiaryInk)
+                            Text(text)
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.secondaryInk)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Theme.surfaceSubtle.opacity(0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
             }
-        }
-        .padding(.leading, 12)
-        .padding(.vertical, 2)
-        .overlay(alignment: .leading) {
-            Capsule()
-                .fill(Theme.secondaryInk.opacity(0.24))
-                .frame(width: 2)
-                .padding(.leading, 4)
         }
     }
 }
@@ -828,70 +863,160 @@ struct StepRow: View {
     let step: ToolStep
     @State private var open = false
 
+    private var hasInputDetail: Bool {
+        !step.input.isEmpty && step.input != step.detail
+    }
+
+    private var hasResultDetail: Bool {
+        guard let r = step.result else { return false }
+        return !r.isEmpty
+    }
+
+    private var hasExpandableDetail: Bool {
+        hasInputDetail || hasResultDetail
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+                guard hasExpandableDetail else { return }
+                Haptics.selection()
+                withAnimation(.snappy(duration: 0.22)) { open.toggle() }
             } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: ToolStyle.icon(step.name))
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(width: 16)
-                        .foregroundStyle(step.failed ? Theme.destructive : (step.running ? Theme.accent : Theme.secondaryInk))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(ToolStyle.label(step.name) + (step.sub ? "（子任务）" : ""))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Theme.ink)
+                HStack(alignment: .center, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(step.failed ? Theme.destructive.opacity(0.12) : Theme.surfaceSubtle)
+                        Image(systemName: ToolStyle.icon(step.name))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(step.failed ? Theme.destructive : (step.running ? Theme.accent : Theme.ink.opacity(0.8)))
+                    }
+                    .frame(width: 28, height: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(ToolStyle.label(step.name))
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            if step.sub {
+                                Text("子任务")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Theme.surfaceSubtle, in: Capsule())
+                            }
+                        }
                         if !step.detail.isEmpty {
                             Text(step.detail)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(Theme.secondaryInk)
                                 .lineLimit(open ? nil : 1)
                                 .truncationMode(.middle)
                         }
                     }
-                    Spacer(minLength: 4)
-                    if step.running {
-                        ProgressView().controlSize(.mini).tint(Theme.accent)
-                    } else if step.failed {
-                        Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(Theme.destructive)
-                    } else {
-                        Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.tertiaryInk)
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 6) {
+                        if step.running {
+                            ProgressView().controlSize(.mini).tint(Theme.accent)
+                        } else if step.failed {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.destructive)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
+                        }
+
+                        if hasExpandableDetail {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryInk)
+                                .rotationEffect(.degrees(open ? 180 : 0))
+                        }
                     }
                 }
-                .padding(.vertical, 5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if open {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !step.input.isEmpty && step.input != step.detail {
-                        detailBox(step.input, color: Theme.secondaryInk)
+            if open && hasExpandableDetail {
+                VStack(alignment: .leading, spacing: 10) {
+                    if hasInputDetail {
+                        StepCodeSection(title: "输入", content: step.input, tint: Theme.secondaryInk)
                     }
                     if let r = step.result, !r.isEmpty {
-                        detailBox(r, color: step.failed ? Theme.destructive : Theme.secondaryInk)
+                        StepCodeSection(
+                            title: step.failed ? "错误输出" : "输出",
+                            content: r,
+                            tint: step.failed ? Theme.destructive : Theme.secondaryInk
+                        )
                     }
                 }
-                .padding(.leading, 24)
-                .padding(.bottom, 4)
-                .transition(.opacity)
+                .padding(.leading, 50)
+                .padding(.trailing, 12)
+                .padding(.bottom, 12)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
     }
+}
 
-    private func detailBox(_ s: String, color: Color) -> some View {
-        Text(s.count > 1500 ? String(s.prefix(1500)) + "…" : s)
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(color)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Theme.hairline, lineWidth: 0.5)
+private struct StepCodeSection: View {
+    let title: String
+    let content: String
+    let tint: Color
+
+    @State private var copied = false
+
+    private var displayContent: String {
+        content.count > 2_000 ? String(content.prefix(2_000)) + "\n…" : content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Theme.tertiaryInk)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = content
+                    Haptics.soft()
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(copied ? Theme.ink : Theme.tertiaryInk)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制\(title)")
             }
+
+            Text(displayContent)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(tint)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Theme.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Theme.hairline, lineWidth: 0.5)
+                }
+        }
     }
 }
 

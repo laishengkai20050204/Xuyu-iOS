@@ -121,23 +121,30 @@ struct InputBar: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // 2. 上排：干净的多行输入区
-            TextField(
-                speech.isRecording
-                    ? "正在录音，说完点右侧 ✓ 精准转写…"
-                    : (speech.isTranscribing ? "正在转写语音…" : "给絮语发消息…"),
-                text: $text,
-                axis: .vertical
-            )
-                .font(.system(size: 16.5))
-                .foregroundStyle(Theme.ink)
-                .tint(Theme.accent)
-                .lineLimit(1...6)
-                .focused(focused)
-                .padding(.horizontal, 16)
-                .padding(.top, hasTopBarChips ? 6 : 13)
-                .padding(.bottom, 6)
-                .submitLabel(.return)
+            // 2. 上排：干净的多行输入区（未聚焦且空闲时，整块输入区支持长按说话 + 端侧逐字上屏）
+            ZStack {
+                TextField(
+                    inputPlaceholder,
+                    text: $text,
+                    axis: .vertical
+                )
+                    .font(.system(size: 16.5))
+                    .foregroundStyle(Theme.ink)
+                    .tint(Theme.accent)
+                    .lineLimit(1...6)
+                    .focused(focused)
+                    .padding(.horizontal, 16)
+                    .padding(.top, hasTopBarChips ? 6 : 13)
+                    .padding(.bottom, 6)
+                    .submitLabel(.return)
+
+                if (!focused.wrappedValue && !speech.isActive) || isHoldRecording {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(inputBoxHoldGesture)
+                        .accessibilityLabel("输入框（轻点打字，长按说话）")
+                }
+            }
 
             // 3. 下排：通透工具条（轻点录音或按住说话时平滑切换为极简内嵌单色波形条）
             Group {
@@ -145,48 +152,14 @@ struct InputBar: View {
                     recordingToolbar
                 } else if speech.isTranscribing {
                     transcribingToolbar
+                } else if isHoldRecording {
+                    holdRecordingToolbar
                 } else {
-                    VStack(spacing: 6) {
-                        if isHoldRecording {
-                            Text(slideToCancel ? "松手取消录音" : "松手转写 · 上滑取消")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    slideToCancel ? Theme.destructive : Theme.surfaceSubtle,
-                                    in: Capsule()
-                                )
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                        }
-                        HStack(spacing: 8) {
-                            if isHoldRecording {
-                                Circle()
-                                    .fill(Theme.destructive)
-                                    .frame(width: 7, height: 7)
-                                    .shimmer(true)
-                                    .padding(.leading, 6)
-                                HStack(alignment: .center, spacing: 2.5) {
-                                    ForEach(Array(speech.levels.suffix(22).enumerated()), id: \.offset) { _, lvl in
-                                        Capsule()
-                                            .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
-                                            .frame(width: 2.5, height: max(4, lvl * 22))
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
-                                .animation(.easeOut(duration: 0.08), value: speech.levels)
-                                Text(recordingDurationText)
-                                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
-                                    .frame(minWidth: 34, alignment: .trailing)
-                                rightActionButton
-                            } else {
-                                plusMenuButton
-                                modelEffortCapsule
-                                Spacer(minLength: 4)
-                                rightActionButton
-                            }
-                        }
+                    HStack(spacing: 8) {
+                        plusMenuButton
+                        modelEffortCapsule
+                        Spacer(minLength: 4)
+                        rightActionButton
                     }
                 }
             }
@@ -203,10 +176,12 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: trimmedQuote.isEmpty)
         .animation(.snappy(duration: 0.24), value: editingMessage?.id)
         .animation(.snappy(duration: 0.22), value: speech.state)
+        .animation(.snappy(duration: 0.16), value: isHoldRecording)
+        .animation(.snappy(duration: 0.16), value: slideToCancel)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .onChange(of: text) { _, newValue in
             // 超长粘贴文本自动折叠为顶部片段胶囊，彻底消除 TextField 多行排版卡顿
-            guard editingMessage == nil, newValue.count >= 3_000 else { return }
+            guard editingMessage == nil, !speech.isActive, newValue.count >= 3_000 else { return }
             let snippet = makePastedSnippet(from: newValue)
             pastedTexts.append(snippet)
             text = ""
@@ -223,16 +198,14 @@ struct InputBar: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .onChange(of: speech.liveTranscript) { _, live in
+            guard speech.isRecording else { return }
+            text = Self.composeSpeechText(base: textBeforeSpeech, incoming: live)
+        }
         .onChange(of: speech.resultPulse) { _, _ in
             let t = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { return }
-            let base = textBeforeSpeech
-            let sep: String = {
-                guard let last = base.last else { return "" }
-                if last.isWhitespace || last.isNewline { return "" }
-                return base.hasSuffix("，") || base.hasSuffix("。") ? "" : " "
-            }()
-            text = base + sep + t
+            text = Self.composeSpeechText(base: textBeforeSpeech, incoming: t)
             textBeforeSpeech = text
             focused.wrappedValue = true
         }
@@ -430,72 +403,98 @@ struct InputBar: View {
             .buttonStyle(PressableStyle(scale: 0.92))
             .accessibilityLabel("停止")
         } else {
-            Image(systemName: isHoldRecording ? (slideToCancel ? "xmark" : "mic.fill") : "mic")
-                .font(.system(size: isHoldRecording ? 15 : 16, weight: isHoldRecording ? .bold : .medium))
-                .foregroundStyle(isHoldRecording ? Color.white : Theme.ink)
-                .frame(width: 34, height: 34)
-                .background(
-                    isHoldRecording
-                        ? (slideToCancel ? Theme.destructive : Theme.accent)
-                        : Color.clear,
-                    in: Circle()
-                )
-                .scaleEffect(isHoldRecording ? 1.12 : 1.0)
-                .contentShape(Circle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if dragStartedAt == nil {
-                                dragStartedAt = Date()
-                                slideToCancel = false
-                                holdArmTask?.cancel()
-                                holdArmTask = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 200_000_000)
-                                    guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
-                                    isHoldRecording = true
-                                    Haptics.tap()
-                                    dismissKeyboard()
-                                    textBeforeSpeech = text
-                                    speech.start(config: settings.config, hint: text)
-                                }
-                            }
-                            if isHoldRecording {
-                                let shouldCancel = value.translation.height < -48
-                                if shouldCancel != slideToCancel {
-                                    slideToCancel = shouldCancel
-                                    Haptics.selection()
-                                }
-                            }
-                        }
-                        .onEnded { _ in
-                            let wasHold = isHoldRecording
-                            let shouldCancel = slideToCancel
-                            holdArmTask?.cancel()
-                            holdArmTask = nil
-                            dragStartedAt = nil
-                            isHoldRecording = false
-                            slideToCancel = false
-
-                            if wasHold {
-                                if shouldCancel {
-                                    Haptics.soft()
-                                    speech.cancel()
-                                } else {
-                                    Haptics.tap()
-                                    speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
-                                }
-                            } else if !speech.isActive {
-                                Haptics.tap()
-                                dismissKeyboard()
-                                textBeforeSpeech = text
-                                speech.start(config: settings.config, hint: text)
-                            }
-                        }
-                )
-                .animation(.snappy(duration: 0.16), value: isHoldRecording)
-                .animation(.snappy(duration: 0.16), value: slideToCancel)
-                .accessibilityLabel("AI 语音输入（轻点录音或按住说话）")
+            Button {
+                guard !speech.isActive else { return }
+                Haptics.tap()
+                dismissKeyboard()
+                textBeforeSpeech = text
+                speech.start(config: settings.config, hint: text)
+            } label: {
+                Image(systemName: "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("轻点开始免提语音输入")
         }
+    }
+
+    private var inputPlaceholder: String {
+        if isHoldRecording {
+            return slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消"
+        }
+        if speech.isRecording {
+            return "正在聆听，说完点右侧 ✓ 精修…"
+        }
+        if speech.isTranscribing {
+            return "正在精修标点与术语…"
+        }
+        return "给絮语发消息，长按说话…"
+    }
+
+    private var inputBoxHoldGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if dragStartedAt == nil {
+                    dragStartedAt = Date()
+                    slideToCancel = false
+                    holdArmTask?.cancel()
+                    holdArmTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 220_000_000)
+                        guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
+                        isHoldRecording = true
+                        Haptics.tap()
+                        textBeforeSpeech = text
+                        speech.start(config: settings.config, hint: textBeforeSpeech)
+                    }
+                }
+                if !isHoldRecording {
+                    if abs(value.translation.width) > 18 || abs(value.translation.height) > 18 {
+                        holdArmTask?.cancel()
+                        holdArmTask = nil
+                    }
+                } else {
+                    let shouldCancel = value.translation.height < -48
+                    if shouldCancel != slideToCancel {
+                        slideToCancel = shouldCancel
+                        Haptics.selection()
+                    }
+                }
+            }
+            .onEnded { value in
+                let wasHold = isHoldRecording
+                let shouldCancel = slideToCancel
+                holdArmTask?.cancel()
+                holdArmTask = nil
+                dragStartedAt = nil
+                isHoldRecording = false
+                slideToCancel = false
+
+                if wasHold {
+                    if shouldCancel {
+                        Haptics.soft()
+                        speech.cancel()
+                        text = textBeforeSpeech
+                    } else {
+                        Haptics.tap()
+                        speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
+                    }
+                } else if !speech.isActive && abs(value.translation.width) < 16 && abs(value.translation.height) < 16 {
+                    focused.wrappedValue = true
+                }
+            }
+    }
+
+    private static func composeSpeechText(base: String, incoming: String) -> String {
+        let trimmed = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return base }
+        guard let last = base.last else { return trimmed }
+        if last.isWhitespace || last.isNewline || "，。！？；：、".contains(last) {
+            return base + trimmed
+        }
+        return base + " " + trimmed
     }
 
     private var recordingDurationText: String {
@@ -504,12 +503,49 @@ struct InputBar: View {
 
     // MARK: 内嵌单色录音与转写状态条
 
+    private var holdRecordingToolbar: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Theme.destructive)
+                .frame(width: 7, height: 7)
+                .shimmer(true)
+                .padding(.leading, 6)
+
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(Array(speech.levels.suffix(20).enumerated()), id: \.offset) { _, lvl in
+                    Capsule()
+                        .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
+                        .frame(width: 2.5, height: max(4, lvl * 22))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
+            .animation(.easeOut(duration: 0.08), value: speech.levels)
+
+            Text(recordingDurationText)
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
+                .frame(minWidth: 32, alignment: .trailing)
+
+            Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    slideToCancel ? Theme.destructive : Theme.surfaceSubtle,
+                    in: Capsule()
+                )
+        }
+        .frame(height: 34)
+    }
+
     private var recordingToolbar: some View {
         let dur = recordingDurationText
         return HStack(spacing: 10) {
             Button {
                 Haptics.tap()
                 speech.cancel()
+                text = textBeforeSpeech
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13.5, weight: .semibold))
@@ -553,7 +589,7 @@ struct InputBar: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel("完成录音并转写")
+            .accessibilityLabel("完成录音并精修")
         }
         .frame(height: 34)
     }
@@ -565,7 +601,7 @@ struct InputBar: View {
                 .tint(Theme.accent)
                 .padding(.leading, 6)
 
-            Text("AI 正在精准转写…")
+            Text("正在精修标点与术语…")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(Theme.secondaryInk)
 
@@ -574,6 +610,7 @@ struct InputBar: View {
             Button {
                 Haptics.tap()
                 speech.cancel()
+                focused.wrappedValue = true
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
@@ -583,7 +620,7 @@ struct InputBar: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel("取消转写")
+            .accessibilityLabel("跳过精修")
         }
         .frame(height: 34)
     }
