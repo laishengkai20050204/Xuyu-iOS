@@ -109,14 +109,12 @@ struct HistoryDrawer: View {
                 quickLaunchTile(
                     icon: "folder",
                     title: "项目",
-                    badge: store.projects.isEmpty ? nil : "\(store.projects.count)",
                     action: onOpenProjects
                 )
 
                 quickLaunchTile(
                     icon: "square.stack.3d.up.fill",
                     title: "我的工件",
-                    badge: store.accountArtifacts.isEmpty ? nil : "\(store.accountArtifacts.count)",
                     action: onOpenAccountArtifacts
                 )
 
@@ -124,7 +122,6 @@ struct HistoryDrawer: View {
                     quickLaunchTile(
                         icon: "globe",
                         title: "云浏览器",
-                        badge: nil,
                         action: onOpenCloudBrowser
                     )
                 }
@@ -383,27 +380,16 @@ struct HistoryDrawer: View {
         return ModelNameFormatter.displayName(for: settings.model, fallbackLabel: settings.label(settings.model))
     }
 
-    private func quickLaunchTile(icon: String, title: String, badge: String?, action: @escaping () -> Void) -> some View {
+    private func quickLaunchTile(icon: String, title: String, action: @escaping () -> Void) -> some View {
         Button {
             Haptics.tap()
             action()
         } label: {
             VStack(spacing: 5) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: icon)
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 24, height: 20)
-                    if let badge {
-                        Text(badge)
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(Theme.onAccent)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Theme.accent, in: Capsule())
-                            .offset(x: 11, y: -5)
-                    }
-                }
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: 24, height: 20)
                 Text(title)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Theme.ink)

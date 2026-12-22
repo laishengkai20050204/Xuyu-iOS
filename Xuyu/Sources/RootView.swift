@@ -170,7 +170,7 @@ struct RootView: View {
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .sheet(isPresented: $showProjects) {
+        .fullScreenCover(isPresented: $showProjects) {
             ProjectsScreen(
                 onStartChatInProject: { project in
                     store.startNewConversation(inProject: project.id)
