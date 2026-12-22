@@ -368,20 +368,16 @@ struct InputBar: View {
         }
         let payloadAtts = readyAttachments
         if let editing = editingMessage {
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                text = ""
-                quotedText = nil
-                editingMessage = nil
-                uploads.removeAll()
-                store.editAndResend(messageID: editing.id, newText: payloadText, config: settings.config)
-            }
+            text = ""
+            quotedText = nil
+            editingMessage = nil
+            uploads.removeAll()
+            store.editAndResend(messageID: editing.id, newText: payloadText, config: settings.config)
         } else {
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
-                text = ""
-                quotedText = nil
-                uploads.removeAll()
-                store.send(payloadText, attachments: payloadAtts, config: settings.config)
-            }
+            text = ""
+            quotedText = nil
+            uploads.removeAll()
+            store.send(payloadText, attachments: payloadAtts, config: settings.config)
         }
     }
 

@@ -27,6 +27,7 @@ final class ChatStore {
 
     @ObservationIgnored private var pollers: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var sendingConvIDs: Set<String> = []
     @ObservationIgnored private var config: APIConfig?
     @ObservationIgnored private var active = true
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -97,6 +98,7 @@ final class ChatStore {
         submittingArtifacts.removeAll()
         syncedArtifacts.removeAll()
         pending.removeAll()
+        sendingConvIDs.removeAll()
 
         ImageMemoryCache.shared.clear()
         InlineWebHeightCache.shared.clear()
@@ -134,10 +136,11 @@ final class ChatStore {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
                 guard !Task.isCancelled, let self, self.active else { return }
-                guard let cfg = self.config, cfg.hasAccessCode, self.pollers.isEmpty else { continue }
+                guard let cfg = self.config, cfg.hasAccessCode, self.pollers.isEmpty, self.sendingConvIDs.isEmpty else { continue }
                 await self.refreshList()
                 if let id = self.currentID,
                    !self.pending.contains(id),
+                   !self.sendingConvIDs.contains(id),
                    let c = self.conversations.first(where: { $0.id == id }),
                    !c.loaded {
                     await self.reload(id)
@@ -158,9 +161,15 @@ final class ChatStore {
             var merged: [Conversation] = []
             for var s in list {
                 if let old = conversations.first(where: { $0.id == s.id }) {
+                    let hasOptimistic = sendingConvIDs.contains(s.id) || old.messages.contains { $0.id.hasPrefix("local-") }
                     s.messages = old.messages
                     s.loaded = old.loaded
-                    if s.running != old.running || s.updatedAt > old.updatedAt { s.loaded = false }
+                    if hasOptimistic {
+                        s.running = old.running
+                        s.updatedAt = max(s.updatedAt, old.updatedAt)
+                    } else if s.running != old.running || s.updatedAt > old.updatedAt {
+                        s.loaded = false
+                    }
                 }
                 merged.append(s)
             }
@@ -177,10 +186,14 @@ final class ChatStore {
     }
 
     func reload(_ id: String) async {
-        guard !Demo.isOn, let config, config.hasAccessCode, !pending.contains(id) else { return }
+        guard !Demo.isOn, let config, config.hasAccessCode, !pending.contains(id), !sendingConvIDs.contains(id) else { return }
         do {
             let fresh = try await BackendAPI.conversation(id, config: config)
-            guard let i = index(of: id) else { return }
+            // 防止在网络返回期间用户刚好发起新发送，覆盖乐观本地消息
+            guard !sendingConvIDs.contains(id), let i = index(of: id) else { return }
+            if conversations[i].messages.contains(where: { $0.id.hasPrefix("local-") }) {
+                return
+            }
             var c = fresh
             let existingByID = Dictionary(uniqueKeysWithValues: conversations[i].messages.map { ($0.id, $0) })
             for j in c.messages.indices {
@@ -597,8 +610,17 @@ final class ChatStore {
             return
         }
 
+        if let cid = existingConvID {
+            sendingConvIDs.insert(cid)
+        }
+
         Task {
-            defer { submittingArtifacts.remove(artifactID) }
+            defer {
+                submittingArtifacts.remove(artifactID)
+                if let cid = existingConvID {
+                    sendingConvIDs.remove(cid)
+                }
+            }
             do {
                 let r = try await BackendAPI.submitArtifact(
                     artifactID: artifactID,
@@ -709,7 +731,9 @@ final class ChatStore {
             fail(replyTemp.id, in: convID, APIError.notConfigured.localizedDescription)
             return
         }
+        sendingConvIDs.insert(convID)
         Task {
+            defer { sendingConvIDs.remove(convID) }
             do {
                 let r = try await BackendAPI.send(
                     trimmed,
@@ -807,7 +831,9 @@ final class ChatStore {
             return
         }
 
+        sendingConvIDs.insert(convID)
         Task {
+            defer { sendingConvIDs.remove(convID) }
             do {
                 let r = try await BackendAPI.editAndResend(
                     conversationID: convID,

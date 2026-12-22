@@ -82,7 +82,6 @@ struct ChatScreen: View {
                                     )
                                     .equatable()
                                     .id(m.stableID)
-                                    .transition(.messageIn)
                                 }
                                 Color.clear.frame(height: 18).id("bottom")
                             }
@@ -156,9 +155,16 @@ struct ChatScreen: View {
                     .onChange(of: store.sendPulse) { _, _ in
                         autoScroll = true
                         Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 25_000_000)
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                            try? await Task.sleep(nanoseconds: 30_000_000)
+                            withAnimation(.snappy(duration: 0.28)) {
                                 proxy.scrollTo("bottom", anchor: .bottom)
+                            }
+                            // 键盘收起动画约 250~300ms，收起后再补一次轻滚动，确保新消息与思考条完整落在输入框上方
+                            try? await Task.sleep(nanoseconds: 290_000_000)
+                            if autoScroll {
+                                withAnimation(.snappy(duration: 0.24)) {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
                             }
                         }
                     }

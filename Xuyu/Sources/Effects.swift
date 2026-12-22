@@ -92,15 +92,17 @@ struct MessageLaunchModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .opacity(settled || reduceMotion ? 1 : 0.18)
-            .scaleEffect(settled || reduceMotion ? 1 : 0.86, anchor: .bottomTrailing)
-            .offset(y: settled || reduceMotion ? 0 : 62)
-            .onAppear {
-                guard active, !settled else { return }
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.80)) {
-                    settled = true
-                }
-            }
+            .scaleEffect(settled || reduceMotion ? 1 : 0.96, anchor: .bottomTrailing)
+            .offset(y: settled || reduceMotion ? 0 : 12)
+            .onAppear { settle() }
+            .task { settle() }
+    }
+
+    private func settle() {
+        guard active, !settled else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            settled = true
+        }
     }
 }
 
