@@ -272,7 +272,16 @@ class UserStore(
         fname = os.path.basename(target)
         mime = mimetypes.guess_type(fname)[0] or "application/octet-stream"
         return target, fname, mime
-        return ws, inbox, outbox, scratch
+
+    @staticmethod
+    def _conv_out(conv: dict | None) -> dict | None:
+        if conv is None:
+            return None
+        out = dict(conv)
+        out["pinned"] = bool(out.get("pinned"))
+        if "running" in out:
+            out["running"] = bool(out.get("running"))
+        return out
 
     def cleanup_staging(self):
         cutoff = time.time() - 86400
@@ -981,7 +990,7 @@ class UserStore(
                 log(traceback.format_exc())
 
         return 200, {
-            "conversation": conv,
+            "conversation": self._conv_out(conv),
             "user_message": self.message_out(user_m),
             "assistant_message": self.message_out(asst_m),
             "run_id": run_id,
@@ -1091,7 +1100,7 @@ class UserStore(
                 log(traceback.format_exc())
 
         return 200, {
-            "conversation": conv,
+            "conversation": self._conv_out(conv),
             "user_message": self.message_out(user_m),
             "assistant_message": self.message_out(asst_m),
             "run_id": run_id,
@@ -1158,7 +1167,7 @@ class UserStore(
                 log(traceback.format_exc())
 
         return 200, {
-            "conversation": conv,
+            "conversation": self._conv_out(conv),
             "assistant_message": self.message_out(asst_m),
             "run_id": run_id,
         }
@@ -1180,9 +1189,8 @@ class UserStore(
         conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
         if not conv:
             return None
-        conv["pinned"] = bool(conv.get("pinned"))
         msgs = self.q("SELECT * FROM messages WHERE conv_id=? AND role != 'artifact_event' ORDER BY ord", (conv_id,))
-        return {"conversation": conv, "messages": [self.message_out(m) for m in msgs]}
+        return {"conversation": self._conv_out(conv), "messages": [self.message_out(m) for m in msgs]}
 
     def delete_conversation(self, conv_id: str):
         child_ephs = self.q("SELECT id FROM conversations WHERE parent_conv_id=? AND id != ?", (conv_id, conv_id))

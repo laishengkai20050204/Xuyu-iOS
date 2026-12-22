@@ -83,7 +83,9 @@ def run_tests() -> None:
         assert convs[0]["id"] == "conv_old" and convs[0]["pinned"] is True, convs
         assert convs[1]["id"] == "conv_new" and convs[1]["pinned"] is False, convs
         detail = st.get_conversation("conv_old")
-        assert detail["conversation"]["pinned"] is True
+        assert type(detail["conversation"]["pinned"]) is bool and detail["conversation"]["pinned"] is True
+        assert type(st._conv_out({"id": "x", "pinned": 0})["pinned"]) is bool
+        assert type(st._conv_out({"id": "x", "pinned": 1, "running": 2})["running"]) is bool
         st.x("UPDATE conversations SET pinned=0 WHERE id=?", ("conv_old",))
         assert st.list_conversations()[0]["id"] == "conv_new"
         print("[PASS] conversation pin & ordering")
