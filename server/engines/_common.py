@@ -592,6 +592,35 @@ def build_card_dict(
     return card, f"{note}「{clean_title}」（id={card['id']}，{len(norm)} 项）。"
 
 
+def _normalize_option_item(raw: Any) -> tuple[str, list[str]]:
+    """从字符串或 {label, value} 字典中提取干净的展示文案及可匹配的别名值。"""
+    obj = raw
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except Exception:
+                pass
+    if isinstance(obj, dict):
+        label = ""
+        for k in ("label", "title", "text", "name", "value", "id"):
+            v = obj.get(k)
+            if v is not None and str(v).strip():
+                label = str(v).strip()[:80]
+                break
+        aliases: list[str] = []
+        for k in ("value", "id", "label", "title", "text", "name"):
+            v = obj.get(k)
+            if v is not None and str(v).strip():
+                aliases.append(str(v).strip())
+        return label, aliases
+    s = str(obj or "").strip()[:80]
+    return s, ([s] if s else [])
+
+
 def build_ask_user_card(
     *,
     title: str = "请确认以下信息",
@@ -610,20 +639,75 @@ def build_ask_user_card(
     if not isinstance(fields, list) or not fields:
         return None, "创建提问表单失败：fields_json 必须是非空 JSON 数组。"
 
+    type_aliases = {
+        "single_choice": "single_choice",
+        "single": "single_choice",
+        "radio": "single_choice",
+        "select": "single_choice",
+        "choice": "single_choice",
+        "multi_choice": "multi_choice",
+        "multiple_choice": "multi_choice",
+        "multi": "multi_choice",
+        "multiselect": "multi_choice",
+        "checkbox": "multi_choice",
+        "checkboxes": "multi_choice",
+        "text": "text",
+        "textarea": "text",
+        "input": "text",
+        "toggle": "toggle",
+        "switch": "toggle",
+        "boolean": "toggle",
+        "bool": "toggle",
+        "slider": "slider",
+        "range": "slider",
+    }
+
     norm_fields: list[dict[str, Any]] = []
     init_state: dict[str, Any] = {}
     for i, f in enumerate(fields[:15]):
         if not isinstance(f, dict):
             continue
-        ftype = str(f.get("type") or "single_choice").strip().lower()
-        if ftype not in ("single_choice", "multi_choice", "text", "toggle", "slider"):
-            ftype = "text"
+        raw_type = str(f.get("type") or "single_choice").strip().lower()
+        ftype = type_aliases.get(raw_type, "text")
         fid = str(f.get("id") or f"f{i + 1}").strip()[:40] or f"f{i + 1}"
         label = str(f.get("label") or f"问题 {i + 1}").strip()[:100]
+
         opts = f.get("options")
-        opts_clean = [str(o).strip()[:80] for o in opts if str(o).strip()][:16] if isinstance(opts, list) else []
+        opts_clean: list[str] = []
+        alias_to_label: dict[str, str] = {}
+        seen_opts: set[str] = set()
+        if isinstance(opts, list):
+            for o in opts:
+                opt_lbl, aliases = _normalize_option_item(o)
+                if not opt_lbl or opt_lbl in seen_opts:
+                    continue
+                seen_opts.add(opt_lbl)
+                opts_clean.append(opt_lbl)
+                for a in aliases:
+                    alias_to_label.setdefault(a, opt_lbl)
+                if len(opts_clean) >= 16:
+                    break
+
         if ftype in ("single_choice", "multi_choice") and not opts_clean:
             continue
+
+        raw_default = f.get("default")
+        norm_default = raw_default
+        if raw_default is not None:
+            if ftype == "single_choice":
+                d_lbl, d_aliases = _normalize_option_item(raw_default)
+                mapped = next((alias_to_label[a] for a in d_aliases if a in alias_to_label), None)
+                norm_default = mapped or d_lbl
+            elif ftype == "multi_choice":
+                seq = raw_default if isinstance(raw_default, list) else [raw_default]
+                mapped_list: list[str] = []
+                for item in seq:
+                    d_lbl, d_aliases = _normalize_option_item(item)
+                    mapped = next((alias_to_label[a] for a in d_aliases if a in alias_to_label), None) or d_lbl
+                    if mapped and mapped not in mapped_list:
+                        mapped_list.append(mapped)
+                norm_default = mapped_list
+
         nf: dict[str, Any] = {
             "id": fid,
             "type": ftype,
@@ -635,12 +719,12 @@ def build_ask_user_card(
             "max": float(f["max"]) if f.get("max") is not None else None,
             "step": float(f["step"]) if f.get("step") is not None else None,
             "unit": str(f["unit"])[:16] if f.get("unit") is not None else None,
-            "default": f.get("default"),
+            "default": norm_default,
             "required": bool(f.get("required")) if "required" in f else (ftype == "single_choice"),
         }
         norm_fields.append(nf)
-        if f.get("default") is not None:
-            init_state[fid] = f.get("default")
+        if norm_default is not None:
+            init_state[fid] = norm_default
 
     if not norm_fields:
         return None, "创建提问表单失败：没有解析到有效字段。"

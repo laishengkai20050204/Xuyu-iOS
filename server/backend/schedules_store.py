@@ -258,6 +258,15 @@ class SchedulesMixin:
             else:
                 next_ts, _ = self._compute_next_run(row["schedule_kind"], row["time_spec"], after=now)
 
+        ok_budget, budget_msg = self.check_weekly_budget()
+        if not ok_budget:
+            if not manual:
+                self.x(
+                    "UPDATE scheduled_tasks SET next_run_at=?, enabled=?, updated_at=? WHERE id=?",
+                    (next_ts, new_enabled, now, sid),
+                )
+            return 429, {"error": {"message": budget_msg, "code": "weekly_budget_exceeded"}}
+
         if existing_conv:
             conv_id = existing_conv["id"]
             event_msg_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())

@@ -555,6 +555,101 @@ def run_tests() -> None:
         st.live_runs.pop("r_run", None)
         print("[PASS] send_queued_now (native steer & non-destructive prioritize fallback)")
 
+        # 18) ask_user 选项对象归一化 + create_artifact_resume 续跑（无 NameError）+ 续跑/定时任务周额度拦截
+        from engines._common import build_ask_user_card
+
+        card_obj, _ = build_ask_user_card(
+            title="想先了解你什么？",
+            fields_json=json.dumps([
+                {
+                    "id": "f1",
+                    "type": "radio",
+                    "label": "你最近最想聊什么？",
+                    "options": [
+                        {"label": "考研复试与学习", "value": "study"},
+                        {"label": "游戏与娱乐", "value": "games"},
+                        {"label": "生活近况", "value": "life"},
+                    ],
+                    "default": "games",
+                },
+                {
+                    "id": "f2",
+                    "type": "multiselect",
+                    "label": "偏好风格",
+                    "options": ["轻松简短", {"text": "深入一点", "id": "deep"}],
+                    "default": ["deep"],
+                },
+            ], ensure_ascii=False),
+        )
+        assert card_obj is not None
+        assert card_obj["fields"][0]["type"] == "single_choice"
+        assert card_obj["fields"][0]["options"] == ["考研复试与学习", "游戏与娱乐", "生活近况"], card_obj["fields"][0]
+        assert card_obj["fields"][0]["default"] == "游戏与娱乐" and card_obj["state"]["f1"] == "游戏与娱乐", card_obj
+        assert card_obj["fields"][1]["type"] == "multi_choice"
+        assert card_obj["fields"][1]["options"] == ["轻松简短", "深入一点"]
+        assert card_obj["state"]["f2"] == ["深入一点"]
+
+        # 正常续跑（不报 NameError）
+        import backend.store as store_mod
+        orig_submit_coro = store_mod.submit_coro
+        dispatched_runs = []
+        try:
+            def _fake_submit(coro):
+                dispatched_runs.append(True)
+                coro.close()
+                return None
+
+            store_mod.submit_coro = _fake_submit
+            art_row = {
+                "id": card_obj["id"],
+                "title": card_obj["title"],
+                "scope": "session",
+                "mode": "prompt",
+                "spec_json": json.dumps({"fields": card_obj["fields"]}, ensure_ascii=False),
+            }
+            c_res, res_body = st.create_artifact_resume(
+                conv_id="conv_new",
+                art_row=art_row,
+                state={"f1": "游戏与娱乐", "f2": ["深入一点"]},
+                summary="",
+                model="openai-agent/gpt-6.2-sol",
+            )
+            assert c_res == 200 and res_body.get("run_id") and len(dispatched_runs) == 1, (c_res, res_body)
+
+            # 超额后应同时拦截 create_artifact_resume 与 trigger_schedule（自动触发仍推进 next_run_at 避免死循环）
+            st.update_usage_budget({"weekly_limit_usd": 0.10, "enforced": True})
+            c_res429, res429 = st.create_artifact_resume(
+                conv_id="conv_new",
+                art_row=art_row,
+                state={"f1": "生活近况"},
+                summary="",
+                model="openai-agent/gpt-6.2-sol",
+            )
+            assert c_res429 == 429 and res429["error"]["code"] == "weekly_budget_exceeded", (c_res429, res429)
+
+            c_sch, sch_body = st.create_schedule({
+                "name": "超额测试任务",
+                "prompt": "ping",
+                "schedule_kind": "once",
+                "time_spec": "+10m",
+                "target_conv_id": "conv_new",
+            })
+            assert c_sch == 201
+            sch_id = sch_body["schedule"]["id"]
+            c_trig_m, trig_m = st.trigger_schedule(sch_id, manual=True)
+            assert c_trig_m == 429 and trig_m["error"]["code"] == "weekly_budget_exceeded", (c_trig_m, trig_m)
+            # 手动触发失败保持 enabled=1
+            assert st.q1("SELECT enabled FROM scheduled_tasks WHERE id=?", (sch_id,))["enabled"] == 1
+            # 自动触发失败时 once 任务关闭 enabled=0 防止每 20s 死循环
+            c_trig_a, _ = st.trigger_schedule(sch_id, manual=False)
+            assert c_trig_a == 429
+            assert st.q1("SELECT enabled FROM scheduled_tasks WHERE id=?", (sch_id,))["enabled"] == 0
+            st.delete_schedule(sch_id)
+            st.update_usage_budget({"weekly_limit_usd": 5.0, "enforced": True})
+        finally:
+            store_mod.submit_coro = orig_submit_coro
+        print("[PASS] ask_user dict-options normalization, create_artifact_resume & schedule/artifact budget guards")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

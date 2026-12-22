@@ -364,7 +364,12 @@ class Handler(BaseHTTPRequestHandler):
         if ctype == "application/json":
             if n > MAX_JSON_BODY:
                 return self._err(413, "录音文件太大，请缩短后重试。")
-            body = json.loads(self.rfile.read(n) or b"{}")
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._err(400, "JSON 格式无效。")
+            if not isinstance(body, dict):
+                return self._err(400, "请求体必须是 JSON 对象。")
             raw_b64 = str(body.get("audio_b64") or "").strip()
             if not raw_b64:
                 return self._err(400, "缺少音频数据。")
@@ -665,6 +670,10 @@ class Handler(BaseHTTPRequestHandler):
         if not model:
             return self._err(400, "未指定模型。")
 
+        ok_budget, budget_msg = st.check_weekly_budget()
+        if not ok_budget:
+            return self._send(429, {"error": {"message": budget_msg, "code": "weekly_budget_exceeded"}})
+
         now = time.time()
         new_rev = int(row.get("state_rev") or 1) + 1
         new_status = "submitted" if row["mode"] == "prompt" else row["status"]
@@ -948,6 +957,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, self.store.get_usage_summary(days=days))
 
     def r_update_usage_budget(self, query):
+        if self.user.role != "admin":
+            return self._err(403, "仅管理员可修改每周额度上限与计费分组。")
         code, obj = self.store.update_usage_budget(self._body())
         self._send(code, obj)
 

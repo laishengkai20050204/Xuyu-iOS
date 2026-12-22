@@ -463,13 +463,17 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
             "name": "ask_user",
             "description": (
                 "向用户弹出原生交互式提问/确认表单卡片（支持 single_choice / multi_choice / slider / toggle / text）。"
-                "调用成功后只用一两句话简短提示用户在卡片中点选提交并立即结束本轮回复，用户提交后系统会自动续跑。"
+                "注意：options 必须是纯字符串数组（如 [\"选项A\",\"选项B\"]），不要传 {label, value} 对象。"
+                "示例 fields_json："
+                "[{\"id\":\"q1\",\"type\":\"single_choice\",\"label\":\"偏好\",\"options\":[\"选项A\",\"选项B\"],\"required\":true},"
+                "{\"id\":\"q2\",\"type\":\"text\",\"label\":\"补充说明\",\"placeholder\":\"选填\"}]"
+                "。调用成功后只用一两句话简短提示用户在下方卡片中点选提交并立即结束本轮回复，用户提交后系统会自动续跑。"
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "表单标题"},
-                    "fields_json": {"type": "string", "description": "字段数组 JSON 字符串"},
+                    "fields_json": {"type": "string", "description": "字段数组 JSON 字符串（options 为纯字符串数组）"},
                     "description": {"type": "string", "description": "可选：简短说明"},
                     "submit_label": {"type": "string", "description": "可选：提交按钮文案"},
                 },

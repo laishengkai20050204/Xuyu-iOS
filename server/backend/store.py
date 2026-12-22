@@ -1316,6 +1316,10 @@ class UserStore(
     def create_artifact_resume(self, conv_id: str, art_row: dict, state: dict, summary: str,
                                model: str, system: str = "", effort: str = "", client_device: str = ""):
         """静默唤醒智能体续跑：不生成可见用户气泡，将提交事件记为隐藏记录供历史重建，并通过 artifact_updates 传递完整状态。"""
+        ok_budget, budget_msg = self.check_weekly_budget()
+        if not ok_budget:
+            return 429, {"error": {"message": budget_msg, "code": "weekly_budget_exceeded"}}
+
         now = time.time()
         client_device = _norm_client_device(client_device)
         event_msg_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
@@ -1366,11 +1370,6 @@ class UserStore(
 
         if status == "running":
             submit_coro(self.dispatch_run(run_id))
-        if should_gen_title:
-            try:
-                schedule_title_generation(self, conv_id, text, attachments=attachments)
-            except Exception:
-                log(traceback.format_exc())
 
         return 200, {
             "conversation": self._conv_out(conv),
