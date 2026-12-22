@@ -179,6 +179,41 @@ def run_tests() -> None:
             ext_mod.call_fast_llm = orig_llm
         print("[PASS] auto title generation & manual lock")
 
+        # 9) 多模态 AI 语音转写：静音哨兵清理、词库提示注入与体积校验
+        import backend.speech_transcriber as stt_mod
+        assert stt_mod._clean_transcript("[EMPTY]") == ""
+        assert stt_mod._clean_transcript("[SILENCE]") == ""
+        assert stt_mod._clean_transcript("（静音）") == ""
+        assert stt_mod._clean_transcript("无有效人声。") == ""
+        assert stt_mod._clean_transcript("```text\n帮我检查 Docker 和 MCP 配置。\n```") == "帮我检查 Docker 和 MCP 配置。"
+        assert stt_mod._clean_transcript("「今天用 SideStore 更新絮语」") == "今天用 SideStore 更新絮语"
+
+        st.create_or_update_memory("正在维护 Xuyu-iOS 量化项目", category="project", pinned=True, source="manual")
+        captured_stt: list[tuple[bytes, str, str]] = []
+        orig_stt = stt_mod.call_gemini_audio_stt
+        try:
+            def _fake_stt(audio_bytes, mime, vocab_hint=""):
+                captured_stt.append((audio_bytes, mime, vocab_hint))
+                return "帮我看看 Xuyu-iOS 的 Docker 日志。", "gemini-3.5-flash-lite"
+
+            stt_mod.call_gemini_audio_stt = _fake_stt
+            res = stt_mod.transcribe_audio(st, b"RIFFfakewavdata", mime="audio/x-wav; charset=binary", hint="部署排查")
+            assert res["text"] == "帮我看看 Xuyu-iOS 的 Docker 日志。", res
+            assert res["model"] == "gemini-3.5-flash-lite"
+            assert res["bytes"] == len(b"RIFFfakewavdata")
+            assert captured_stt[0][1] == "audio/wav", captured_stt[0]
+            assert "Xuyu-iOS" in captured_stt[0][2] and "部署排查" in captured_stt[0][2], captured_stt[0][2]
+
+            for bad_bytes in (b"", b"x" * (stt_mod.MAX_AUDIO_BYTES + 1)):
+                try:
+                    stt_mod.transcribe_audio(st, bad_bytes)
+                    raise AssertionError("应拒绝空音频或超大音频")
+                except ValueError:
+                    pass
+        finally:
+            stt_mod.call_gemini_audio_stt = orig_stt
+        print("[PASS] AI audio transcription cleaning, vocab hints & validation")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

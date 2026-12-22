@@ -130,6 +130,7 @@ ROUTES = [
     ("POST", re.compile(rf"^/v2/schedules/{ID_RE}/run$"), "run_schedule"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}$"), "get_run"),
     ("POST", re.compile(rf"^/v2/runs/{ID_RE}/stop$"), "stop"),
+    ("POST", re.compile(r"^/v2/audio/transcribe$"), "transcribe_audio"),
 ]
 
 
@@ -331,6 +332,43 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(404, "没有可提炼的对话。")
         res = extract_and_apply(self.store, conv_id, force=bool(body.get("force", True)))
         self._send(200 if res.get("ok") else 502, res)
+
+    def r_transcribe_audio(self, query):
+        import base64
+        from backend.speech_transcriber import MAX_AUDIO_BYTES, transcribe_audio
+
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._err(400, "音频内容为空，请重新录音。")
+
+        if ctype == "application/json":
+            if n > MAX_JSON_BODY:
+                return self._err(413, "录音文件太大，请缩短后重试。")
+            body = json.loads(self.rfile.read(n) or b"{}")
+            raw_b64 = str(body.get("audio_b64") or "").strip()
+            if not raw_b64:
+                return self._err(400, "缺少音频数据。")
+            try:
+                audio_bytes = base64.b64decode(raw_b64)
+            except Exception:
+                return self._err(400, "音频编码无效。")
+            if len(audio_bytes) > MAX_AUDIO_BYTES:
+                return self._err(413, "录音文件太大，请控制在 6 分钟以内。")
+            mime = str(body.get("mime") or "audio/wav")
+            hint = str(body.get("hint") or "")
+        else:
+            if n > MAX_AUDIO_BYTES:
+                return self._err(413, "录音文件太大，请控制在 6 分钟以内。")
+            audio_bytes = self.rfile.read(n)
+            mime = ctype or "audio/wav"
+            hint = unquote(self.headers.get("X-Speech-Hint") or "").strip()
+
+        try:
+            res = transcribe_audio(self.store, audio_bytes, mime=mime, hint=hint)
+        except RuntimeError as e:
+            return self._err(502, str(e))
+        self._send(200, res)
 
     def r_list_mcp(self, query):
         self._send(200, {

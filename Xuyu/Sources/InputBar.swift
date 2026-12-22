@@ -95,7 +95,13 @@ struct InputBar: View {
             }
 
             // 2. 上排：干净的多行输入区
-            TextField(speech.isRecording ? "正在聆听…" : "给絮语发消息…", text: $text, axis: .vertical)
+            TextField(
+                speech.isRecording
+                    ? "正在录音，说完点右侧 ✓ 精准转写…"
+                    : (speech.isTranscribing ? "正在转写语音…" : "给絮语发消息…"),
+                text: $text,
+                axis: .vertical
+            )
                 .font(.system(size: 16.5))
                 .foregroundStyle(Theme.ink)
                 .tint(Theme.accent)
@@ -106,12 +112,20 @@ struct InputBar: View {
                 .padding(.bottom, 6)
                 .submitLabel(.return)
 
-            // 3. 下排：通透工具条（左 + / 模型·思考合一胶囊 ｜ 右 语音 / 曜石黑白发送 / 停止）
-            HStack(spacing: 8) {
-                plusMenuButton
-                modelEffortCapsule
-                Spacer(minLength: 4)
-                rightActionButton
+            // 3. 下排：通透工具条（录音/转写时平滑切换为极简内嵌单色波形条）
+            Group {
+                if speech.isRecording {
+                    recordingToolbar
+                } else if speech.isTranscribing {
+                    transcribingToolbar
+                } else {
+                    HStack(spacing: 8) {
+                        plusMenuButton
+                        modelEffortCapsule
+                        Spacer(minLength: 4)
+                        rightActionButton
+                    }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 9)
@@ -124,7 +138,7 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
         .animation(.snappy(duration: 0.24), value: trimmedQuote.isEmpty)
         .animation(.snappy(duration: 0.24), value: editingMessage?.id)
-        .animation(.easeOut(duration: 0.2), value: speech.isRecording)
+        .animation(.snappy(duration: 0.22), value: speech.state)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
         .sheet(isPresented: $showModelSheet) {
             ModelAndEffortSheet(openSettings: openSettings)
@@ -133,14 +147,31 @@ struct InputBar: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .onChange(of: speech.transcript) { _, t in
-            guard speech.isRecording || !t.isEmpty else { return }
-            let sep = textBeforeSpeech.isEmpty || textBeforeSpeech.hasSuffix(" ") ? "" : " "
-            text = textBeforeSpeech + sep + t
+        .onChange(of: speech.resultPulse) { _, _ in
+            let t = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return }
+            let base = textBeforeSpeech
+            let sep: String = {
+                guard let last = base.last else { return "" }
+                if last.isWhitespace || last.isNewline { return "" }
+                return base.hasSuffix("，") || base.hasSuffix("。") ? "" : " "
+            }()
+            text = base + sep + t
+            textBeforeSpeech = text
+            focused.wrappedValue = true
         }
-        .alert("没法使用语音输入", isPresented: Binding(get: { speech.errorMessage != nil },
+        .alert("语音识别提示", isPresented: Binding(get: { speech.errorMessage != nil },
                                                 set: { if !$0 { speech.errorMessage = nil } })) {
-            Button("好", role: .cancel) {}
+            if speech.canRetryLastAudio {
+                Button("重试转写") {
+                    speech.retryLastTranscription(config: settings.config, hint: text)
+                }
+                Button("取消", role: .cancel) {
+                    speech.cancel()
+                }
+            } else {
+                Button("好", role: .cancel) {}
+            }
         } message: {
             Text(speech.errorMessage ?? "")
         }
@@ -318,27 +349,107 @@ struct InputBar: View {
         } else {
             Button {
                 Haptics.tap()
-                if speech.isRecording {
-                    speech.stop()
-                } else {
-                    textBeforeSpeech = text
-                    speech.start()
-                }
+                dismissKeyboard()
+                textBeforeSpeech = text
+                speech.start(config: settings.config, hint: text)
             } label: {
-                Image(systemName: speech.isRecording ? "waveform" : "mic")
+                Image(systemName: "mic")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(speech.isRecording ? Theme.onAccent : Theme.ink)
-                    .symbolEffect(.variableColor.iterative, isActive: speech.isRecording)
+                    .foregroundStyle(Theme.ink)
                     .frame(width: 34, height: 34)
-                    .background(
-                        speech.isRecording ? Theme.accent : Color.clear,
-                        in: Circle()
-                    )
                     .contentShape(Circle())
             }
             .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel(speech.isRecording ? "停止语音" : "语音输入")
+            .accessibilityLabel("AI 语音输入")
         }
+    }
+
+    // MARK: 内嵌单色录音与转写状态条
+
+    private var recordingToolbar: some View {
+        let mins = speech.elapsedSeconds / 60
+        let secs = speech.elapsedSeconds % 60
+        let dur = String(format: "%d:%02d", mins, secs)
+        return HStack(spacing: 10) {
+            Button {
+                Haptics.tap()
+                speech.cancel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.surfaceSubtle, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("取消录音")
+
+            Circle()
+                .fill(Theme.destructive)
+                .frame(width: 7, height: 7)
+                .shimmer(true)
+
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(Array(speech.levels.suffix(24).enumerated()), id: \.offset) { _, lvl in
+                    Capsule()
+                        .fill(Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
+                        .frame(width: 2.5, height: max(4, lvl * 22))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
+            .animation(.easeOut(duration: 0.08), value: speech.levels)
+
+            Text(dur)
+                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(Theme.secondaryInk)
+                .frame(minWidth: 34, alignment: .trailing)
+
+            Button {
+                Haptics.tap()
+                speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.onAccent)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("完成录音并转写")
+        }
+        .frame(height: 34)
+    }
+
+    private var transcribingToolbar: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .padding(.leading, 6)
+
+            Text("AI 正在精准转写…")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(Theme.secondaryInk)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.tap()
+                speech.cancel()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.secondaryInk)
+                    .frame(width: 30, height: 30)
+                    .background(Theme.surfaceSubtle, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle(scale: 0.92))
+            .accessibilityLabel("取消转写")
+        }
+        .frame(height: 34)
     }
 
     // MARK: 发送与上传处理

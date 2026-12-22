@@ -619,3 +619,44 @@ private struct MemorySettingsPatchBody: Encodable {
     let enabled: Bool?
     let auto_save: Bool?
 }
+
+// MARK: - AI 多模态语音转写
+
+private struct AudioTranscribeDTO: Decodable {
+    let text: String
+    let model: String?
+    let elapsed_ms: Int?
+}
+
+extension BackendAPI {
+    static func transcribeAudio(
+        data: Data,
+        mime: String = "audio/wav",
+        hint: String = "",
+        config: APIConfig
+    ) async throws -> String {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        var req = URLRequest(url: try url("/audio/transcribe", config: config))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 35
+        req.setValue(mime, forHTTPHeaderField: "Content-Type")
+        req.setValue(
+            "Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+            forHTTPHeaderField: "Authorization"
+        )
+        let cleanHint = String(hint.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+        if !cleanHint.isEmpty,
+           let encoded = cleanHint.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            req.setValue(encoded, forHTTPHeaderField: "X-Speech-Hint")
+        }
+        let (respData, response) = try await ChatAPI.session.upload(for: req, from: data)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: respData, as: UTF8.self))
+        }
+        guard let dto = try? JSONDecoder().decode(AudioTranscribeDTO.self, from: respData) else {
+            throw APIError.badResponse
+        }
+        return dto.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
