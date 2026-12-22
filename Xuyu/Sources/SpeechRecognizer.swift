@@ -294,7 +294,10 @@ final class SpeechRecognizer: ObservableObject {
     }
 
     func finishAndTranscribe(config: APIConfig, hint: String = "") {
-        guard state == .recording else { return }
+        guard state == .recording else {
+            cancel()
+            return
+        }
         lastConfig = config
         lastHint = hint
 

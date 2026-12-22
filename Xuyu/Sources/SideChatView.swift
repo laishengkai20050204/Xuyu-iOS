@@ -691,8 +691,6 @@ struct SideChatDrawer: View {
                 .contentShape(Circle())
         }
         .buttonStyle(PressableStyle(scale: 0.92))
-        .padding(.trailing, 7)
-        .padding(.bottom, 6)
         .accessibilityLabel("轻点开始免提语音输入")
     }
 
