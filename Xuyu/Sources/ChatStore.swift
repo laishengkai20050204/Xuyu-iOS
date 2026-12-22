@@ -834,7 +834,9 @@ final class ChatStore {
         conversations[i].messages.append(replyTemp)
         conversations[i].updatedAt = Date()
         conversations[i].running = true
-        conversations[i].preview = trimmed.isEmpty ? "[文件] \(attachments.first?.name ?? "")" : trimmed
+        conversations[i].preview = trimmed.isEmpty
+            ? "[文件] \(attachments.first?.name ?? "")"
+            : String(trimmed.prefix(120)).replacingOccurrences(of: "\n", with: " ")
         lastSentUserClientID = userClientID
         sendPulse &+= 1
 
@@ -933,7 +935,7 @@ final class ChatStore {
         conversations[i].messages = prefix
         conversations[i].updatedAt = Date()
         conversations[i].running = true
-        conversations[i].preview = trimmed
+        conversations[i].preview = String(trimmed.prefix(120)).replacingOccurrences(of: "\n", with: " ")
         lastSentUserClientID = userClientID
         sendPulse &+= 1
 

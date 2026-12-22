@@ -73,7 +73,8 @@ struct ChatScreen: View {
                                         },
                                         onEditUserMessage: { userMsg in
                                             withAnimation(.snappy(duration: 0.22)) {
-                                                editingMessage = EditingMessageTarget(id: userMsg.id, preview: userMsg.content)
+                                                let preview = String(userMsg.content.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+                                                editingMessage = EditingMessageTarget(id: userMsg.id, preview: preview)
                                                 quotedText = nil
                                                 draft = userMsg.content
                                             }

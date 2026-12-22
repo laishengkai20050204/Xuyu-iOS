@@ -35,13 +35,22 @@ struct TextSelectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedAll = false
 
+    private var headerHint: String {
+        let n = payload.text.count
+        if n > 1_200 {
+            let countStr = n >= 10_000 ? String(format: "%.1fk", Double(n) / 1000.0) : "\(n)"
+            return "共 \(countStr) 字 · 可自由滑动阅读、拖柄选字或一键复制全部"
+        }
+        return "长按或拖动选柄精确选择任意文字，选中后可拷贝、引用或追问"
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.tap")
                         .font(.system(size: 11.5))
-                    Text("长按或拖动选柄精确选择任意文字，选中后可拷贝、引用或追问")
+                    Text(headerHint)
                         .font(.system(size: 12))
                         .lineLimit(2)
                 }
@@ -115,7 +124,6 @@ private struct ScrollableSelectableTextView: UIViewRepresentable {
         tv.backgroundColor = .clear
         tv.textContainerInset = UIEdgeInsets(top: 14, left: 20, bottom: 32, right: 20)
         tv.textContainer.lineFragmentPadding = 0
-        tv.dataDetectorTypes = [.link]
         tv.tintColor = UIColor(Theme.accent)
         tv.linkTextAttributes = [
             .foregroundColor: UIColor(Theme.accent),
@@ -137,6 +145,8 @@ private struct ScrollableSelectableTextView: UIViewRepresentable {
 
     private func applyText(to tv: UITextView, coordinator: Coordinator) {
         coordinator.lastText = text
+        // 超长文本禁用同步正则链接探测，保证 20w+ 字文本毫秒级打开不卡顿
+        tv.dataDetectorTypes = text.count > 20_000 ? [] : [.link]
         let para = NSMutableParagraphStyle()
         para.lineSpacing = 6
         tv.attributedText = NSAttributedString(

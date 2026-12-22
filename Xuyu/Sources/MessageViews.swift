@@ -30,24 +30,66 @@ struct MessageRow: View, Equatable {
                         UserAttachmentsView(attachments: message.attachments)
                     }
                     if !message.content.isEmpty {
-                        Text(message.content)
-                            .font(.system(size: 16))
-                            .foregroundStyle(Theme.ink)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 10)
-                            .background(
-                                isHighlighted ? Theme.accentSoft : Theme.userBubble,
-                                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            )
-                            .overlay {
-                                if isHighlighted {
-                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                        .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                        let isLongText = isLongUserMessage(message.content)
+                        Group {
+                            if isLongText {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(String(message.content.prefix(650)))
+                                        .font(.system(size: 15.5))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineSpacing(3)
+                                        .lineLimit(10)
+                                        .multilineTextAlignment(.leading)
+
+                                    Rectangle()
+                                        .fill(Theme.hairline)
+                                        .frame(height: 0.6)
+
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(Theme.secondaryInk)
+                                        Text("长文本 · 共 \(formatCharCount(message.content.count)) 字")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(Theme.secondaryInk)
+                                            .monospacedDigit()
+                                        Spacer(minLength: 8)
+                                        HStack(spacing: 3) {
+                                            Text("查看全文")
+                                                .font(.system(size: 12, weight: .semibold))
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                        .foregroundStyle(Theme.ink)
+                                    }
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .onTapGesture {
+                                    Haptics.tap()
+                                    selectionActions.onSelectText?(message.content)
+                                }
+                            } else {
+                                Text(message.content)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineSpacing(3)
+                                    .padding(.horizontal, 15)
+                                    .padding(.vertical, 10)
                             }
-                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            .contextMenu {
+                        }
+                        .background(
+                            isHighlighted ? Theme.accentSoft : Theme.userBubble,
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        )
+                        .overlay {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.2)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .contextMenu {
                                 Button {
                                     UIPasteboard.general.string = message.content
                                     Haptics.success()
@@ -117,6 +159,25 @@ struct MessageRow: View, Equatable {
 
     private var copyText: String {
         message.content.hiddenStripped
+    }
+
+    private func isLongUserMessage(_ text: String) -> Bool {
+        if text.count > 1_200 { return true }
+        var newlines = 0
+        for ch in text {
+            if ch == "\n" {
+                newlines += 1
+                if newlines > 18 { return true }
+            }
+        }
+        return false
+    }
+
+    private func formatCharCount(_ count: Int) -> String {
+        if count >= 10_000 {
+            return String(format: "%.1fk", Double(count) / 1000.0)
+        }
+        return "\(count)"
     }
 }
 

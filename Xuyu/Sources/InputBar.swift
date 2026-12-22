@@ -8,6 +8,20 @@ struct EditingMessageTarget: Equatable {
     let preview: String
 }
 
+private struct PastedTextSnippet: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let preview: String
+    let charCount: Int
+
+    var countLabel: String {
+        if charCount >= 10_000 {
+            return String(format: "%.1fk", Double(charCount) / 1000.0)
+        }
+        return "\(charCount)"
+    }
+}
+
 /// Claude iOS 风格一体化液态玻璃输入卡片（方案 A）：
 /// 整张宽幅单层 Liquid Glass 卡片（纯视觉液态玻璃不拦截内部点击），
 /// 上排附件与关联工件 + 多行输入，下排通透工具条（左 + / 模型 / 思考 ｜ 右 语音/曜石黑白发送/停止）。
@@ -29,6 +43,8 @@ struct InputBar: View {
     @State private var holdArmTask: Task<Void, Never>?
     @State private var dragStartedAt: Date?
     @State private var uploads: [PendingUpload] = []
+    @State private var pastedTexts: [PastedTextSnippet] = []
+    @State private var previewingSnippet: PastedTextSnippet? = nil
     @State private var uploadAlert: String?
     @State private var showModelSheet = false
 
@@ -44,8 +60,12 @@ struct InputBar: View {
         (quotedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var hasTypedText: Bool {
+        text.contains { !$0.isWhitespace && !$0.isNewline }
+    }
+
     private var canSend: Bool {
-        !hasUploading && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty || !trimmedQuote.isEmpty)
+        !hasUploading && (!pastedTexts.isEmpty || hasTypedText || !readyAttachments.isEmpty || !trimmedQuote.isEmpty)
     }
 
     private var showStop: Bool { store.isBusy && !canSend }
@@ -57,7 +77,7 @@ struct InputBar: View {
     }
 
     private var hasTopBarChips: Bool {
-        !uploads.isEmpty || !store.referencedArtifacts.isEmpty || !trimmedQuote.isEmpty || editingMessage != nil
+        !uploads.isEmpty || !pastedTexts.isEmpty || !store.referencedArtifacts.isEmpty || !trimmedQuote.isEmpty || editingMessage != nil
     }
 
     var body: some View {
@@ -80,10 +100,13 @@ struct InputBar: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // 1. 待上传附件与关联账号工件横滑条（仅在有内容时显示）
-            if !uploads.isEmpty || !store.referencedArtifacts.isEmpty {
+            // 1. 待上传附件、已折叠长文本与关联账号工件横滑条（仅在有内容时显示）
+            if !uploads.isEmpty || !pastedTexts.isEmpty || !store.referencedArtifacts.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        ForEach(pastedTexts) { snippet in
+                            pastedTextChip(snippet)
+                        }
                         ForEach(store.referencedArtifacts) { art in
                             referencedArtifactChip(art)
                         }
@@ -175,11 +198,24 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.24), value: canSend)
         .animation(.snappy(duration: 0.24), value: showStop)
         .animation(.snappy(duration: 0.24), value: uploads.count)
+        .animation(.snappy(duration: 0.24), value: pastedTexts.count)
         .animation(.snappy(duration: 0.24), value: store.referencedArtifacts.count)
         .animation(.snappy(duration: 0.24), value: trimmedQuote.isEmpty)
         .animation(.snappy(duration: 0.24), value: editingMessage?.id)
         .animation(.snappy(duration: 0.22), value: speech.state)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
+        .onChange(of: text) { _, newValue in
+            // 超长粘贴文本自动折叠为顶部片段胶囊，彻底消除 TextField 多行排版卡顿
+            guard editingMessage == nil, newValue.count >= 3_000 else { return }
+            let snippet = makePastedSnippet(from: newValue)
+            pastedTexts.append(snippet)
+            text = ""
+            Haptics.selection()
+        }
+        .sheet(item: $previewingSnippet) { snippet in
+            TextSelectionSheet(payload: SelectTextPayload(text: snippet.text))
+                .tint(Theme.accent)
+        }
         .sheet(isPresented: $showModelSheet) {
             ModelAndEffortSheet(openSettings: openSettings)
                 .environment(settings)
@@ -277,7 +313,12 @@ struct InputBar: View {
                 if UIPasteboard.general.hasImages {
                     pasteClipboardImage()
                 } else if let s = UIPasteboard.general.string {
-                    text += s
+                    if editingMessage == nil && s.count >= 3_000 {
+                        pastedTexts.append(makePastedSnippet(from: s))
+                        Haptics.selection()
+                    } else {
+                        text += s
+                    }
                 }
             } label: { Label("粘贴剪贴板", systemImage: "doc.on.clipboard") }
 
@@ -285,13 +326,15 @@ struct InputBar: View {
                 Haptics.selection()
                 store.startNewConversation()
                 text = ""
+                pastedTexts.removeAll()
                 uploads.removeAll()
             } label: { Label("新建对话", systemImage: "square.and.pencil") }
 
-            if !text.isEmpty || !uploads.isEmpty {
+            if !text.isEmpty || !pastedTexts.isEmpty || !uploads.isEmpty {
                 Divider()
                 Button(role: .destructive) {
                     text = ""
+                    pastedTexts.removeAll()
                     uploads.removeAll()
                 } label: {
                     Label("清空输入", systemImage: "xmark.circle")
@@ -559,6 +602,11 @@ struct InputBar: View {
         dismissKeyboard()
 
         let rawBody = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var bodyParts = pastedTexts.map(\.text)
+        if !rawBody.isEmpty {
+            bodyParts.append(rawBody)
+        }
+        let combinedBody = bodyParts.joined(separator: "\n\n")
         let quote = trimmedQuote
         let payloadText: String
         if !quote.isEmpty {
@@ -566,19 +614,21 @@ struct InputBar: View {
                 .components(separatedBy: .newlines)
                 .map { "> \($0)" }
                 .joined(separator: "\n")
-            payloadText = rawBody.isEmpty ? quotedBlock : "\(quotedBlock)\n\n\(rawBody)"
+            payloadText = combinedBody.isEmpty ? quotedBlock : "\(quotedBlock)\n\n\(combinedBody)"
         } else {
-            payloadText = text
+            payloadText = combinedBody
         }
         let payloadAtts = readyAttachments
         if let editing = editingMessage {
             text = ""
+            pastedTexts.removeAll()
             quotedText = nil
             editingMessage = nil
             uploads.removeAll()
             store.editAndResend(messageID: editing.id, newText: payloadText, config: settings.config)
         } else {
             text = ""
+            pastedTexts.removeAll()
             quotedText = nil
             uploads.removeAll()
             store.send(payloadText, attachments: payloadAtts, config: settings.config)
@@ -645,6 +695,63 @@ struct InputBar: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Theme.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func makePastedSnippet(from raw: String) -> PastedTextSnippet {
+        let preview = String(raw.prefix(64))
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return PastedTextSnippet(
+            text: raw,
+            preview: preview.isEmpty ? "已粘贴长文本" : preview,
+            charCount: raw.count
+        )
+    }
+
+    private func pastedTextChip(_ snippet: PastedTextSnippet) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                Haptics.tap()
+                dismissKeyboard()
+                previewingSnippet = snippet
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("长文本 · \(snippet.countLabel) 字")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Text(snippet.preview)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.tertiaryInk)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: 150, alignment: .leading)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Haptics.tap()
+                pastedTexts.removeAll { $0.id == snippet.id }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.tertiaryInk)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除粘贴的长文本")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.surfaceSubtle.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+        }
     }
 
     private func referencedArtifactChip(_ art: AccountArtifact) -> some View {
