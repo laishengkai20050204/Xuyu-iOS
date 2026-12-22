@@ -569,6 +569,9 @@ enum ToolStyle {
         case "mcp__xuyu__read_artifact_state", "read_artifact_state": return "读取交互状态"
         case "mcp__xuyu__read_memory", "read_memory": return "读取记忆"
         case "mcp__xuyu__update_memory", "update_memory": return "更新记忆"
+        case "mcp__xuyu__save_memory", "save_memory": return "保存记忆"
+        case "mcp__xuyu__delete_memory", "delete_memory": return "遗忘记忆"
+        case "mcp__xuyu__search_memory", "search_memory": return "检索记忆"
         default:
             if name.hasPrefix("mcp__") {
                 return name.components(separatedBy: "__").last ?? name

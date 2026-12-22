@@ -94,6 +94,9 @@ CODEX_TOOL_LABELS = {
     "read_artifact_state": "读取交互状态",
     "read_memory": "读取记忆",
     "update_memory": "更新记忆",
+    "save_memory": "保存记忆",
+    "delete_memory": "遗忘记忆",
+    "search_memory": "检索记忆",
     "create_schedule": "创建定时任务",
     "list_schedules": "查看定时任务",
     "delete_schedule": "删除定时任务",
@@ -111,6 +114,9 @@ CODEX_PRIMARY_ARG = {
     "ask_user": "title",
     "read_artifact_state": "artifact_id",
     "update_memory": "summary",
+    "save_memory": "content",
+    "search_memory": "query",
+    "delete_memory": "memory_id",
     "create_schedule": "name",
     "delete_schedule": "schedule_id",
 }
@@ -470,17 +476,56 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
         {
             "type": "function",
             "name": "read_memory",
-            "description": "读取当前用户专属的跨对话长期记忆 MEMORY.md。",
+            "description": "读取当前用户专属的跨对话长期记忆列表（含 id、分类、置顶状态与内容）。",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "type": "function",
-            "name": "update_memory",
-            "description": "全量更新当前用户专属的跨对话长期记忆 MEMORY.md（精炼 Markdown，建议 6000 字以内）。",
+            "name": "search_memory",
+            "description": "按关键词检索当前用户的跨对话长期记忆（用于查找未默认展开的更早记忆）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "content": {"type": "string", "description": "完整的新 MEMORY.md 内容"},
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "category": {"type": "string", "enum": ["profile", "preference", "project", "rule"]},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "save_memory",
+            "description": "保存或更新一条精炼的跨对话长期记忆。category 取值：profile(背景)/preference(偏好)/project(项目)/rule(约定)。更新已有条目时传入 memory_id。切勿保存密码、密钥或 Token。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "精炼的单条记忆内容（500 字以内）"},
+                    "category": {"type": "string", "enum": ["profile", "preference", "project", "rule"]},
+                    "memory_id": {"type": "string", "description": "可选：更新已有条目时传其 id"},
+                },
+                "required": ["content"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "delete_memory",
+            "description": "根据 memory_id 删除一条不再准确或用户要求忘掉的长期记忆。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "string", "description": "要删除的记忆 id（如 mem_xxx）"},
+                },
+                "required": ["memory_id"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "update_memory",
+            "description": "兼容旧版：新增一条长期记忆（请优先使用 save_memory / delete_memory 管理单条记忆）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "精炼的记忆内容"},
                     "summary": {"type": "string", "description": "可选：简短更新说明"},
                 },
                 "required": ["content"],
@@ -996,9 +1041,60 @@ class CodexSDKEngine(AgentEngine):
                 return read_artifact_state_text(inp, str(args.get("artifact_id") or ""))
 
             if tool_name == "read_memory":
+                if inspector is not None:
+                    return inspector.read_memories(user_id=inp.user_id)
                 return read_memory_text(inp.memory_path)
 
+            if tool_name == "search_memory":
+                if inspector is None:
+                    return "当前未接入记忆检索服务。", False
+                return inspector.search_memory(
+                    user_id=inp.user_id,
+                    query=str(args.get("query") or "").strip(),
+                    category=str(args.get("category") or "").strip(),
+                )
+
+            if tool_name == "save_memory":
+                if not inp.memory_enabled:
+                    return "当前账号已关闭长期记忆功能。", False
+                if inp.memory_read_only:
+                    return "临时对话中长期记忆为只读，无法写入。", False
+                if inspector is None:
+                    return "当前未接入记忆保存服务。", False
+                conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+                return inspector.save_memory(
+                    user_id=inp.user_id,
+                    content=str(args.get("content") or ""),
+                    category=str(args.get("category") or "profile"),
+                    memory_id=str(args.get("memory_id") or ""),
+                    source_conv_id=conv_id,
+                )
+
+            if tool_name == "delete_memory":
+                if not inp.memory_enabled:
+                    return "当前账号已关闭长期记忆功能。", False
+                if inp.memory_read_only:
+                    return "临时对话中长期记忆为只读，无法删除。", False
+                if inspector is None:
+                    return "当前未接入记忆删除服务。", False
+                return inspector.delete_memory(
+                    user_id=inp.user_id,
+                    memory_id=str(args.get("memory_id") or "").strip(),
+                )
+
             if tool_name == "update_memory":
+                if not inp.memory_enabled:
+                    return "当前账号已关闭长期记忆功能。", False
+                if inp.memory_read_only:
+                    return "临时对话中长期记忆为只读，无法写入。", False
+                if inspector is not None:
+                    conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+                    return inspector.save_memory(
+                        user_id=inp.user_id,
+                        content=str(args.get("content") or ""),
+                        category="profile",
+                        source_conv_id=conv_id,
+                    )
                 return write_memory_text(inp.memory_path, str(args.get("content") or ""))
 
             return f"未知的动态工具：{tool_name}", False

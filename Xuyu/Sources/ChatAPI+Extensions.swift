@@ -473,4 +473,149 @@ extension BackendAPI {
         _ = try await call("DELETE", "/account-artifacts/\(id)", config: config, as: OK.self)
     }
 
+    // MARK: 账号长期记忆管理
+
+    static func listMemories(query: String = "", category: String = "", config: APIConfig) async throws -> MemoryListResponse {
+        var params: [String] = []
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty, let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            params.append("q=\(enc)")
+        }
+        let c = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty && c != "all", let enc = c.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            params.append("category=\(enc)")
+        }
+        let path = params.isEmpty ? "/memories" : "/memories?" + params.joined(separator: "&")
+        return try await call("GET", path, config: config, as: MemoryListResponse.self)
+    }
+
+    static func createMemory(content: String, category: String, pinned: Bool, config: APIConfig) async throws -> MemoryItem {
+        let body = try JSONEncoder().encode(MemoryCreateBody(content: content, category: category, pinned: pinned))
+        return try await call("POST", "/memories", config: config, body: body, as: MemoryOneDTO.self).memory
+    }
+
+    static func updateMemory(id: String, content: String? = nil, category: String? = nil, pinned: Bool? = nil, config: APIConfig) async throws -> MemoryItem {
+        let body = try JSONEncoder().encode(MemoryPatchBody(content: content, category: category, pinned: pinned))
+        return try await call("PATCH", "/memories/\(id)", config: config, body: body, as: MemoryOneDTO.self).memory
+    }
+
+    static func deleteMemory(id: String, config: APIConfig) async throws {
+        _ = try await call("DELETE", "/memories/\(id)", config: config, as: OK.self)
+    }
+
+    static func clearMemories(config: APIConfig) async throws {
+        _ = try await call("DELETE", "/memories", config: config, as: OK.self)
+    }
+
+    static func updateMemorySettings(enabled: Bool? = nil, autoSave: Bool? = nil, config: APIConfig) async throws -> MemorySettings {
+        let body = try JSONEncoder().encode(MemorySettingsPatchBody(enabled: enabled, auto_save: autoSave))
+        return try await call("PATCH", "/memories/settings", config: config, body: body, as: MemorySettingsRespDTO.self).settings
+    }
+}
+
+// MARK: - 长期记忆数据模型
+
+enum MemoryCategory: String, CaseIterable, Identifiable, Codable {
+    case preference
+    case profile
+    case project
+    case rule
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .preference: return "偏好"
+        case .profile: return "背景"
+        case .project: return "项目"
+        case .rule: return "约定"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .preference: return "slider.horizontal.3"
+        case .profile: return "person.text.rectangle"
+        case .project: return "folder"
+        case .rule: return "checklist"
+        }
+    }
+
+    static func from(_ raw: String) -> MemoryCategory {
+        MemoryCategory(rawValue: raw) ?? .profile
+    }
+}
+
+struct MemoryItem: Identifiable, Codable, Equatable {
+    var id: String
+    var category: String
+    var content: String
+    var pinned: Bool
+    var source: String
+    var sourceConvID: String?
+    var createdAt: Double?
+    var updatedAt: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, category, content, pinned, source
+        case sourceConvID = "source_conv_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    var categoryEnum: MemoryCategory { MemoryCategory.from(category) }
+
+    var sourceLabel: String {
+        switch source {
+        case "ai": return "AI 记录"
+        case "migrated": return "已迁移"
+        default: return "手动"
+        }
+    }
+
+    var updatedDate: Date {
+        Date(timeIntervalSince1970: updatedAt ?? createdAt ?? Date().timeIntervalSince1970)
+    }
+}
+
+struct MemorySettings: Codable, Equatable {
+    var enabled: Bool
+    var autoSave: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case autoSave = "auto_save"
+    }
+
+    static let defaultValue = MemorySettings(enabled: true, autoSave: true)
+}
+
+struct MemoryListResponse: Decodable {
+    let data: [MemoryItem]
+    let settings: MemorySettings
+}
+
+private struct MemoryOneDTO: Decodable {
+    let memory: MemoryItem
+}
+
+private struct MemorySettingsRespDTO: Decodable {
+    let settings: MemorySettings
+}
+
+private struct MemoryCreateBody: Encodable {
+    let content: String
+    let category: String
+    let pinned: Bool
+}
+
+private struct MemoryPatchBody: Encodable {
+    let content: String?
+    let category: String?
+    let pinned: Bool?
+}
+
+private struct MemorySettingsPatchBody: Encodable {
+    let enabled: Bool?
+    let auto_save: Bool?
 }

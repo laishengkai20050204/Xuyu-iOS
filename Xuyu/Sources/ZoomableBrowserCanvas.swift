@@ -3,7 +3,7 @@ import UIKit
 
 // MARK: - 原生 UIKit 缩放与平移画布
 
-private final class BrowserZoomScrollView: UIScrollView {
+final class BrowserZoomScrollView: UIScrollView {
     var onLayout: (() -> Void)?
 
     override func layoutSubviews() {

@@ -434,14 +434,28 @@ def build_system_instructions(
                 f"- 「{a.get('title') or a.get('id')}」 id={a['id']} ({a.get('kind')}, v{a.get('content_rev', 1)}, state_rev={a.get('state_rev', 1)}){desc}"
             )
         lines.append("\n".join(cat_lines))
-    if inp.memory_path and os.path.isfile(inp.memory_path):
-        try:
-            mem = open(inp.memory_path, encoding="utf-8").read().strip()
-            if mem:
-                lines.append("【跨对话长期记忆（MEMORY.md）】\n" + mem[:8000])
-        except Exception:
-            pass
-    lines.append(f"长期记忆规范：如用户明确让你记住偏好、约定或长期背景，调用 {tp}update_memory 维护 MEMORY.md。")
+    if inp.memory_enabled:
+        if inp.memory_context:
+            lines.append(inp.memory_context)
+        elif inp.memory_path and os.path.isfile(inp.memory_path):
+            try:
+                mem = open(inp.memory_path, encoding="utf-8").read().strip()
+                if mem:
+                    lines.append("【跨对话长期记忆（MEMORY.md）】\n" + mem[:3000])
+            except Exception:
+                pass
+        if inp.memory_read_only:
+            lines.append("长期记忆规范：当前为临时对话，长期记忆仅供只读参考，不要调用保存或删除记忆工具。")
+        elif inp.memory_auto_save:
+            lines.append(
+                f"长期记忆规范：当用户透露长期稳定的个人背景、偏好、项目约定或明确要求记住某事时，"
+                f"主动调用 {tp}save_memory 保存单条精炼记忆（category 取 profile/preference/project/rule；更新旧条目时传入原 memory_id）；"
+                f"不要保存密码/密钥/Token 或一次性问题。用户要求忘掉某条时调用 {tp}delete_memory；需要查找未展开的更早记忆时调用 {tp}search_memory。"
+            )
+        else:
+            lines.append(
+                f"长期记忆规范：仅当用户明确要求记住或忘掉某事时，才调用 {tp}save_memory / {tp}delete_memory；需要查找更早记忆时调用 {tp}search_memory。"
+            )
     if others_brief:
         lines.append("当前其他后台任务：\n" + others_brief)
     if inp.system_prompt:

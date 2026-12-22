@@ -89,6 +89,9 @@ PRIMARY = {
     "mcp__xuyu__ask_user": "title",
     "mcp__xuyu__read_artifact_state": "artifact_id",
     "mcp__xuyu__update_memory": "summary",
+    "mcp__xuyu__save_memory": "content",
+    "mcp__xuyu__search_memory": "query",
+    "mcp__xuyu__delete_memory": "memory_id",
     "mcp__xuyu__create_schedule": "name",
     "mcp__xuyu__delete_schedule": "schedule_id",
 }
@@ -111,6 +114,9 @@ TOOL_LABELS = {
     "mcp__xuyu__read_artifact_state": "读取交互状态",
     "mcp__xuyu__read_memory": "读取记忆",
     "mcp__xuyu__update_memory": "更新记忆",
+    "mcp__xuyu__save_memory": "保存记忆",
+    "mcp__xuyu__delete_memory": "遗忘记忆",
+    "mcp__xuyu__search_memory": "检索记忆",
     "mcp__xuyu__create_schedule": "创建定时任务",
     "mcp__xuyu__list_schedules": "查看定时任务",
     "mcp__xuyu__delete_schedule": "删除定时任务",
@@ -715,20 +721,105 @@ class ClaudeSDKAgent(AgentEngine):
 
         @tool(
             "read_memory",
-            "读取当前用户专属的跨对话长期记忆文件 MEMORY.md（记录用户偏好、常用路径与长期项目背景）。",
+            "读取当前用户专属的跨对话长期记忆列表（含 id、分类、置顶状态与内容）。",
             {},
         )
         async def read_memory(args):
-            txt, ok = read_memory_text(inp.memory_path)
+            if inspector is not None:
+                txt, ok = inspector.read_memories(user_id=inp.user_id)
+            else:
+                txt, ok = read_memory_text(inp.memory_path)
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
+
+        @tool(
+            "search_memory",
+            "按关键词检索当前用户的跨对话长期记忆（用于查找未默认展开的更早记忆）。",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "category": {"type": "string", "enum": ["profile", "preference", "project", "rule"]},
+                },
+                "required": ["query"],
+            },
+        )
+        async def search_memory(args):
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入记忆检索服务。"}], "is_error": True}
+            txt, ok = inspector.search_memory(
+                user_id=inp.user_id,
+                query=str(args.get("query") or ""),
+                category=str(args.get("category") or ""),
+            )
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
+
+        @tool(
+            "save_memory",
+            "保存或更新一条精炼的跨对话长期记忆。category 取值：profile(背景)/preference(偏好)/project(项目)/rule(约定)。更新已有条目时传入 memory_id。切勿保存密码、密钥或 Token。",
+            {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "category": {"type": "string", "enum": ["profile", "preference", "project", "rule"]},
+                    "memory_id": {"type": "string"},
+                },
+                "required": ["content"],
+            },
+        )
+        async def save_memory(args):
+            if not inp.memory_enabled:
+                return {"content": [{"type": "text", "text": "当前账号已关闭长期记忆功能。"}], "is_error": True}
+            if inp.memory_read_only:
+                return {"content": [{"type": "text", "text": "临时对话中长期记忆为只读，无法写入。"}], "is_error": True}
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入记忆保存服务。"}], "is_error": True}
+            conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+            txt, ok = inspector.save_memory(
+                user_id=inp.user_id,
+                content=str(args.get("content") or ""),
+                category=str(args.get("category") or "profile"),
+                memory_id=str(args.get("memory_id") or ""),
+                source_conv_id=conv_id,
+            )
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
+
+        @tool(
+            "delete_memory",
+            "根据 memory_id 删除一条不再准确或用户要求忘掉的长期记忆。",
+            {"memory_id": str},
+        )
+        async def delete_memory(args):
+            if not inp.memory_enabled:
+                return {"content": [{"type": "text", "text": "当前账号已关闭长期记忆功能。"}], "is_error": True}
+            if inp.memory_read_only:
+                return {"content": [{"type": "text", "text": "临时对话中长期记忆为只读，无法删除。"}], "is_error": True}
+            if inspector is None:
+                return {"content": [{"type": "text", "text": "当前未接入记忆删除服务。"}], "is_error": True}
+            txt, ok = inspector.delete_memory(
+                user_id=inp.user_id,
+                memory_id=str(args.get("memory_id") or ""),
+            )
             return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
         @tool(
             "update_memory",
-            "更新当前用户专属的跨对话长期记忆 MEMORY.md（全量写入精炼的 Markdown 笔记，建议控制在 6000 字以内）。"
-            "当用户明确要求记住某事，或透露值得跨对话长期保留的偏好/项目路径时调用。summary 填一句简短更新说明。",
+            "兼容旧版：新增一条长期记忆（请优先使用 save_memory / delete_memory 管理单条记忆）。",
             {"content": str, "summary": str},
         )
         async def update_memory(args):
+            if not inp.memory_enabled:
+                return {"content": [{"type": "text", "text": "当前账号已关闭长期记忆功能。"}], "is_error": True}
+            if inp.memory_read_only:
+                return {"content": [{"type": "text", "text": "临时对话中长期记忆为只读，无法写入。"}], "is_error": True}
+            if inspector is not None:
+                conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
+                txt, ok = inspector.save_memory(
+                    user_id=inp.user_id,
+                    content=str(args.get("content") or ""),
+                    category="profile",
+                    source_conv_id=conv_id,
+                )
+                return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
             txt, ok = write_memory_text(inp.memory_path, str(args.get("content") or ""))
             return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
@@ -791,6 +882,9 @@ class ClaudeSDKAgent(AgentEngine):
             ask_user,
             read_artifact_state,
             read_memory,
+            search_memory,
+            save_memory,
+            delete_memory,
             update_memory,
             create_schedule,
             list_schedules,

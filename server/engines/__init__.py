@@ -57,6 +57,10 @@ class AgentInput:
     effort: str = ""
     client_device: str = ""        # phone / pad / desktop（由客户端上报，指导回复与工件适配对应屏幕）
     memory_path: str = ""
+    memory_context: str = ""
+    memory_enabled: bool = True
+    memory_auto_save: bool = True
+    memory_read_only: bool = False
     asst_ord: int = 0
     history: list[dict] = field(default_factory=list)
     prior_state: dict = field(default_factory=dict)

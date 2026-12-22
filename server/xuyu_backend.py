@@ -86,6 +86,12 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/notifications$"), "get_notifications"),
     ("PATCH", re.compile(r"^/v2/notifications$"), "update_notifications"),
     ("POST", re.compile(r"^/v2/notifications/test$"), "test_notification"),
+    ("GET", re.compile(r"^/v2/memories$"), "list_memories"),
+    ("POST", re.compile(r"^/v2/memories$"), "create_memory"),
+    ("DELETE", re.compile(r"^/v2/memories$"), "clear_memories"),
+    ("PATCH", re.compile(r"^/v2/memories/settings$"), "update_memory_settings"),
+    ("PATCH", re.compile(rf"^/v2/memories/{ID_RE}$"), "update_memory"),
+    ("DELETE", re.compile(rf"^/v2/memories/{ID_RE}$"), "delete_memory"),
     ("GET", re.compile(r"^/v2/mcp$"), "list_mcp"),
     ("POST", re.compile(r"^/v2/mcp$"), "create_mcp"),
     ("POST", re.compile(r"^/v2/mcp/import$"), "import_mcp"),
@@ -275,6 +281,41 @@ class Handler(BaseHTTPRequestHandler):
             tools_mode=self.user.tools_mode,
         )
         self._send(code, resp)
+
+    def r_list_memories(self, query):
+        q = (query.get("q") or [""])[0].strip()
+        cat = (query.get("category") or [""])[0].strip()
+        items = self.store.list_memories(query=q, category=cat)
+        self._send(200, {
+            "data": items,
+            "settings": self.store.get_memory_settings(),
+        })
+
+    def r_create_memory(self, query):
+        body = self._body()
+        code, resp = self.store.create_or_update_memory(
+            content=str(body.get("content") or ""),
+            category=str(body.get("category") or "profile"),
+            pinned=bool(body.get("pinned", False)),
+            source="manual",
+        )
+        self._send(code, resp)
+
+    def r_update_memory(self, mem_id, query):
+        code, resp = self.store.patch_memory(mem_id, self._body())
+        self._send(code, resp)
+
+    def r_delete_memory(self, mem_id, query):
+        code, resp = self.store.delete_memory(mem_id)
+        self._send(code, resp)
+
+    def r_clear_memories(self, query):
+        code, resp = self.store.clear_memories()
+        self._send(code, resp)
+
+    def r_update_memory_settings(self, query):
+        settings = self.store.update_memory_settings(self._body())
+        self._send(200, {"settings": settings})
 
     def r_list_mcp(self, query):
         self._send(200, {

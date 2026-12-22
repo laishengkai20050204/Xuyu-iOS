@@ -14,6 +14,8 @@ struct SettingsScreen: View {
     @State private var notifLoaded = false
     @State private var mcpServers: [MCPServerItem] = []
     @State private var mcpAllowStdio = false
+    @State private var memoryCount: Int = 0
+    @State private var memoryEnabled: Bool = true
 
     private var enabledMCPCount: Int {
         mcpServers.filter { $0.enabled && $0.allowed }.count
@@ -50,6 +52,21 @@ struct SettingsScreen: View {
                                     tint: Theme.accent,
                                     title: "模型与对话",
                                     subtitle: currentModelSummary
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            rowDivider
+
+                            NavigationLink {
+                                MemorySettingsView(memoryCount: $memoryCount, memoryEnabled: $memoryEnabled)
+                                    .environment(settings)
+                            } label: {
+                                navRow(
+                                    icon: "brain.head.profile",
+                                    tint: Theme.accent,
+                                    title: "长期记忆",
+                                    subtitle: !memoryEnabled ? "已关闭" : (memoryCount > 0 ? "已记住 \(memoryCount) 条" : "暂无记忆")
                                 )
                             }
                             .buttonStyle(.plain)
@@ -366,6 +383,10 @@ struct SettingsScreen: View {
         if let mcp = try? await BackendAPI.listMCP(config: settings.config) {
             mcpServers = mcp.servers
             mcpAllowStdio = mcp.allowStdio
+        }
+        if let mem = try? await BackendAPI.listMemories(config: settings.config) {
+            memoryCount = mem.data.count
+            memoryEnabled = mem.settings.enabled
         }
     }
 }

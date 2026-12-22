@@ -28,6 +28,7 @@ from .config import (
     strip_hidden,
 )
 from .mcp_store import MCPMixin
+from .memory_store import MemoryMixin
 from .notifications import NotificationsMixin
 from .runtime import LOOP, agent_for, submit_coro
 from .schedules_store import SchedulesMixin
@@ -40,6 +41,7 @@ STORES: dict[str, "UserStore"] = {}
 class UserStore(
     NotificationsMixin,
     MCPMixin,
+    MemoryMixin,
     ArtifactsMixin,
     SchedulesMixin,
     SearchMixin,
@@ -164,6 +166,8 @@ class UserStore(
         ):
             if col not in msg_cols:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {typ}")
+
+        self._init_memory_schema()
 
     def q(self, sql, args=()):
         with self.lock:
@@ -408,6 +412,7 @@ class UserStore(
                 ephemeral_parts.append(effective_system)
             effective_system = "\n\n".join(ephemeral_parts)
 
+        mem_ctx, mem_enabled, mem_auto = self.build_memory_prompt(is_ephemeral=is_ephemeral)
         inp = AgentInput(
             session_key=f"{self.user_id}:{run['conv_id']}",
             title=conv["title"] if conv else "新对话",
@@ -426,6 +431,10 @@ class UserStore(
             effort=run.get("effort") or "",
             client_device=run.get("client_device") or "",
             memory_path="" if is_ephemeral else self.memory_path,
+            memory_context=mem_ctx,
+            memory_enabled=mem_enabled,
+            memory_auto_save=mem_auto,
+            memory_read_only=is_ephemeral,
             asst_ord=int((asst or {"ord": 0})["ord"] or 0),
             history=self.history_before(run["conv_id"], (asst or {"ord": 1})["ord"] - 1),
             prior_state=prior_state,
@@ -1106,6 +1115,18 @@ class MultiUserInspector:
 
     def delete_schedule(self, user_id: str = "admin", schedule_id: str = ""):
         return get_store(user_id).delete_schedule_text(schedule_id=schedule_id)
+
+    def read_memories(self, user_id: str = "admin") -> tuple[str, bool]:
+        return get_store(user_id).read_memories_text()
+
+    def search_memory(self, user_id: str = "admin", query: str = "", category: str = "", limit: int = 12) -> tuple[str, bool]:
+        return get_store(user_id).search_memory_text(query=query, category=category, limit=limit)
+
+    def save_memory(self, user_id: str = "admin", content: str = "", category: str = "profile", memory_id: str = "", source_conv_id: str = "") -> tuple[str, bool]:
+        return get_store(user_id).save_memory_text(content=content, category=category, memory_id=memory_id, source_conv_id=source_conv_id)
+
+    def delete_memory(self, user_id: str = "admin", memory_id: str = "") -> tuple[str, bool]:
+        return get_store(user_id).delete_memory_text(memory_id=memory_id)
 
 
 async def watch_active_runs():
