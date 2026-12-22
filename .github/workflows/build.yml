@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     env:
       APP_NAME: Xuyu
       BUNDLE_ID: app.xuyu.chat
@@ -33,7 +33,11 @@ jobs:
       - name: Use newest Xcode 26
         run: |
           XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1); fi
+          if [ -z "$XC" ]; then
+            echo "::error::Xcode 26 not found on runner; available:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
           echo "Using $XC"
           sudo xcode-select -s "$XC/Contents/Developer"
           xcodebuild -version
