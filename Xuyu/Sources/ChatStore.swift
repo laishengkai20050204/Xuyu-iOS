@@ -1037,7 +1037,7 @@ final class ChatStore {
                     onRestoreText(restored)
                 }
             } catch {
-                self.error = error.localizedDescription
+                self.syncError = error.localizedDescription
                 await reload(convID)
             }
         }
@@ -1084,7 +1084,7 @@ final class ChatStore {
                     await reload(convID)
                 }
             } catch {
-                self.error = error.localizedDescription
+                self.syncError = error.localizedDescription
                 await reload(convID)
             }
         }
