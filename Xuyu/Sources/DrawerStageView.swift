@@ -347,9 +347,10 @@ private struct DrawerPanHost: UIViewRepresentable {
             case .none:
                 eligible = localY >= 0 && localY < stageFrame.height - 115 && (localX < 48 || localX > stageFrame.width - 48)
             case .leftHistory:
-                eligible = localX >= leftWidth - 28
+                // 抽屉自身宽度 100% 留给内部左滑操作行（置顶/重命名/删除），仅在右侧露出主对话区域划动才关闭抽屉
+                eligible = localX >= leftWidth
             case .rightSide:
-                eligible = localX <= (stageFrame.width - rightWidth + 28)
+                eligible = localX <= (stageFrame.width - rightWidth)
             }
             guard eligible else { return false }
 

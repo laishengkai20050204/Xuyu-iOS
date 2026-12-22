@@ -1399,6 +1399,7 @@ class CodexSDKEngine(AgentEngine):
             "reasoning_tokens": reasoning_tok,
             "cost_usd": cost_usd,
             "cost_estimated": True,
+            "pricing_provider": "modelflare",
             "model": model_id,
         }
 

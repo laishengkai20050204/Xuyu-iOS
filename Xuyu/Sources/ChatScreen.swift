@@ -147,6 +147,7 @@ struct ChatScreen: View {
                         }
                     ))
                     .softScrollEdge([.top, .bottom])
+                    .modifier(ChatScrollAnchorModifier())
                     .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
                     .overlay(alignment: .bottom) {
                         if !atBottom && !messages.isEmpty {
@@ -212,10 +213,12 @@ struct ChatScreen: View {
                             pendingJumpID = target
                             attemptPendingJump(proxy: proxy)
                         } else if !messages.isEmpty {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 20_000_000)
-                                if pendingJumpID == nil && autoScroll {
-                                    proxy.scrollTo("bottom", anchor: .bottom)
+                            if #unavailable(iOS 18.0) {
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 20_000_000)
+                                    if pendingJumpID == nil && autoScroll {
+                                        proxy.scrollTo("bottom", anchor: .bottom)
+                                    }
                                 }
                             }
                         }
@@ -224,10 +227,12 @@ struct ChatScreen: View {
                         guard loaded, pendingJumpID == nil, !messages.isEmpty else { return }
                         autoScroll = true
                         editingMessage = nil
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 20_000_000)
-                            if pendingJumpID == nil && autoScroll {
-                                proxy.scrollTo("bottom", anchor: .bottom)
+                        if #unavailable(iOS 18.0) {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 20_000_000)
+                                if pendingJumpID == nil && autoScroll {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
                             }
                         }
                     }
@@ -243,7 +248,7 @@ struct ChatScreen: View {
                         }
                     }
                 }
-                .id(store.currentID ?? "__new__")
+                .id("\(store.currentID ?? "__new__")-\(messages.isEmpty ? 0 : 1)")
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 InputBar(
@@ -513,6 +518,19 @@ struct EmptyState: View {
             }
         }
         .padding(.horizontal, 24)
+    }
+}
+
+private struct ChatScrollAnchorModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content
+                .defaultScrollAnchor(.bottom)
+        }
     }
 }
 

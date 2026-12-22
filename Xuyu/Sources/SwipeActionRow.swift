@@ -93,14 +93,14 @@ struct SwipeActionRow<Content: View>: View {
             }
             .offset(x: offset)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                DragGesture(minimumDistance: 10, coordinateSpace: .local)
                     .onChanged { value in
                         let dx = value.translation.width
                         let dy = value.translation.height
 
                         if dragAxis == .undecided {
-                            guard abs(dx) >= 12 || abs(dy) >= 12 else { return }
-                            let isHorizontal = abs(dx) > abs(dy) * 1.85
+                            guard abs(dx) >= 8 || abs(dy) >= 8 else { return }
+                            let isHorizontal = abs(dx) > abs(dy) * 1.5
                             let validDir = isOpen || dx < 0
                             if isHorizontal && validDir && !actions.isEmpty {
                                 dragAxis = .horizontal

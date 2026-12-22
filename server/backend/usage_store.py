@@ -6,7 +6,9 @@ import time
 import uuid
 
 from .config import _loads_json
-from .pricing import USD_TO_CNY, enrich_stats_with_cost, normalize_model_name
+from .pricing import enrich_stats_with_cost, estimate_cost_usd, get_usd_to_cny, normalize_model_name
+
+_USAGE_PRICING_VERSION = "modelflare-v1"
 
 SOURCE_LABELS: dict[str, str] = {
     "chat": "主对话",
@@ -40,6 +42,34 @@ class UsageMixin:
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_created ON api_usage(created_at DESC)")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_msg ON api_usage(msg_id)")
             self._backfill_api_usage_locked()
+            self._reprice_api_usage_locked()
+
+    def _reprice_api_usage_locked(self):
+        """一次性按 Modelflare 定价重算所有含 token 数据的历史记录。"""
+        row = self.db.execute("SELECT value FROM user_prefs WHERE key='usage_pricing_ver'").fetchone()
+        if row and str(row["value"]) == _USAGE_PRICING_VERSION:
+            return
+        rows = self.db.execute(
+            "SELECT id, model, input_tokens, cached_input_tokens, output_tokens FROM api_usage "
+            "WHERE input_tokens > 0 OR output_tokens > 0"
+        ).fetchall()
+        for r in rows:
+            new_cost = estimate_cost_usd(
+                str(r["model"] or ""),
+                input_tokens=int(r["input_tokens"] or 0),
+                cached_input_tokens=int(r["cached_input_tokens"] or 0),
+                output_tokens=int(r["output_tokens"] or 0),
+                cached_included_in_input=True,
+            )
+            if new_cost > 0.0:
+                self.db.execute(
+                    "UPDATE api_usage SET cost_usd=?, estimated=1 WHERE id=?",
+                    (new_cost, r["id"]),
+                )
+        self.db.execute(
+            "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES('usage_pricing_ver', ?, ?)",
+            (_USAGE_PRICING_VERSION, time.time()),
+        )
 
     def _backfill_api_usage_locked(self):
         """幂等补齐历史消息中已有的 stats_json 用量与费用记录。"""
@@ -276,7 +306,7 @@ class UsageMixin:
         ]
 
         return {
-            "usd_to_cny": USD_TO_CNY,
+            "usd_to_cny": get_usd_to_cny(),
             "today": self._usage_bucket(today_start),
             "last_7d": self._usage_bucket(last_7d_ts),
             "last_30d": self._usage_bucket(last_30d_ts),

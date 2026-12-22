@@ -19,6 +19,7 @@ def run_tests() -> None:
         os.environ["XUYU_DATA_DIR"] = tmp
         os.environ["XUYU_USERS_FILE"] = os.path.join(tmp, "users.json")
         os.environ["XUYU_ACCESS_CODE"] = ""
+        os.environ["XUYU_PRICING_OFFLINE"] = "1"
         sys.path.insert(0, SERVER_DIR)
 
         import json
@@ -343,8 +344,9 @@ def run_tests() -> None:
         assert cl_rec.snapshot.trace[0]["parent_id"] == "agent_parent_1" and cl_rec.snapshot.trace[0]["sub"] is True
         print("[PASS] subagent telemetry (Codex collab & Claude parent_id)")
 
-        # 14) API 计费估算、补全与账本去重汇总
-        from backend.pricing import estimate_cost_usd, enrich_stats_with_cost
+        # 14) Modelflare API 计费估算、分组倍率、补全与账本去重汇总
+        from backend.pricing import estimate_cost_usd, enrich_stats_with_cost, get_usd_to_cny
+        assert abs(get_usd_to_cny() - 6.64) < 1e-6
         c_codex = estimate_cost_usd(
             "openai-agent/gpt-6.2-sol",
             input_tokens=1_000_000,
@@ -352,23 +354,36 @@ def run_tests() -> None:
             output_tokens=10_000,
             cached_included_in_input=True,
         )
-        # 200k*1.25 + 800k*0.125 + 10k*10.0 = 0.25 + 0.10 + 0.10 = 0.45
-        assert abs(c_codex - 0.45) < 1e-6, c_codex
+        # Modelflare openai-stable (0.08): (0.2*2 + 0.8*0.1 + 0.01*10) * 0.08 = 0.58 * 0.08 = 0.0464
+        assert abs(c_codex - 0.0464) < 1e-6, c_codex
         c_claude = estimate_cost_usd(
-            "claude-agent/claude-sonnet-4-5",
+            "claude-agent/claude-sonnet-5-6",
             input_tokens=100_000,
             cached_input_tokens=500_000,
             cache_write_tokens=100_000,
             output_tokens=10_000,
             cached_included_in_input=False,
         )
-        # 0.1*3 + 0.5*0.3 + 0.1*3.75 + 0.01*15 = 0.30 + 0.15 + 0.375 + 0.15 = 0.975
-        assert abs(c_claude - 0.975) < 1e-6, c_claude
+        # Modelflare claude-stable (0.315): (0.1*2 + 0.5*0.1 + 0.1*2.5 + 0.01*10) * 0.315 = 0.60 * 0.315 = 0.189
+        assert abs(c_claude - 0.189) < 1e-6, c_claude
+        os.environ["XUYU_MODELFLARE_GROUP"] = "openai-award"
+        try:
+            c_award = estimate_cost_usd(
+                "openai-agent/gpt-6.2-sol",
+                input_tokens=1_000_000,
+                cached_input_tokens=800_000,
+                output_tokens=10_000,
+                cached_included_in_input=True,
+            )
+            # openai-award (0.03): 0.58 * 0.03 = 0.0174
+            assert abs(c_award - 0.0174) < 1e-6, c_award
+        finally:
+            os.environ.pop("XUYU_MODELFLARE_GROUP", None)
         enr = enrich_stats_with_cost({"input_tokens": 1_000_000, "cached_input_tokens": 800_000, "output_tokens": 10_000}, fallback_model="gpt-6.2-sol")
-        assert abs(enr["cost_usd"] - 0.45) < 1e-6 and enr["cost_estimated"] is True, enr
+        assert abs(enr["cost_usd"] - 0.0464) < 1e-6 and enr["cost_estimated"] is True and enr["pricing_provider"] == "modelflare", enr
         st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.0123, msg_id="msg_dedup_1")
         st.record_api_usage(source="chat", model="openai-agent/gpt-6.2-sol", input_tokens=1000, output_tokens=200, cost_usd=0.9999, msg_id="msg_dedup_1")
-        st.record_api_usage(source="memory", model="gemini/gemini-2.5-flash-lite", input_tokens=500, output_tokens=100, cost_usd=0.0001, estimated=True)
+        st.record_api_usage(source="memory", model="gemini/gemini-3.5-flash-lite", input_tokens=500, output_tokens=100, cost_usd=0.0001, estimated=True)
         # 历史回填测试
         st.x("INSERT INTO messages(id,conv_id,ord,role,content,status,model,created_at,stats_json) VALUES(?,?,?,?,?,?,?,?,?)",
              ("msg_hist_1", "conv_new", 99, "assistant", "hi", "done", "openai-agent/gpt-6.2-sol", now,
@@ -376,9 +391,10 @@ def run_tests() -> None:
         st._init_usage_schema()
         usg = st.get_usage_summary(days=30)
         assert usg["all_time"]["calls"] == 3, usg["all_time"]
-        assert abs(usg["all_time"]["cost_usd"] - (0.0123 + 0.0001 + 0.45)) < 1e-5, usg["all_time"]
+        assert abs(usg["all_time"]["cost_usd"] - (0.0123 + 0.0001 + 0.0464)) < 1e-5, usg["all_time"]
+        assert abs(usg["usd_to_cny"] - 6.64) < 1e-6
         assert len(usg["daily"]) == 14
-        print("[PASS] pricing & api_usage ledger/dedup/backfill")
+        print("[PASS] modelflare pricing & api_usage ledger/dedup/backfill")
 
         # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
         import asyncio

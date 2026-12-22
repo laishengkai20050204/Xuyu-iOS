@@ -41,7 +41,7 @@ from claude_agent_sdk import (
 )
 
 from . import AgentEngine, AgentInput, AgentSnapshot, InputFile, is_openai_model
-from backend.pricing import estimate_cost_usd
+from backend.pricing import estimate_cost_usd, is_modelflare_upstream
 from ._common import (
     EFFORT,
     FORCE_STOP_AFTER,
@@ -1266,10 +1266,23 @@ class ClaudeSDKAgent(AgentEngine):
         cache_write = _uval("cache_creation_input_tokens")
         out_tok = _uval("output_tokens")
         sdk_cost = float(result.total_cost_usd or 0.0)
-        if sdk_cost > 0.0:
+        has_tokens = bool(in_tok or cache_read or cache_write or out_tok)
+        pricing_provider = ""
+        if has_tokens and is_modelflare_upstream():
+            cost_usd = estimate_cost_usd(
+                model or "",
+                input_tokens=in_tok,
+                cached_input_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                output_tokens=out_tok,
+                cached_included_in_input=False,
+            )
+            cost_estimated = True
+            pricing_provider = "modelflare"
+        elif sdk_cost > 0.0:
             cost_usd = round(sdk_cost, 6)
             cost_estimated = False
-        elif in_tok or cache_read or cache_write or out_tok:
+        elif has_tokens:
             cost_usd = estimate_cost_usd(
                 model or "",
                 input_tokens=in_tok,
@@ -1291,6 +1304,7 @@ class ClaudeSDKAgent(AgentEngine):
             "output_tokens": out_tok,
             "cost_usd": cost_usd,
             "cost_estimated": cost_estimated,
+            "pricing_provider": pricing_provider,
             "model": model or "",
         }
         aborted = rec.stop_requested or (result.terminal_reason or "").startswith("aborted")
