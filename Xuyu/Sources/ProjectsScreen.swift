@@ -350,7 +350,7 @@ struct ProjectDetailView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(Theme.secondaryInk)
                     } else {
-                        Text("\(projectConversations.count) 个对话 · \(files.count) 份资料")
+                        Text("\(projectConversations.count) 个对话 · \(files.count) 份资料 · \(memories.count) 条记忆")
                             .font(.system(size: 12.5))
                             .foregroundStyle(Theme.tertiaryInk)
                             .monospacedDigit()

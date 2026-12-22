@@ -450,7 +450,27 @@ struct HistoryDrawer: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10.5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contextMenu {
+            .background(
+                selected ? Theme.sidebarActive : Theme.sidebar,
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                Haptics.selection()
+                store.togglePin(c.id)
+            } label: {
+                Label(c.pinned ? "取消置顶" : "置顶", systemImage: c.pinned ? "pin.slash" : "pin")
+            }
+            Button {
+                renameDraft = c.title
+                renamingConv = c
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            if !store.projects.isEmpty || c.projectID != nil {
                 Menu {
                     if c.projectID != nil {
                         Button {
@@ -458,7 +478,9 @@ struct HistoryDrawer: View {
                         } label: {
                             Label("移出项目", systemImage: "folder.badge.minus")
                         }
-                        Divider()
+                        if !store.projects.isEmpty {
+                            Divider()
+                        }
                     }
                     ForEach(store.projects) { p in
                         Button {
@@ -475,21 +497,12 @@ struct HistoryDrawer: View {
                     Label("移入项目", systemImage: "folder")
                 }
             }
-            .background(
-                selected ? Theme.sidebarActive : Theme.sidebar,
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button {
-                renameDraft = c.title
-                renamingConv = c
-            } label: { Label("重命名", systemImage: "pencil") }
+            Divider()
             Button(role: .destructive) {
                 scheduleDelete(c)
-            } label: { Label("删除", systemImage: "trash") }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
     }
 

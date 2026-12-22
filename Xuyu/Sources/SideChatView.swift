@@ -2,7 +2,7 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-// MARK: - 右侧抽屉（顶部切换：临时 ｜ 目录 ｜ 子代理）
+// MARK: - 右侧抽屉（顶部切换：临时 ｜ 目录 ｜ 文件 ｜ 子代理）
 
 private struct SidePendingImage: Identifiable {
     let id = UUID()
@@ -188,26 +188,24 @@ struct SideChatDrawer: View {
                         }
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 10.5, weight: .semibold))
                             Text(tab.title)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
-                                .fixedSize()
+                                .fixedSize(horizontal: true, vertical: false)
                             if tab == .subagents && runningSubagentCount > 0 {
                                 Circle()
                                     .fill(Theme.accent)
-                                    .frame(width: 5.5, height: 5.5)
+                                    .frame(width: 5, height: 5)
                                     .shimmer(true)
                             } else if tab == .files && !mainArtifacts.isEmpty {
                                 Text("\(mainArtifacts.count)")
-                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                                     .foregroundStyle(active ? Theme.accent : Theme.tertiaryInk)
                             }
                         }
                         .foregroundStyle(active ? Theme.ink : Theme.secondaryInk)
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 6.5)
                         .frame(maxWidth: .infinity)
                         .background(
                             active ? Theme.surface : Color.clear,

@@ -345,6 +345,9 @@ private struct SwipeRowPanBridge: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             isTrackingRowTouch = false
+            if let sv = attachedScrollView, sv.isDragging || sv.isDecelerating {
+                return false
+            }
             guard hasActions,
                   let bridge = bridgeView,
                   bridge.window != nil,
