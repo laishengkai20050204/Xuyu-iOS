@@ -452,7 +452,7 @@ class ClaudeSDKAgent(AgentEngine):
             r.snapshot.progress = "正在思考…"
         self._mutate(rec, _op)
 
-    def _add_step(self, rec: _TaskState, step_id: str, name: str, detail: str, inp_str: str, sub: bool):
+    def _add_step(self, rec: _TaskState, step_id: str, name: str, detail: str, inp_str: str, sub: bool, parent_id: str | None = None):
         norm_name = normalize_tool_name(name)
         def _op(r: _TaskState):
             r.trace_seq += 1
@@ -468,6 +468,8 @@ class ClaudeSDKAgent(AgentEngine):
                 "failed": False,
                 "running": True,
             }
+            if parent_id:
+                entry["parent_id"] = str(parent_id)
             r.step_index[sid] = len(r.snapshot.trace)
             r.snapshot.trace.append(entry)
             lbl = tool_label(norm_name)
@@ -1176,6 +1178,7 @@ class ClaudeSDKAgent(AgentEngine):
                             detail=det,
                             inp_str=short(json.dumps(b.input, ensure_ascii=False), 2000),
                             sub=sub,
+                            parent_id=msg.parent_tool_use_id,
                         )
                     elif sub:
                         continue

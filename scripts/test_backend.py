@@ -309,6 +309,40 @@ def run_tests() -> None:
         assert st.q1("SELECT id FROM schedule_runs WHERE schedule_id=?", (sid2,)) is None
         print("[PASS] schedule run history & cascade delete")
 
+        # 13) 双引擎子代理遥测（Codex collabAgentToolCall & Claude parent_id）
+        from engines import AgentInput, AgentSnapshot
+        from engines.codex_sdk import CodexSDKEngine, _CodexTaskState
+        from engines.claude_sdk import ClaudeSDKAgent, _TaskState
+
+        dummy_inp = AgentInput(
+            session_key="admin:c1", title="test", text="test",
+            model="openai-agent/gpt-6.2-sol", user_id="admin", tools_mode="full",
+            cwd="/tmp", workspace_dir="/tmp", inbox_dir="/tmp", outbox_dir="/tmp", scratch_dir="/tmp",
+        )
+        cx = CodexSDKEngine()
+        cx_rec = _CodexTaskState(task_id="t1", inp=dummy_inp, snapshot=AgentSnapshot(task_id="t1", status="running"))
+        fake_item_start = SimpleNamespace(
+            type="collabAgentToolCall", id="call_sub_1", tool="spawnAgent",
+            prompt="调研 SQLite WAL 调优参数", model="gpt-6.2-sol", receiver_thread_ids=["th_sub_1"],
+        )
+        cx._handle_item_started(cx_rec, fake_item_start)
+        assert len(cx_rec.snapshot.trace) == 1
+        assert cx_rec.snapshot.trace[0]["name"] == "Agent"
+        assert "SQLite WAL" in cx_rec.snapshot.trace[0]["detail"]
+        fake_item_done = SimpleNamespace(
+            type="collabAgentToolCall", id="call_sub_1", status="completed",
+            agents_states={"th_sub_1": SimpleNamespace(status="completed", message="建议开启 synchronous=NORMAL")},
+        )
+        cx._handle_item_completed(cx_rec, fake_item_done)
+        assert cx_rec.snapshot.trace[0]["running"] is False
+        assert "synchronous=NORMAL" in (cx_rec.snapshot.trace[0]["result"] or "")
+
+        cl = ClaudeSDKAgent()
+        cl_rec = _TaskState(task_id="t2", inp=dummy_inp, snapshot=AgentSnapshot(task_id="t2", status="running"))
+        cl._add_step(cl_rec, "s_child", "Bash", "ls -la", "{}", sub=True, parent_id="agent_parent_1")
+        assert cl_rec.snapshot.trace[0]["parent_id"] == "agent_parent_1" and cl_rec.snapshot.trace[0]["sub"] is True
+        print("[PASS] subagent telemetry (Codex collab & Claude parent_id)")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

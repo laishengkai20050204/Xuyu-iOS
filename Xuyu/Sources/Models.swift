@@ -412,9 +412,15 @@ struct TraceItem: Identifiable, Codable, Equatable {
     var detail: String?
     var input: String?
     var sub: Bool?
+    var parentID: String?
     var result: String?
     var failed: Bool?
     var running: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, name, detail, input, sub, result, failed, running
+        case parentID = "parent_id"
+    }
 
     var asToolStep: ToolStep {
         ToolStep(
@@ -423,6 +429,7 @@ struct TraceItem: Identifiable, Codable, Equatable {
             detail: detail ?? "",
             input: input ?? "",
             sub: sub ?? false,
+            parentID: parentID,
             result: result,
             failed: failed ?? false,
             running: running ?? false
@@ -436,12 +443,14 @@ struct ToolStep: Identifiable, Codable, Equatable {
     var detail: String
     var input: String
     var sub: Bool
+    var parentID: String?
     var result: String?
     var failed: Bool
     var running: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, name, detail, input, sub, result, failed, running
+        case parentID = "parent_id"
     }
 
     init(id: String,
@@ -449,6 +458,7 @@ struct ToolStep: Identifiable, Codable, Equatable {
          detail: String,
          input: String,
          sub: Bool = false,
+         parentID: String? = nil,
          result: String? = nil,
          failed: Bool = false,
          running: Bool = false) {
@@ -457,6 +467,7 @@ struct ToolStep: Identifiable, Codable, Equatable {
         self.detail = detail
         self.input = input
         self.sub = sub
+        self.parentID = parentID
         self.result = result
         self.failed = failed
         self.running = running
@@ -469,6 +480,7 @@ struct ToolStep: Identifiable, Codable, Equatable {
         detail = (try? c.decodeIfPresent(String.self, forKey: .detail)) ?? ""
         input = (try? c.decodeIfPresent(String.self, forKey: .input)) ?? ""
         sub = (try? c.decodeIfPresent(Bool.self, forKey: .sub)) ?? false
+        parentID = try? c.decodeIfPresent(String.self, forKey: .parentID)
         result = try? c.decodeIfPresent(String.self, forKey: .result)
         failed = (try? c.decodeIfPresent(Bool.self, forKey: .failed)) ?? false
         running = (try? c.decodeIfPresent(Bool.self, forKey: .running)) ?? false

@@ -100,6 +100,17 @@ CODEX_TOOL_LABELS = {
     "create_schedule": "创建定时任务",
     "list_schedules": "查看定时任务",
     "delete_schedule": "删除定时任务",
+    "agent": "子代理",
+    "agent.spawnagent": "创建子代理",
+    "agent.wait": "等待子代理",
+    "agent.sendinput": "子代理协作",
+    "agent.sendmessage": "子代理消息",
+    "agent.followuptask": "子代理追问",
+    "agent.resumeagent": "恢复子代理",
+    "agent.closeagent": "关闭子代理",
+    "agent.interruptagent": "中止子代理",
+    "agent.listagents": "查看子代理",
+    "subagentactivity": "子代理活动",
 }
 
 CODEX_PRIMARY_ARG = {
@@ -742,7 +753,16 @@ class CodexSDKEngine(AgentEngine):
 
         self._mutate(rec, _op)
 
-    def _start_step(self, rec: _CodexTaskState, step_id: str | None, name: str, detail: str, inp_str: str):
+    def _start_step(
+        self,
+        rec: _CodexTaskState,
+        step_id: str | None,
+        name: str,
+        detail: str,
+        inp_str: str,
+        sub: bool = False,
+        parent_id: str | None = None,
+    ):
         def _op(r: _CodexTaskState):
             r.trace_seq += 1
             sid = step_id or f"s{r.trace_seq}"
@@ -750,17 +770,20 @@ class CodexSDKEngine(AgentEngine):
                 return
             r.streaming_text = False
             r.step_index[sid] = len(r.snapshot.trace)
-            r.snapshot.trace.append({
+            entry: dict[str, Any] = {
                 "id": sid,
                 "kind": "step",
                 "name": name,
                 "detail": detail or "",
                 "input": (inp_str or "")[:2000],
-                "sub": False,
+                "sub": bool(sub),
                 "result": None,
                 "failed": False,
                 "running": True,
-            })
+            }
+            if parent_id:
+                entry["parent_id"] = str(parent_id)
+            r.snapshot.trace.append(entry)
             lbl = _tool_label(name)
             r.snapshot.progress = f"正在用 {lbl}" + (f" · {short(detail, 36)}" if detail else "…")
 
@@ -1410,6 +1433,34 @@ class CodexSDKEngine(AgentEngine):
         elif itype == "webSearch":
             q = str(getattr(it, "query", "") or "")
             self._start_step(rec, iid, "web_search", short(q, 200), json.dumps({"query": q}, ensure_ascii=False))
+        elif itype == "collabAgentToolCall":
+            tool_kind = _enum_val(getattr(it, "tool", None)) or ""
+            prompt = str(getattr(it, "prompt", "") or "").strip()
+            model = str(getattr(it, "model", "") or "").strip()
+            receivers = list(getattr(it, "receiver_thread_ids", None) or [])
+            step_name = "Agent" if (not tool_kind or tool_kind == "spawnagent") else f"Agent.{tool_kind}"
+            det = short(prompt, 160) if prompt else (f"{tool_kind} ({len(receivers)})" if receivers else (tool_kind or "子代理"))
+            inp_str = json.dumps(
+                {
+                    "tool": tool_kind or "spawnAgent",
+                    "prompt": short(prompt, 1200),
+                    "model": model,
+                    "receivers": receivers,
+                },
+                ensure_ascii=False,
+            )
+            self._start_step(rec, iid, step_name, det, inp_str)
+        elif itype == "subAgentActivity":
+            agent_tid = str(getattr(it, "agent_thread_id", "") or "")
+            agent_path = str(getattr(it, "agent_path", "") or "")
+            kind_str = _enum_val(getattr(it, "kind", None)) or ""
+            model = str(getattr(it, "model", "") or "").strip()
+            det = short(f"{agent_path} · {kind_str}".strip(" ·"), 160)
+            inp_str = json.dumps(
+                {"agent_path": agent_path, "kind": kind_str, "model": model},
+                ensure_ascii=False,
+            )
+            self._start_step(rec, iid, "SubAgentActivity", det, inp_str, sub=True, parent_id=agent_tid or None)
 
     def _handle_item_completed(self, rec: _CodexTaskState, it: Any):
         itype = getattr(it, "type", "")
@@ -1449,6 +1500,25 @@ class CodexSDKEngine(AgentEngine):
         elif itype == "webSearch":
             q = str(getattr(it, "query", "") or "")
             self._finish_step(rec, iid, q, failed=False)
+        elif itype == "collabAgentToolCall":
+            agents_states = getattr(it, "agents_states", None) or {}
+            lines: list[str] = []
+            if isinstance(agents_states, dict):
+                for tid, st_obj in agents_states.items():
+                    st_val = _enum_val(getattr(st_obj, "status", None)) or ""
+                    msg_val = str(getattr(st_obj, "message", "") or "").strip()
+                    label = st_val or "done"
+                    if msg_val:
+                        lines.append(f"[{label}] {short(msg_val, 300)}")
+                    else:
+                        lines.append(f"[{label}] {str(tid)[:12]}")
+            status = _enum_val(getattr(it, "status", None))
+            failed = status == "failed"
+            summary = "\n".join(lines).strip() or (status or "completed")
+            self._finish_step(rec, iid, summary, failed=failed)
+        elif itype == "subAgentActivity":
+            kind_str = _enum_val(getattr(it, "kind", None)) or "completed"
+            self._finish_step(rec, iid, kind_str, failed=False)
         elif itype == "agentMessage":
             txt = str(getattr(it, "text", "") or "").strip()
             phase = _enum_val(getattr(it, "phase", None))
