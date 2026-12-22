@@ -294,13 +294,15 @@ private struct SDUINodeRenderer: View {
         (node.children ?? []).filter { $0.when?.matches(state) ?? true }
     }
 
-    private func childView(_ child: SDUINode) -> some View {
-        SDUINodeRenderer(
-            node: child,
-            state: $state,
-            isSubmitting: isSubmitting,
-            onStateMutated: onStateMutated,
-            onAction: onAction
+    private func childView(_ child: SDUINode) -> AnyView {
+        AnyView(
+            SDUINodeRenderer(
+                node: child,
+                state: $state,
+                isSubmitting: isSubmitting,
+                onStateMutated: onStateMutated,
+                onAction: onAction
+            )
         )
     }
 
@@ -498,7 +500,7 @@ private struct SDUINodeRenderer: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: min(pts.count, 5))) {
+                AxisMarks(values: .automatic(desiredCount: max(1, min(pts.count, 5)))) {
                     AxisValueLabel()
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.tertiaryInk)
