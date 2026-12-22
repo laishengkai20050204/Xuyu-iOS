@@ -661,8 +661,40 @@ struct UsageRecentItem: Identifiable, Codable, Equatable {
     }
 }
 
+struct WeeklyQuota: Codable, Equatable {
+    let limitUsd: Double
+    let usedUsd: Double
+    let remainingUsd: Double
+    let usedRatio: Double
+    let enforced: Bool
+    let exceeded: Bool
+    let weekStart: Double
+    let resetAt: Double
+    let calls: Int
+    let inputTokens: Int
+    let cachedInputTokens: Int
+    let outputTokens: Int
+
+    var totalTokens: Int { inputTokens + outputTokens }
+
+    enum CodingKeys: String, CodingKey {
+        case enforced, exceeded, calls
+        case limitUsd = "limit_usd"
+        case usedUsd = "used_usd"
+        case remainingUsd = "remaining_usd"
+        case usedRatio = "used_ratio"
+        case weekStart = "week_start"
+        case resetAt = "reset_at"
+        case inputTokens = "input_tokens"
+        case cachedInputTokens = "cached_input_tokens"
+        case outputTokens = "output_tokens"
+    }
+}
+
 struct UsageSummaryResponse: Codable, Equatable {
     let usdToCny: Double
+    let pricingGroup: String?
+    let weeklyQuota: WeeklyQuota?
     let today: UsageBucket
     let last7d: UsageBucket
     let last30d: UsageBucket
@@ -675,6 +707,8 @@ struct UsageSummaryResponse: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case today, daily, recent
         case usdToCny = "usd_to_cny"
+        case pricingGroup = "pricing_group"
+        case weeklyQuota = "weekly_quota"
         case last7d = "last_7d"
         case last30d = "last_30d"
         case allTime = "all_time"

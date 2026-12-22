@@ -1104,6 +1104,9 @@ class UserStore(
             return 400, {"error": {"message": "消息和附件不能同时为空。"}}
         if not model:
             return 400, {"error": {"message": "还没选模型。"}}
+        ok_budget, budget_msg = self.check_weekly_budget()
+        if not ok_budget:
+            return 429, {"error": {"message": budget_msg, "code": "weekly_budget_exceeded"}}
 
         now = time.time()
         user_id_msg, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
@@ -1187,6 +1190,9 @@ class UserStore(
             return 400, {"error": {"message": "消息内容不能为空。"}}
         if not model:
             return 400, {"error": {"message": "还没选模型。"}}
+        ok_budget, budget_msg = self.check_weekly_budget()
+        if not ok_budget:
+            return 429, {"error": {"message": budget_msg, "code": "weekly_budget_exceeded"}}
 
         now = time.time()
         new_user_id, asst_id, run_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())

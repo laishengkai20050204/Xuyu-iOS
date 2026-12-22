@@ -108,6 +108,7 @@ ROUTES = [
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("GET", re.compile(r"^/v2/usage$"), "get_usage"),
+    ("PATCH", re.compile(r"^/v2/usage/budget$"), "update_usage_budget"),
     ("POST", re.compile(r"^/v2/files$"), "upload_file"),
     ("GET", re.compile(rf"^/v2/files/{ID_RE}$"), "get_file"),
     ("GET", re.compile(r"^/v2/account-artifacts$"), "list_account_artifacts"),
@@ -918,6 +919,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             days = 30
         self._send(200, self.store.get_usage_summary(days=days))
+
+    def r_update_usage_budget(self, query):
+        code, obj = self.store.update_usage_budget(self._body())
+        self._send(code, obj)
 
     def r_stop(self, run_id, query):
         submit_coro(self.store.request_stop(run_id))

@@ -17,6 +17,15 @@ from .pricing import (
 )
 
 _USAGE_PRICING_VERSION = "modelflare-v2"
+_DEFAULT_WEEKLY_LIMIT_USD = 5.0
+
+
+def _current_week_bounds(now_dt: datetime.datetime | None = None) -> tuple[float, float]:
+    """返回当前自然周（周一 00:00:00 至下周一 00:00:00，本地时区）时间戳区间。"""
+    dt = now_dt or datetime.datetime.now()
+    monday = datetime.datetime(dt.year, dt.month, dt.day) - datetime.timedelta(days=dt.weekday())
+    next_monday = monday + datetime.timedelta(days=7)
+    return monday.timestamp(), next_monday.timestamp()
 
 SOURCE_LABELS: dict[str, str] = {
     "chat": "主对话",
@@ -257,6 +266,83 @@ class UsageMixin:
             "output_tokens": int(row.get("output_tokens") or 0),
         }
 
+    def get_weekly_budget_config(self) -> tuple[float, bool]:
+        """返回 (weekly_limit_usd, enforced)；limit<=0 表示不限额度。"""
+        row_lim = self.q1("SELECT value FROM user_prefs WHERE key='weekly_limit_usd'")
+        row_enf = self.q1("SELECT value FROM user_prefs WHERE key='weekly_limit_enforced'")
+        limit = _DEFAULT_WEEKLY_LIMIT_USD
+        if row_lim and row_lim.get("value") is not None:
+            try:
+                parsed = float(row_lim["value"])
+                if 0.0 <= parsed <= 10_000.0:
+                    limit = parsed
+            except (TypeError, ValueError):
+                pass
+        enforced = True
+        if row_enf and row_enf.get("value") is not None:
+            raw = str(row_enf["value"]).strip().lower()
+            enforced = raw not in ("0", "false", "no", "off")
+        return limit, enforced
+
+    def get_weekly_quota(self) -> dict:
+        week_start, reset_at = _current_week_bounds()
+        limit, enforced = self.get_weekly_budget_config()
+        bucket = self._usage_bucket(week_start)
+        used = round(float(bucket["cost_usd"] or 0.0), 6)
+        remaining = round(max(0.0, limit - used), 6) if limit > 0 else 0.0
+        used_ratio = round(used / limit, 6) if limit > 0 else 0.0
+        exceeded = bool(enforced and limit > 0 and used >= limit)
+        return {
+            "limit_usd": round(limit, 4),
+            "used_usd": used,
+            "remaining_usd": remaining,
+            "used_ratio": used_ratio,
+            "enforced": enforced,
+            "exceeded": exceeded,
+            "week_start": week_start,
+            "reset_at": reset_at,
+            "calls": bucket["calls"],
+            "input_tokens": bucket["input_tokens"],
+            "cached_input_tokens": bucket["cached_input_tokens"],
+            "output_tokens": bucket["output_tokens"],
+        }
+
+    def check_weekly_budget(self) -> tuple[bool, str]:
+        q = self.get_weekly_quota()
+        if q["exceeded"]:
+            return (
+                False,
+                f"本周额度已用完（${q['used_usd']:.2f} / ${q['limit_usd']:.2f}），将于下周一 00:00 自动重置；可在「设置 → 额度与用量」中调整上限或关闭拦截。",
+            )
+        return True, ""
+
+    def update_usage_budget(self, body: dict) -> tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": {"message": "请求体格式无效。"}}
+        now = time.time()
+        with self.lock:
+            if "weekly_limit_usd" in body and body["weekly_limit_usd"] is not None:
+                try:
+                    val = float(body["weekly_limit_usd"])
+                except (TypeError, ValueError):
+                    return 400, {"error": {"message": "每周额度上限必须是数字。"}}
+                if val < 0.0 or val > 10_000.0:
+                    return 400, {"error": {"message": "每周额度上限需在 0 ~ 10000 美元之间。"}}
+                self.db.execute(
+                    "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES('weekly_limit_usd', ?, ?)",
+                    (f"{val:.4f}", now),
+                )
+            if "enforced" in body and body["enforced"] is not None:
+                enf = "1" if bool(body["enforced"]) else "0"
+                self.db.execute(
+                    "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES('weekly_limit_enforced', ?, ?)",
+                    (enf, now),
+                )
+        if "modelflare_group" in body and body["modelflare_group"] is not None:
+            grp = str(body["modelflare_group"]).strip()
+            self.set_modelflare_group(grp)
+        return 200, self.get_usage_summary(days=30)
+
     def get_usage_summary(self, days: int = 30) -> dict:
         days = max(1, min(int(days or 30), 365))
         now_dt = datetime.datetime.now()
@@ -361,6 +447,7 @@ class UsageMixin:
         return {
             "usd_to_cny": get_usd_to_cny(),
             "pricing_group": self.get_modelflare_group() or "default (*-stable)",
+            "weekly_quota": self.get_weekly_quota(),
             "today": self._usage_bucket(today_start),
             "last_7d": self._usage_bucket(last_7d_ts),
             "last_30d": self._usage_bucket(last_30d_ts),

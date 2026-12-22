@@ -722,6 +722,20 @@ extension BackendAPI {
     static func getUsageSummary(days: Int = 30, config: APIConfig) async throws -> UsageSummaryResponse {
         try await call("GET", "/usage?days=\(days)", config: config, as: UsageSummaryResponse.self)
     }
+
+    static func updateUsageBudget(
+        weeklyLimitUsd: Double? = nil,
+        enforced: Bool? = nil,
+        modelflareGroup: String? = nil,
+        config: APIConfig
+    ) async throws -> UsageSummaryResponse {
+        var payload: [String: Any] = [:]
+        if let weeklyLimitUsd { payload["weekly_limit_usd"] = weeklyLimitUsd }
+        if let enforced { payload["enforced"] = enforced }
+        if let modelflareGroup { payload["modelflare_group"] = modelflareGroup }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("PATCH", "/usage/budget", body: body, config: config, as: UsageSummaryResponse.self)
+    }
 }
 
 struct RecallRunResponse: Decodable {

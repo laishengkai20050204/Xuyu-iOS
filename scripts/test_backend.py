@@ -420,7 +420,22 @@ def run_tests() -> None:
         usg_ft = st.get_usage_summary(days=30)
         assert usg_ft["pricing_group"] == "openai-first-topup", usg_ft["pricing_group"]
         assert usg_ft["all_time"]["calls"] == 3, usg_ft["all_time"]
-        print("[PASS] modelflare v2 pricing, long-context tier, group override & zero-token cleanup")
+        # 每周订阅额度默认 $5 / enforced=True，低于已用金额时应拦截 create_message (429)
+        wq_def = usg_ft["weekly_quota"]
+        assert abs(wq_def["limit_usd"] - 5.0) < 1e-6 and wq_def["enforced"] is True and wq_def["exceeded"] is False, wq_def
+        code_b0, _ = st.update_usage_budget({"weekly_limit_usd": 0.50, "enforced": True, "modelflare_group": "openai-first-topup"})
+        assert code_b0 == 200
+        st.record_api_usage(source="chat", model="gpt-6.2-sol", input_tokens=1000, output_tokens=100, cost_usd=0.60, estimated=True)
+        b_res = st.get_usage_summary(days=30)
+        assert b_res["weekly_quota"]["exceeded"] is True, b_res["weekly_quota"]
+        c_block, block_err = st.create_message("conv_new", {"text": "超额测试", "model": "openai-agent/gpt-6.2-sol"})
+        assert c_block == 429 and block_err["error"]["code"] == "weekly_budget_exceeded", (c_block, block_err)
+        code_u, u_res = st.update_usage_budget({"enforced": False})
+        assert code_u == 200 and u_res["weekly_quota"]["exceeded"] is False
+        ok_b2, _ = st.check_weekly_budget()
+        assert ok_b2 is True
+        st.update_usage_budget({"weekly_limit_usd": 5.0, "enforced": True})
+        print("[PASS] modelflare v2 pricing, long-context tier, group override, weekly $5 quota & zero-token cleanup")
 
         # 15) 排队撤回（仅 queued 可撤回，running 拒绝 409）
         import asyncio

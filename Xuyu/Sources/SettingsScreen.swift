@@ -20,12 +20,22 @@ struct SettingsScreen: View {
 
     private var usageRowSubtitle: String {
         guard let u = usageSummary else { return "查看明细" }
-        let today = u.today.costUsd
-        let total = u.allTime.costUsd
-        if total <= 0 { return "暂无记录" }
         func fmt(_ v: Double) -> String {
             v < 0.01 ? String(format: "$%.4f", v) : String(format: "$%.2f", v)
         }
+        if let q = u.weeklyQuota {
+            if q.limitUsd > 0 {
+                if q.usedUsd >= q.limitUsd {
+                    return "本周已达上限 \(fmt(q.limitUsd))"
+                }
+                let pct = Int((q.usedRatio * 100.0).rounded())
+                return "本周 \(fmt(q.usedUsd)) / \(fmt(q.limitUsd))（\(pct)%）"
+            }
+            return "本周 \(fmt(q.usedUsd)) · 不限"
+        }
+        let today = u.today.costUsd
+        let total = u.allTime.costUsd
+        if total <= 0 { return "暂无记录" }
         return "今日 \(fmt(today)) · 累计 \(fmt(total))"
     }
 
@@ -131,13 +141,15 @@ struct SettingsScreen: View {
                             rowDivider
 
                             NavigationLink {
-                                UsageSettingsView(initialSummary: usageSummary)
-                                    .environment(settings)
+                                UsageSettingsView(initialSummary: usageSummary) { updated in
+                                    usageSummary = updated
+                                }
+                                .environment(settings)
                             } label: {
                                 navRow(
                                     icon: "chart.bar.fill",
                                     tint: Theme.accent,
-                                    title: "API 消耗与费用",
+                                    title: "额度与用量",
                                     subtitle: usageRowSubtitle
                                 )
                             }
