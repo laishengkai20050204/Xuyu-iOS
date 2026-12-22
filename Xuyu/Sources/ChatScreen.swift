@@ -202,13 +202,32 @@ struct ChatScreen: View {
                             }
                         }
                     }
-                    .onChange(of: "\(store.currentID ?? "")|\(store.current?.loaded ?? false)") { _, _ in
+                    .onAppear {
+                        atBottom = true
                         autoScroll = true
                         editingMessage = nil
-                        guard !messages.isEmpty else { return }
+                        if let target = jumpTargetID, !target.isEmpty {
+                            jumpTargetID = nil
+                            pendingJumpID = target
+                            attemptPendingJump(proxy: proxy)
+                        } else if !messages.isEmpty {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 20_000_000)
+                                if pendingJumpID == nil && autoScroll {
+                                    proxy.scrollTo("bottom", anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                    .onChange(of: store.current?.loaded ?? false) { _, loaded in
+                        guard loaded, pendingJumpID == nil, !messages.isEmpty else { return }
+                        autoScroll = true
+                        editingMessage = nil
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 20_000_000)
-                            proxy.scrollTo("bottom", anchor: .bottom)
+                            if pendingJumpID == nil && autoScroll {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
                         }
                     }
                     .onChange(of: jumpTargetID) { _, target in
@@ -223,6 +242,7 @@ struct ChatScreen: View {
                         }
                     }
                 }
+                .id(store.currentID ?? "__new__")
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 InputBar(

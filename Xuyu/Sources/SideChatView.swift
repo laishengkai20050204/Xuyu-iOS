@@ -325,6 +325,7 @@ struct SideChatDrawer: View {
                     }
                 }
             }
+            .id(sessionKey)
 
             inputArea
                 .padding(.horizontal, 12)
