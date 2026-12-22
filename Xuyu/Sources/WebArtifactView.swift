@@ -352,18 +352,18 @@ struct InlineWebPreviewSheet: View {
           html, body {
             margin: 0; \(heightRule) box-sizing: border-box;
             display: flex; align-items: center; justify-content: center;
-            background: var(--xuyu-bg, #FAF9F5);
-            color: var(--xuyu-ink, #191816);
+            background: var(--xuyu-bg, #FAFAFA);
+            color: var(--xuyu-ink, #111113);
           }
           @media (prefers-color-scheme: dark) {
             html:not([data-theme="light"]), html:not([data-theme="light"]) body {
-              background: var(--xuyu-bg, #262624);
-              color: var(--xuyu-ink, #EDEBE6);
+              background: var(--xuyu-bg, #0C0C0E);
+              color: var(--xuyu-ink, #F2F2F0);
             }
           }
           html[data-theme="dark"], html[data-theme="dark"] body {
-            background: var(--xuyu-bg, #262624);
-            color: var(--xuyu-ink, #EDEBE6);
+            background: var(--xuyu-bg, #0C0C0E);
+            color: var(--xuyu-ink, #F2F2F0);
           }
           svg { max-width: 100%; height: auto; display: block; }
         </style>

@@ -1087,17 +1087,32 @@ class CodexSDKEngine(AgentEngine):
                         can_fallback = bool(cur_tid and attempt_idx == 0)
                         try:
                             if cur_tid:
-                                resp = await asyncio.to_thread(
-                                    client.thread_resume,
-                                    cur_tid,
-                                    {
-                                        "model": model_id,
-                                        "cwd": cwd,
-                                        "approvalPolicy": "never",
-                                        "sandbox": "danger-full-access",
-                                        "developerInstructions": dev_instructions,
-                                    },
-                                )
+                                resume_params = {
+                                    "model": model_id,
+                                    "cwd": cwd,
+                                    "approvalPolicy": "never",
+                                    "sandbox": "danger-full-access",
+                                    "developerInstructions": dev_instructions,
+                                }
+                                resp = None
+                                for w_try in range(4):
+                                    try:
+                                        resp = await asyncio.to_thread(
+                                            client.thread_resume,
+                                            cur_tid,
+                                            resume_params,
+                                        )
+                                        break
+                                    except Exception as we:
+                                        if (
+                                            w_try < 3
+                                            and not rec.stop_requested
+                                            and "active writer" in str(we).lower()
+                                        ):
+                                            await asyncio.sleep(0.6 * (w_try + 1))
+                                            continue
+                                        raise
+                                assert resp is not None
                                 active_tid = resp.thread.id
                             else:
                                 resp = await asyncio.to_thread(
@@ -1168,9 +1183,12 @@ class CodexSDKEngine(AgentEngine):
                         with self._lock:
                             rec.client = None
                         try:
-                            await asyncio.wait_for(asyncio.to_thread(client.close), 5)
+                            await asyncio.shield(asyncio.wait_for(asyncio.to_thread(client.close), 5))
                         except BaseException:
-                            pass
+                            try:
+                                client.close()
+                            except BaseException:
+                                pass
         except asyncio.CancelledError:
             self._finalize(rec, "stopped", self._best_text(rec), None, {})
         except asyncio.TimeoutError:

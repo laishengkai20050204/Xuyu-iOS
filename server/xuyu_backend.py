@@ -4337,8 +4337,24 @@ if __name__ == "__main__":
         httpd.serve_forever()
     finally:
         httpd.server_close()
+
+        async def _graceful_loop_shutdown():
+            try:
+                await asyncio.wait_for(CLOUD_BROWSER.close(), timeout=3.0)
+            except BaseException:
+                pass
+            me = asyncio.current_task()
+            pending = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=8.0)
+                except BaseException:
+                    pass
+
         try:
-            submit_coro(CLOUD_BROWSER.close()).result(timeout=3)
+            submit_coro(_graceful_loop_shutdown()).result(timeout=11)
         except Exception:
             pass
         try:

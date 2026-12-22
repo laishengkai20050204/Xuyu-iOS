@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx2 as httpx
 
@@ -65,12 +65,38 @@ def _well_known_urls(base_url: str, suffix: str) -> list[str]:
     return urls
 
 
+def _safe_get(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    allow_private: bool,
+    max_redirects: int = 5,
+) -> httpx.Response | None:
+    """带逐跳 SSRF 校验的 GET 请求，防止 302 跳转内网绕过校验。"""
+    cur = str(url or "").strip()
+    for _ in range(max_redirects + 1):
+        ok, _ = validate_url_target(cur, allow_private=allow_private)
+        if not ok:
+            return None
+        try:
+            r = client.get(cur, headers=headers)
+        except Exception:
+            return None
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = (r.headers.get("Location") or r.headers.get("location") or "").strip()
+            if not loc:
+                return r
+            cur = urljoin(cur, loc)
+            continue
+        return r
+    return None
+
+
 def _safe_get_json(client: httpx.Client, url: str, allow_private: bool) -> dict | None:
-    ok, _ = validate_url_target(url, allow_private=allow_private)
-    if not ok:
+    r = _safe_get(client, url, headers={"Accept": "application/json"}, allow_private=allow_private)
+    if r is None:
         return None
     try:
-        r = client.get(url, headers={"Accept": "application/json"})
         if 200 <= r.status_code < 300:
             data = r.json()
             return data if isinstance(data, dict) else None
@@ -94,15 +120,18 @@ def discover_oauth(mcp_url: str, allow_private: bool = False) -> dict:
     mcp_url = _validate_endpoint(mcp_url, "MCP 服务", allow_private=allow_private)
     www_meta: dict[str, str] = {}
 
-    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
-        # 1. 探测 MCP URL 获取 401 WWW-Authenticate（若存在）
-        try:
-            r = client.get(mcp_url, headers={"Accept": "application/json, text/event-stream"})
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        # 1. 探测 MCP URL 获取 401 WWW-Authenticate（若存在，逐跳校验重定向防止 SSRF）
+        r = _safe_get(
+            client,
+            mcp_url,
+            headers={"Accept": "application/json, text/event-stream"},
+            allow_private=allow_private,
+        )
+        if r is not None:
             wa = r.headers.get("WWW-Authenticate") or r.headers.get("www-authenticate") or ""
             if wa:
                 www_meta = parse_www_authenticate(wa)
-        except Exception:
-            pass
 
         # 2. RFC 9728 Protected Resource Metadata
         prm_candidates: list[str] = []
