@@ -163,8 +163,9 @@ def run_tests() -> None:
             notif_mod.shutil.disk_usage = orig_du
         print("[PASS] disk alert threshold & cooldown")
 
-        # 8) 自动生成标题与尊重手动重命名
+        # 8) 自动生成标题与尊重手动重命名（默认首选 gpt-6-luna）
         import backend.memory_extractor as ext_mod
+        assert ext_mod._pick_extract_targets()[0] == ("responses", "gpt-6-luna"), ext_mod._pick_extract_targets()
         orig_llm = ext_mod.call_fast_llm
         try:
             ext_mod.call_fast_llm = lambda sys_p, usr_p, **kw: ("「量化回测框架选择」。", "mock/fast", "")

@@ -55,6 +55,7 @@ _COOLDOWN_SEC = 15.0
 _MIN_USER_CHARS = 6
 _MAX_ACTIONS = 3
 _MAX_CTX_CHARS = 4000
+_DEFAULT_FAST_MODEL = "gpt-6-luna"
 
 
 def _pick_extract_targets() -> list[tuple[str, str]]:
@@ -82,12 +83,15 @@ def _pick_extract_targets() -> list[tuple[str, str]]:
         else:
             _add("responses", override)
 
+    # 1) 默认首选 Modelflare 性价比最高的 gpt-6-luna（openai-stable: $0.02/M in, $0.10/M out）
+    _add("responses", _DEFAULT_FAST_MODEL)
+
     try:
         models = upstream_models() or []
     except Exception:
         models = []
 
-    # 1) Gemini flash-lite / flash
+    # 2) Gemini flash-lite / flash 自动兜底
     for m in models:
         ml = m.lower()
         if "gemini" in ml and "flash-lite" in ml:
@@ -278,8 +282,13 @@ def call_fast_llm(
 ) -> tuple[str, str, str]:
     """依次尝试快模型调用上游 HTTP API，返回 (text, used_model, error) 并记录线程局部用量。"""
     _last_llm_usage.data = {}
-    base = (os.getenv("ANTHROPIC_BASE_URL") or "https://modelflare.dev").rstrip("/")
-    token = os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
+    anthropic_base = (os.getenv("ANTHROPIC_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://modelflare.dev").rstrip("/")
+    if anthropic_base.endswith("/v1"):
+        anthropic_base = anthropic_base[:-3].rstrip("/")
+    openai_base = (os.getenv("OPENAI_BASE_URL") or anthropic_base or "https://modelflare.dev").rstrip("/")
+    if openai_base.endswith("/v1"):
+        openai_base = openai_base[:-3].rstrip("/")
+    token = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY") or ""
     if not token:
         return "", "", "no_token"
 
@@ -288,16 +297,16 @@ def call_fast_llm(
         try:
             if proto == "gemini":
                 out, usage = _call_gemini(
-                    base, token, model, system_prompt, user_prompt,
+                    anthropic_base, token, model, system_prompt, user_prompt,
                     json_mode=json_mode, max_tokens=max_tokens,
                 )
             elif proto == "anthropic":
                 out, usage = _call_anthropic(
-                    base, token, model, system_prompt, user_prompt,
+                    anthropic_base, token, model, system_prompt, user_prompt,
                     max_tokens=max_tokens,
                 )
             else:
-                out, usage = _call_responses(base, token, model, system_prompt, user_prompt)
+                out, usage = _call_responses(openai_base, token, model, system_prompt, user_prompt)
             if out:
                 _last_llm_usage.data = usage
                 return out, f"{proto}/{model}", ""
