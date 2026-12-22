@@ -324,10 +324,7 @@ struct ScheduleSettingsView: View {
     }
 
     private func formatTS(_ ts: Double) -> String {
-        let d = Date(timeIntervalSince1970: ts)
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(d) ? "今天 HH:mm" : "MM/dd HH:mm"
-        return f.string(from: d)
+        XuyuDateFormatters.todayOrMonthDayTime(for: ts)
     }
 }
 
@@ -472,9 +469,7 @@ private struct ScheduleRunsSheet: View {
     }
 
     private func formatRunTime(_ ts: Double) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM/dd HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: ts))
+        XuyuDateFormatters.monthDayTimeString(for: ts)
     }
 }
 

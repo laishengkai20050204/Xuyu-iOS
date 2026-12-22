@@ -545,10 +545,7 @@ struct MemorySettingsView: View {
     }
 
     private func relativeTime(_ date: Date) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.unitsStyle = .short
-        return f.localizedString(for: date, relativeTo: Date())
+        XuyuDateFormatters.relativeString(for: date)
     }
 }
 

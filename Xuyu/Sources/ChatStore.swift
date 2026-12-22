@@ -34,6 +34,10 @@ final class ChatStore {
     @ObservationIgnored private var demoTask: Task<Void, Never>?
     @ObservationIgnored private var foregroundSyncTask: Task<Void, Never>?
     @ObservationIgnored private var artifactSyncTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var refreshListTask: Task<Void, Never>?
+    @ObservationIgnored private var lastListRefreshAt: Date = .distantPast
+    @ObservationIgnored private var refreshArtifactsTask: Task<Void, Never>?
+    @ObservationIgnored private var lastArtifactsRefreshAt: Date = .distantPast
 
     @ObservationIgnored private let fileURL: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -85,6 +89,12 @@ final class ChatStore {
         pollers.removeAll()
         for t in artifactSyncTasks.values { t.cancel() }
         artifactSyncTasks.removeAll()
+        refreshListTask?.cancel()
+        refreshListTask = nil
+        lastListRefreshAt = .distantPast
+        refreshArtifactsTask?.cancel()
+        refreshArtifactsTask = nil
+        lastArtifactsRefreshAt = .distantPast
         saveTask?.cancel()
         saveTask = nil
         demoTask?.cancel()
@@ -157,35 +167,51 @@ final class ChatStore {
         foregroundSyncTask = nil
     }
 
-    func refreshList() async {
+    func refreshList(force: Bool = false) async {
         guard !Demo.isOn, let config, config.hasAccessCode else { return }
-        do {
-            let list = try await BackendAPI.listConversations(config: config)
-            var merged: [Conversation] = []
-            for var s in list {
-                if let old = conversations.first(where: { $0.id == s.id }) {
-                    let hasOptimistic = sendingConvIDs.contains(s.id) || old.messages.contains { $0.id.hasPrefix("local-") }
-                    s.messages = old.messages
-                    s.loaded = old.loaded
-                    if hasOptimistic {
-                        s.running = old.running
-                        s.updatedAt = max(s.updatedAt, old.updatedAt)
-                    } else if s.running != old.running || s.updatedAt > old.updatedAt {
-                        s.loaded = false
-                    }
-                }
-                merged.append(s)
-            }
-            for c in conversations where pending.contains(c.id) && !merged.contains(where: { $0.id == c.id }) {
-                merged.append(c)
-            }
-            conversations = merged
-            if let id = currentID, !conversations.contains(where: { $0.id == id }) { currentID = nil }
-            syncError = nil
-            save()
-        } catch {
-            syncError = error.localizedDescription
+        if let existing = refreshListTask {
+            await existing.value
+            return
         }
+        if !force && !conversations.isEmpty && Date().timeIntervalSince(lastListRefreshAt) < 2.0 {
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.lastListRefreshAt = Date()
+                self.refreshListTask = nil
+            }
+            do {
+                let list = try await BackendAPI.listConversations(config: config)
+                var merged: [Conversation] = []
+                for var s in list {
+                    if let old = self.conversations.first(where: { $0.id == s.id }) {
+                        let hasOptimistic = self.sendingConvIDs.contains(s.id) || old.messages.contains { $0.id.hasPrefix("local-") }
+                        s.messages = old.messages
+                        s.loaded = old.loaded
+                        if hasOptimistic {
+                            s.running = old.running
+                            s.updatedAt = max(s.updatedAt, old.updatedAt)
+                        } else if s.running != old.running || s.updatedAt > old.updatedAt {
+                            s.loaded = false
+                        }
+                    }
+                    merged.append(s)
+                }
+                for c in self.conversations where self.pending.contains(c.id) && !merged.contains(where: { $0.id == c.id }) {
+                    merged.append(c)
+                }
+                self.conversations = merged
+                if let id = self.currentID, !self.conversations.contains(where: { $0.id == id }) { self.currentID = nil }
+                self.syncError = nil
+                self.save()
+            } catch {
+                self.syncError = error.localizedDescription
+            }
+        }
+        refreshListTask = task
+        await task.value
     }
 
     func reload(_ id: String) async {
@@ -334,18 +360,34 @@ final class ChatStore {
 
     // MARK: 账号常驻工作台工件（脱离会话独立存在、支持引用进对话与原地升级）
 
-    func refreshAccountArtifacts() async {
+    func refreshAccountArtifacts(force: Bool = false) async {
         guard !Demo.isOn, let config, config.hasAccessCode else { return }
-        do {
-            let list = try await BackendAPI.listAccountArtifacts(config: config)
-            accountArtifacts = list
-            // 同步更新输入框中已引用的账号工件元数据
-            referencedArtifacts = referencedArtifacts.compactMap { ref in
-                list.first(where: { $0.id == ref.id }) ?? ref
-            }
-        } catch {
-            // 静默容错，保留现有列表
+        if let existing = refreshArtifactsTask {
+            await existing.value
+            return
         }
+        if !force && Date().timeIntervalSince(lastArtifactsRefreshAt) < 2.0 {
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.lastArtifactsRefreshAt = Date()
+                self.refreshArtifactsTask = nil
+            }
+            do {
+                let list = try await BackendAPI.listAccountArtifacts(config: config)
+                self.accountArtifacts = list
+                // 同步更新输入框中已引用的账号工件元数据
+                self.referencedArtifacts = self.referencedArtifacts.compactMap { ref in
+                    list.first(where: { $0.id == ref.id }) ?? ref
+                }
+            } catch {
+                // 静默容错，保留现有列表
+            }
+        }
+        refreshArtifactsTask = task
+        await task.value
     }
 
     func fetchLatestAccountArtifact(_ id: String, config: APIConfig) async -> AccountArtifact? {

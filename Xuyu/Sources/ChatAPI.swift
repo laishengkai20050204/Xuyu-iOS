@@ -57,6 +57,27 @@ private struct ConversationDTO: Decodable {
     let running: Bool?
     let pinned: Bool?
     let preview: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, model, updated_at, running, pinned, preview
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        updated_at = try? c.decodeIfPresent(Double.self, forKey: .updated_at)
+        running = Self.decodeFlexBool(c, forKey: .running)
+        pinned = Self.decodeFlexBool(c, forKey: .pinned)
+        preview = try? c.decodeIfPresent(String.self, forKey: .preview)
+    }
+
+    private static func decodeFlexBool(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Bool? {
+        if let b = try? c.decodeIfPresent(Bool.self, forKey: key) { return b }
+        if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return i != 0 }
+        return nil
+    }
 }
 
 private struct MessageDTO: Decodable {

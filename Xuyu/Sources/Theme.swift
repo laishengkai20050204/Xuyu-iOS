@@ -209,3 +209,50 @@ enum Haptics {
     static func selection() { UISelectionFeedbackGenerator().selectionChanged() }
     static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
 }
+
+// MARK: - 全局复用日期格式化器（消除列表滚动每行重复初始化开销）
+
+@MainActor
+enum XuyuDateFormatters {
+    static let relativeCN: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.unitsStyle = .short
+        return f
+    }()
+
+    static let timeHHmm: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    static let monthDayTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    static let todayTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "'今天' HH:mm"
+        return f
+    }()
+
+    static func relativeString(for date: Date) -> String {
+        relativeCN.localizedString(for: date, relativeTo: Date())
+    }
+
+    static func shortDateTime(for date: Date) -> String {
+        Calendar.current.isDateInToday(date) ? timeHHmm.string(from: date) : monthDayTime.string(from: date)
+    }
+
+    static func todayOrMonthDayTime(for ts: Double) -> String {
+        let d = Date(timeIntervalSince1970: ts)
+        return Calendar.current.isDateInToday(d) ? todayTime.string(from: d) : monthDayTime.string(from: d)
+    }
+
+    static func monthDayTimeString(for ts: Double) -> String {
+        monthDayTime.string(from: Date(timeIntervalSince1970: ts))
+    }
+}

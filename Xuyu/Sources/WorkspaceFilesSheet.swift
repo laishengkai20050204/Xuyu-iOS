@@ -146,10 +146,7 @@ struct WorkspaceFilesSheet: View {
     }
 
     private func relativeTime(_ date: Date) -> String {
-        let fmt = RelativeDateTimeFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
-        fmt.unitsStyle = .short
-        return fmt.localizedString(for: date, relativeTo: Date())
+        XuyuDateFormatters.relativeString(for: date)
     }
 }
 

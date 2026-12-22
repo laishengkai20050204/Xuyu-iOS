@@ -256,8 +256,8 @@ struct HistoryDrawer: View {
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     openRowID = nil
-                    await store.refreshList()
-                    await store.refreshAccountArtifacts()
+                    await store.refreshList(force: true)
+                    await store.refreshAccountArtifacts(force: true)
                 }
                 .onChange(of: query) { _, newValue in
                     openRowID = nil

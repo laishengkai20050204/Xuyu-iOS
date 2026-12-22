@@ -398,9 +398,7 @@ struct SideChatDrawer: View {
     }
 
     private func shortTime(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MM/dd HH:mm"
-        return f.string(from: date)
+        XuyuDateFormatters.shortDateTime(for: date)
     }
 
     // MARK: - 临时对话输入区（支持引用预览 + 选图/粘贴截图）
