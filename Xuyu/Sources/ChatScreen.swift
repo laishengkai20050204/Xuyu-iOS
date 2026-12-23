@@ -26,6 +26,7 @@ struct ChatScreen: View {
     @State private var selectingText: SelectTextPayload? = nil
     @State private var showWorkspaceFiles = false
     @State private var pendingJumpID: String? = nil
+    @State private var initialScrollTask: Task<Void, Never>? = nil
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -63,7 +64,6 @@ struct ChatScreen: View {
                                         inputFocused.wrappedValue = false
                                     }
                                 }
-                                .transition(.opacity.combined(with: .scale(scale: 0.97)))
                         } else {
                             LazyVStack(spacing: 22) {
                                 ForEach(messages, id: \.stableID) { m in
@@ -113,10 +113,8 @@ struct ChatScreen: View {
                             }
                             .padding(.horizontal, 20)
                             .padding(.top, 10)
-                            .transition(.opacity)
                         }
                     }
-                    .animation(.spring(response: 0.36, dampingFraction: 0.86), value: messages.isEmpty)
                     .environment(\.textSelectionActions, TextSelectionActions(
                         onQuote: { snippet in
                             withAnimation(.snappy(duration: 0.22)) {
@@ -152,59 +150,68 @@ struct ChatScreen: View {
                         }
                     ))
                     .softScrollEdge([.top, .bottom])
-                    .modifier(ChatScrollAnchorModifier())
                     .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
                     .overlay(alignment: .bottom) {
-                        if !atBottom && !messages.isEmpty {
-                            Button {
-                                Haptics.soft()
-                                autoScroll = true
-                                withAnimation(.snappy(duration: 0.28)) {
-                                    proxy.scrollTo("bottom", anchor: .bottom)
+                        ZStack {
+                            if !atBottom && !messages.isEmpty {
+                                Button {
+                                    Haptics.soft()
+                                    autoScroll = true
+                                    withAnimation(.easeOut(duration: 0.24)) {
+                                        proxy.scrollTo("bottom", anchor: .bottom)
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Theme.ink)
+                                        .frame(width: 24, height: 24)
                                 }
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(Theme.ink)
-                                    .frame(width: 24, height: 24)
+                                .liquidGlassButton(prominent: false, circle: true)
+                                .padding(.bottom, 12)
+                                .transition(.scale(scale: 0.72).combined(with: .opacity))
+                                .accessibilityLabel("回到底部")
                             }
-                            .liquidGlassButton(prominent: false, circle: true)
-                            .padding(.bottom, 12)
-                            .transition(.scale(scale: 0.72).combined(with: .opacity))
-                            .accessibilityLabel("回到底部")
                         }
+                        .animation(.snappy(duration: 0.22), value: atBottom)
                     }
-                    .animation(.snappy(duration: 0.22), value: atBottom)
                     .scrollDismissesKeyboard(.interactively)
                     .refreshable {
                         if let id = store.currentID { await store.reload(id) }
                     }
+                    .onChange(of: autoScroll) { _, enabled in
+                        if !enabled {
+                            initialScrollTask?.cancel()
+                            initialScrollTask = nil
+                        }
+                    }
                     .onChange(of: store.sendPulse) { _, _ in
+                        initialScrollTask?.cancel()
+                        initialScrollTask = nil
                         autoScroll = true
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 30_000_000)
-                            withAnimation(.snappy(duration: 0.28)) {
+                            withAnimation(.easeOut(duration: 0.24)) {
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
                             // 键盘收起动画约 250~300ms，收起后再补一次轻滚动，确保新消息与思考条完整落在输入框上方
                             try? await Task.sleep(nanoseconds: 290_000_000)
                             if autoScroll {
-                                withAnimation(.snappy(duration: 0.24)) {
+                                withAnimation(.easeOut(duration: 0.22)) {
                                     proxy.scrollTo("bottom", anchor: .bottom)
                                 }
                             }
                         }
                     }
                     .onChange(of: store.tracePulse) { _, _ in
-                        if autoScroll {
-                            withAnimation(.snappy(duration: 0.25)) {
+                        if autoScroll && !messages.isEmpty {
+                            withAnimation(.easeOut(duration: 0.22)) {
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
                         }
                     }
                     .onChange(of: store.finishPulse) { _, _ in
-                        if autoScroll {
-                            withAnimation(.snappy(duration: 0.3)) {
+                        if autoScroll && !messages.isEmpty {
+                            withAnimation(.easeOut(duration: 0.25)) {
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
                         }
@@ -218,31 +225,28 @@ struct ChatScreen: View {
                             pendingJumpID = target
                             attemptPendingJump(proxy: proxy)
                         } else if !messages.isEmpty {
-                            if #unavailable(iOS 18.0) {
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 20_000_000)
-                                    if pendingJumpID == nil && autoScroll {
-                                        proxy.scrollTo("bottom", anchor: .bottom)
-                                    }
-                                }
-                            }
+                            scheduleInitialScrollToBottom(proxy: proxy)
                         }
+                    }
+                    .onDisappear {
+                        initialScrollTask?.cancel()
+                        initialScrollTask = nil
                     }
                     .onChange(of: store.current?.loaded ?? false) { _, loaded in
                         guard loaded, pendingJumpID == nil, !messages.isEmpty else { return }
                         autoScroll = true
                         editingMessage = nil
-                        if #unavailable(iOS 18.0) {
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 20_000_000)
-                                if pendingJumpID == nil && autoScroll {
-                                    proxy.scrollTo("bottom", anchor: .bottom)
-                                }
-                            }
+                        scheduleInitialScrollToBottom(proxy: proxy)
+                    }
+                    .onChange(of: messages.isEmpty) { wasEmpty, isEmpty in
+                        if wasEmpty && !isEmpty && pendingJumpID == nil && autoScroll {
+                            scheduleInitialScrollToBottom(proxy: proxy)
                         }
                     }
                     .onChange(of: jumpTargetID) { _, target in
                         guard let target, !target.isEmpty else { return }
+                        initialScrollTask?.cancel()
+                        initialScrollTask = nil
                         jumpTargetID = nil
                         pendingJumpID = target
                         attemptPendingJump(proxy: proxy)
@@ -253,7 +257,7 @@ struct ChatScreen: View {
                         }
                     }
                 }
-                .id("\(store.currentID ?? "__new__")-\(messages.isEmpty ? 0 : 1)")
+                .id(store.currentID ?? "__new__")
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 InputBar(
@@ -427,6 +431,34 @@ struct ChatScreen: View {
         }
     }
 
+    /// 无动画一次性定位到会话底部（避免 LazyVStack + defaultScrollAnchor(.bottom) 在 iOS 18+/26 下因高度重估引发的上下往复震荡）
+    private func scheduleInitialScrollToBottom(proxy: ScrollViewProxy) {
+        initialScrollTask?.cancel()
+        let targetConvID = store.currentID
+        initialScrollTask = Task { @MainActor in
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            // 等首屏 Markdown / 卡片排版稳定后再做最多一次无动画贴底校准；用户已滑动则立刻跳过
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled,
+                  store.currentID == targetConvID,
+                  pendingJumpID == nil,
+                  autoScroll,
+                  !messages.isEmpty else { return }
+            if !atBottom {
+                var tx2 = Transaction()
+                tx2.disablesAnimations = true
+                withTransaction(tx2) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            initialScrollTask = nil
+        }
+    }
+
     private func attemptPendingJump(proxy: ScrollViewProxy) {
         guard let target = pendingJumpID, !target.isEmpty else { return }
         guard let hit = messages.first(where: { $0.stableID == target || $0.id == target }) else { return }
@@ -561,19 +593,6 @@ struct EmptyState: View {
     }
 }
 
-private struct ChatScrollAnchorModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(.top, for: .alignment)
-        } else {
-            content
-                .defaultScrollAnchor(.bottom)
-        }
-    }
-}
-
 struct ScrollTrackingModifier: ViewModifier {
     @Binding var atBottom: Bool
     @Binding var autoScroll: Bool
@@ -582,14 +601,28 @@ struct ScrollTrackingModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
-                .onScrollGeometryChange(for: Bool.self) { geo in
-                    geo.visibleRect.maxY >= geo.contentSize.height - 96
-                } action: { _, isAtBottom in
-                    atBottom = isAtBottom
-                    if isAtBottom {
-                        autoScroll = true
+                .onScrollGeometryChange(for: CGFloat.self) { geo in
+                    // 内容不足一屏时恒视为处于底部；其余返回距底部的量化像素距离（减少微小浮点抖动触发）
+                    if geo.contentSize.height <= geo.visibleRect.height + 24 {
+                        return 0
+                    }
+                    let dist = max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    return (dist / 8).rounded() * 8
+                } action: { _, dist in
+                    // 滞回阈值（离开 >140pt，回到底部 <48pt），彻底杜绝临界线附近反复翻转
+                    let nextAtBottom: Bool
+                    if atBottom {
+                        nextAtBottom = dist <= 140
+                    } else {
+                        nextAtBottom = dist <= 48
+                    }
+                    if nextAtBottom != atBottom {
+                        atBottom = nextAtBottom
+                    }
+                    if nextAtBottom {
+                        if !autoScroll { autoScroll = true }
                     } else if userInteracting {
-                        autoScroll = false
+                        if autoScroll { autoScroll = false }
                     }
                 }
                 .onScrollPhaseChange { _, newPhase in
