@@ -100,21 +100,7 @@ struct SideChatDrawer: View {
                 .fill(Theme.hairline)
                 .frame(height: 0.6)
 
-            if selectedTab == .chat {
-                chatTabContent
-            } else if selectedTab == .outline {
-                outlineTabContent
-            } else if selectedTab == .files {
-                WorkspaceFilesTabView(
-                    conversationID: conversationID,
-                    artifacts: mainArtifacts
-                )
-            } else {
-                SubagentsTabView(
-                    records: subagentRecords,
-                    onJumpToMainMessage: onJumpToMainMessage
-                )
-            }
+            tabContent
         }
         .background(Theme.sidebar.ignoresSafeArea())
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoPickerItem, matching: .images)
@@ -171,6 +157,26 @@ struct SideChatDrawer: View {
             TextSelectionSheet(payload: payload)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        switch selectedTab {
+        case .chat:
+            chatTabContent
+        case .outline:
+            outlineTabContent
+        case .files:
+            WorkspaceFilesTabView(
+                conversationID: conversationID,
+                artifacts: mainArtifacts
+            )
+        case .subagents:
+            SubagentsTabView(
+                records: subagentRecords,
+                onJumpToMainMessage: onJumpToMainMessage
+            )
         }
     }
 

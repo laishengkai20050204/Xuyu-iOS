@@ -320,7 +320,7 @@ extension SideChatDrawer {
             }
     }
 
-    private static func composeSpeechText(base: String, incoming: String) -> String {
+    static func composeSpeechText(base: String, incoming: String) -> String {
         let trimmed = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return base }
         guard let last = base.last else { return trimmed }
@@ -387,7 +387,7 @@ extension SideChatDrawer {
         }
     }
 
-    private func uploadImageData(_ raw: Data, filename: String) async {
+    func uploadImageData(_ raw: Data, filename: String) async {
         let compressed: Data
         let mime: String
         if let uiImg = UIImage(data: raw), let jpg = uiImg.jpegData(compressionQuality: 0.84) {
