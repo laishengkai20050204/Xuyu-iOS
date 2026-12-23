@@ -60,6 +60,7 @@ class UserStore(
         self.db_path = os.path.join(self.root_dir, "xuyu.db")
         self.workspaces_root = os.path.join(self.root_dir, "workspaces")
         self.account_artifacts_root = os.path.join(self.root_dir, "account_artifacts")
+        self.skills_root = os.path.join(self.root_dir, "skills")
         self.memory_path = os.path.join(self.root_dir, "MEMORY.md")
         self.lock = threading.RLock()
         self.live_runs: dict[str, dict] = {}
@@ -69,6 +70,7 @@ class UserStore(
         os.makedirs(self.root_dir, exist_ok=True)
         os.makedirs(os.path.join(self.workspaces_root, "_staging"), exist_ok=True)
         os.makedirs(self.account_artifacts_root, exist_ok=True)
+        os.makedirs(self.skills_root, exist_ok=True)
         self.db = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")

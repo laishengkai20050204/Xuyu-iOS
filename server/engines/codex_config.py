@@ -50,6 +50,8 @@ CODEX_TOOL_LABELS = {
     "task_detail": "任务详情",
     "emit_artifact": "生成产物",
     "emit_ui": "生成原生界面",
+    "load_skill": "加载技能",
+    "manage_skill": "管理技能",
     "ask_user": "向你提问",
     "read_artifact_state": "读取交互状态",
     "read_memory": "读取记忆",
@@ -82,6 +84,8 @@ CODEX_PRIMARY_ARG = {
     "task_detail": "conversation",
     "emit_artifact": "title",
     "emit_ui": "title",
+    "load_skill": "name",
+    "manage_skill": "name",
     "ask_user": "title",
     "read_artifact_state": "artifact_id",
     "update_memory": "summary",
@@ -499,6 +503,42 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
                     "memory_id": {"type": "string", "description": "要删除的记忆 id（如 mem_xxx）"},
                 },
                 "required": ["memory_id"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "load_skill",
+            "description": (
+                "按需加载指定专业技能的完整操作手册（SKILL.md）或该技能目录内的附带参考文件。"
+                "仅当任务匹配技能目录中的某项技能时调用；传 name='list' 可查看全部可用技能。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "技能名称或别名（如 docx / xlsx / pptx / pdf / list）"},
+                    "file": {"type": "string", "description": "可选：加载该技能目录内的附带资源文件相对路径"},
+                },
+                "required": ["name"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "manage_skill",
+            "description": (
+                "管理当前用户的可扩展自定义技能（支持新增/更新/删除/列出，写入后下轮立即按需热生效）。"
+                "仅在用户明确要求沉淀新技能或修改/删除已有自定义技能时调用。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "save（新增或更新）| delete（删除）| list（列出）"},
+                    "name": {"type": "string", "description": "技能英文短名（小写字母/数字/-/_，如 paper-polish）"},
+                    "description": {"type": "string", "description": "save 时必填：一句话触发说明（≤100字）"},
+                    "content": {"type": "string", "description": "save 时必填：完整 Markdown 技能规范正文"},
+                    "aliases": {"type": "string", "description": "可选：逗号分隔的别名"},
+                    "requires_full": {"type": "boolean", "description": "可选：是否需要宿主机命令行权限（纯提示词/工作流技能默认 false）"},
+                },
+                "required": ["action"],
             },
         },
         {

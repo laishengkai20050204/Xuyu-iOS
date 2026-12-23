@@ -34,12 +34,10 @@ struct SDUICondition: Codable, Equatable, Hashable {
 
     func matches(_ state: [String: JSONValue]) -> Bool {
         if let pair = eq, pair.count == 2, let key = pair[0].stringValue {
-            let cur = state[key] ?? .null
-            return cur == pair[1]
+            return Self.valuesEqual(state[key] ?? .null, pair[1])
         }
         if let pair = neq, pair.count == 2, let key = pair[0].stringValue {
-            let cur = state[key] ?? .null
-            return cur != pair[1]
+            return !Self.valuesEqual(state[key] ?? .null, pair[1])
         }
         if let key = truthy, !key.isEmpty {
             return Self.isTruthy(state[key])
@@ -48,6 +46,22 @@ struct SDUICondition: Codable, Equatable, Hashable {
             return !Self.isTruthy(state[key])
         }
         return true
+    }
+
+    private static func valuesEqual(_ a: JSONValue, _ b: JSONValue) -> Bool {
+        if a == b { return true }
+        switch (a, b) {
+        case (.number(let x), .string(let s)), (.string(let s), .number(let x)):
+            if let y = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return x == y
+            }
+            return false
+        case (.bool(let flag), .string(let s)), (.string(let s), .bool(let flag)):
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (flag && (low == "true" || low == "1")) || (!flag && (low == "false" || low == "0"))
+        default:
+            return false
+        }
     }
 
     private static func isTruthy(_ v: JSONValue?) -> Bool {
@@ -66,18 +80,21 @@ struct SDUICondition: Codable, Equatable, Hashable {
 }
 
 struct SDUIAction: Codable, Equatable, Hashable {
-    var type: String                // set_state / submit / copy / open_url
+    var type: String                // set_state / toggle_state / submit / copy / open_url
+    var key: String?
     var patch: [String: JSONValue]?
     var summary: String?
     var text: String?
     var url: String?
 
     init(type: String,
+         key: String? = nil,
          patch: [String: JSONValue]? = nil,
          summary: String? = nil,
          text: String? = nil,
          url: String? = nil) {
         self.type = type
+        self.key = key
         self.patch = patch
         self.summary = summary
         self.text = text
@@ -87,6 +104,7 @@ struct SDUIAction: Codable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? ""
+        key = try? c.decodeIfPresent(String.self, forKey: .key)
         patch = try? c.decodeIfPresent([String: JSONValue].self, forKey: .patch)
         summary = try? c.decodeIfPresent(String.self, forKey: .summary)
         text = try? c.decodeIfPresent(String.self, forKey: .text)
@@ -94,7 +112,7 @@ struct SDUIAction: Codable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case type, patch, summary, text, url
+        case type, key, patch, summary, text, url
     }
 }
 

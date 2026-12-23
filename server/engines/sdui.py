@@ -114,27 +114,43 @@ def _norm_when(raw: Any) -> dict[str, Any] | None:
 
 
 def _norm_action(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s == "submit":
+            return {"type": "submit", "summary": ""}
+        return None
     if not isinstance(raw, dict):
         return None
     atype = str(raw.get("type") or "").strip().lower()
     if atype in ("set_state", "setstate", "patch"):
         patch = raw.get("patch")
         if not isinstance(patch, dict) or not patch:
-            # 容错：支持 {"type": "set_state", "key": "tab", "value": "detail"}
-            k = str(raw.get("key") or "").strip()
+            # 容错 1：{"type": "set_state", "key": "tab", "value": "detail"}
+            k = str(raw.get("key") or raw.get("bind") or "").strip()
             if k:
                 patch = {k: raw.get("value")}
             else:
-                return None
+                # 容错 2：{"type": "set_state", "tab": "detail"}
+                extra = {
+                    str(ek).strip()[:60]: ev
+                    for ek, ev in raw.items()
+                    if ek not in ("type", "patch", "key", "bind", "value") and str(ek).strip()
+                }
+                patch = extra if extra else None
+        if not isinstance(patch, dict) or not patch:
+            return None
         clean_patch = {str(k).strip()[:60]: v for k, v in list(patch.items())[:20] if str(k).strip()}
         return {"type": "set_state", "patch": clean_patch} if clean_patch else None
+    if atype in ("toggle_state", "toggle"):
+        k = str(raw.get("key") or raw.get("bind") or "").strip()[:60]
+        return {"type": "toggle_state", "key": k} if k else None
     if atype == "submit":
         return {"type": "submit", "summary": str(raw.get("summary") or "").strip()[:240]}
     if atype == "copy":
-        txt = str(raw.get("text") or "").strip()[:4000]
+        txt = str(raw.get("text") or raw.get("value") or "").strip()[:4000]
         return {"type": "copy", "text": txt} if txt else None
     if atype in ("open_url", "url", "link"):
-        u = str(raw.get("url") or "").strip()[:1000]
+        u = str(raw.get("url") or raw.get("href") or "").strip()[:1000]
         if u.lower().startswith(("http://", "https://")):
             return {"type": "open_url", "url": u}
         return None
@@ -178,6 +194,7 @@ def _normalize_node(
     depth: int,
     counter: list[int],
     seed_state: dict[str, Any],
+    choice_aliases: dict[str, dict[str, str]],
 ) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -210,7 +227,9 @@ def _normalize_node(
             raw_children = raw.get("items") if isinstance(raw.get("items"), list) else []
         children: list[dict[str, Any]] = []
         for ch in raw_children:
-            norm_ch = _normalize_node(ch, depth=depth + 1, counter=counter, seed_state=seed_state)
+            norm_ch = _normalize_node(
+                ch, depth=depth + 1, counter=counter, seed_state=seed_state, choice_aliases=choice_aliases
+            )
             if norm_ch is not None:
                 children.append(norm_ch)
         if not children:
@@ -357,6 +376,8 @@ def _normalize_node(
             node["label"] = str(raw.get("label")).strip()[:80]
         node["options"] = opts_clean
         node["multi"] = multi
+        if alias_map:
+            choice_aliases.setdefault(bind, {}).update(alias_map)
         if bind not in seed_state:
             raw_def = raw.get("default")
             if raw_def is not None:
@@ -433,6 +454,32 @@ def _normalize_node(
     return None
 
 
+def _rewrite_choice_aliases(
+    node: dict[str, Any],
+    choice_aliases: dict[str, dict[str, str]],
+) -> None:
+    """将 when 条件和 set_state 补丁里引用的 choice 英文 value 别名统一映射为展示文案，防止点击切换后 when 失配。"""
+    if not choice_aliases:
+        return
+    when = node.get("when")
+    if isinstance(when, dict):
+        for op in ("eq", "neq"):
+            pair = when.get(op)
+            if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str):
+                amap = choice_aliases.get(pair[0])
+                if amap and isinstance(pair[1], str) and pair[1] in amap:
+                    pair[1] = amap[pair[1]]
+    action = node.get("action")
+    if isinstance(action, dict) and action.get("type") == "set_state" and isinstance(action.get("patch"), dict):
+        for k, v in list(action["patch"].items()):
+            amap = choice_aliases.get(k)
+            if amap and isinstance(v, str) and v in amap:
+                action["patch"][k] = amap[v]
+    for ch in node.get("children") or []:
+        if isinstance(ch, dict):
+            _rewrite_choice_aliases(ch, choice_aliases)
+
+
 def build_sdui_card(
     *,
     title: str = "界面卡片",
@@ -478,13 +525,26 @@ def build_sdui_card(
         return None, "创建原生界面失败：ui_json 必须是 JSON 对象或组件数组。"
 
     counter = [0]
+    choice_aliases: dict[str, dict[str, str]] = {}
     try:
-        root = _normalize_node(raw_root, depth=1, counter=counter, seed_state=seed_state)
+        root = _normalize_node(
+            raw_root, depth=1, counter=counter, seed_state=seed_state, choice_aliases=choice_aliases
+        )
     except ValueError as ve:
         return None, f"创建原生界面失败：{ve}"
 
     if root is None:
         return None, "创建原生界面失败：未解析到有效组件节点（请检查 type 与必填字段）。"
+
+    if choice_aliases:
+        for k, amap in choice_aliases.items():
+            if k in seed_state:
+                sv = seed_state[k]
+                if isinstance(sv, str) and sv in amap:
+                    seed_state[k] = amap[sv]
+                elif isinstance(sv, list):
+                    seed_state[k] = [amap.get(x, x) if isinstance(x, str) else x for x in sv]
+        _rewrite_choice_aliases(root, choice_aliases)
 
     card = {
         "id": target_aid or ("u_" + uuid.uuid4().hex[:10]),

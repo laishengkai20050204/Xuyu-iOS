@@ -66,6 +66,7 @@ from ._common import (
     write_memory_text,
 )
 from .sdui import build_sdui_card
+from .skills import delete_user_skill, load_skill_text, save_user_skill
 
 SAFE_DISALLOWED_TOOLS = [
     "WebSearch", "AskUserQuestion", "Bash", "BashOutput", "KillShell",
@@ -87,6 +88,8 @@ PRIMARY = {
     "mcp__xuyu__write_outbox_file": "filename",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_ui": "title",
+    "mcp__xuyu__load_skill": "name",
+    "mcp__xuyu__manage_skill": "name",
     "mcp__xuyu__ask_user": "title",
     "mcp__xuyu__read_artifact_state": "artifact_id",
     "mcp__xuyu__update_memory": "summary",
@@ -111,6 +114,8 @@ TOOL_LABELS = {
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
     "mcp__xuyu__emit_ui": "生成原生界面",
+    "mcp__xuyu__load_skill": "加载技能",
+    "mcp__xuyu__manage_skill": "管理技能",
     "mcp__xuyu__ask_user": "向你提问",
     "mcp__xuyu__read_artifact_state": "读取交互状态",
     "mcp__xuyu__read_memory": "读取记忆",
@@ -917,6 +922,51 @@ class ClaudeSDKAgent(AgentEngine):
             res = inspector.delete_schedule(user_id=inp.user_id, schedule_id=str(args.get("schedule_id") or ""))
             return {"content": [{"type": "text", "text": res}]}
 
+        @tool(
+            "load_skill",
+            "按需加载指定专业技能的完整操作手册（SKILL.md）或该技能目录内的附带参考文件。"
+            "仅当任务匹配技能目录中的某项技能时调用，避免日常对话浪费额度；name 传 'list' 可查看全部可用技能；"
+            "file 选填，用于读取该技能附带的参考文档/模板。",
+            {"name": str, "file": str},
+        )
+        async def load_skill(args):
+            txt, ok = load_skill_text(
+                str(args.get("name") or ""),
+                file=str(args.get("file") or ""),
+                tools_mode=inp.tools_mode,
+                user_skills_dir=inp.user_skills_dir,
+            )
+            return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
+
+        @tool(
+            "manage_skill",
+            "管理当前用户的可扩展自定义技能（action 取 save / delete / list，写入后下轮立即按需热生效）。"
+            "save 需提供 name（小写英文短名）、description（一句话触发说明）、content（完整 Markdown 规范），"
+            "可选 aliases（逗号分隔别名）与 requires_full（是否需要宿主机命令行权限，纯流程技能默认 false）。",
+            {"action": str, "name": str, "description": str, "content": str, "aliases": str, "requires_full": bool},
+        )
+        async def manage_skill(args):
+            action = str(args.get("action") or "").strip().lower()
+            if action == "list":
+                txt, ok = load_skill_text("list", tools_mode=inp.tools_mode, user_skills_dir=inp.user_skills_dir)
+                return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
+            if inp.memory_read_only:
+                return {"content": [{"type": "text", "text": "临时对话中无法修改自定义技能。"}], "is_error": True}
+            if action == "save":
+                ok, msg, _ = save_user_skill(
+                    inp.user_skills_dir,
+                    name=str(args.get("name") or ""),
+                    description=str(args.get("description") or ""),
+                    content=str(args.get("content") or ""),
+                    aliases=str(args.get("aliases") or ""),
+                    requires_full=bool(args.get("requires_full", False)),
+                )
+                return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
+            if action == "delete":
+                ok, msg = delete_user_skill(inp.user_skills_dir, str(args.get("name") or ""))
+                return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
+            return {"content": [{"type": "text", "text": "action 必须是 save、delete 或 list。"}], "is_error": True}
+
         tool_list = [
             web_search,
             search_conversations,
@@ -926,6 +976,8 @@ class ClaudeSDKAgent(AgentEngine):
             task_detail,
             emit_artifact,
             emit_ui,
+            load_skill,
+            manage_skill,
             ask_user,
             read_artifact_state,
             read_memory,

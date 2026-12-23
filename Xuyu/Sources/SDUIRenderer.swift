@@ -10,9 +10,13 @@ struct SDUICardView: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(\.openURL) private var openURL
 
-    @State private var localState: [String: JSONValue] = [:]
-    @State private var initialized = false
+    @State private var localState: [String: JSONValue]
     @State private var copiedToast: String? = nil
+
+    init(card: ArtifactCard) {
+        self.card = card
+        _localState = State(initialValue: card.state ?? [:])
+    }
 
     private var isSubmitting: Bool { store.submittingArtifacts.contains(card.id) }
     private var isSynced: Bool { store.syncedArtifacts.contains(card.id) || (card.stateRev ?? 1) > 1 }
@@ -63,11 +67,8 @@ struct SDUICardView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
-        .onAppear {
-            if !initialized {
-                localState = card.state ?? [:]
-                initialized = true
-            }
+        .onChange(of: card.id) { _, _ in
+            localState = card.state ?? [:]
         }
         .onChange(of: card.contentRev) { _, _ in
             if let remote = card.state {
@@ -138,6 +139,15 @@ struct SDUICardView: View {
                 for (k, v) in patch {
                     localState[k] = v
                 }
+            }
+            store.syncArtifactState(artifactID: card.id, state: localState, config: settings.config)
+
+        case "toggle_state":
+            guard let key = action.key, !key.isEmpty else { return }
+            Haptics.selection()
+            let cur = localState[key]?.boolValue ?? false
+            withAnimation(.snappy(duration: 0.2)) {
+                localState[key] = .bool(!cur)
             }
             store.syncArtifactState(artifactID: card.id, state: localState, config: settings.config)
 
@@ -603,11 +613,12 @@ private struct SDUINodeRenderer: View {
                                 .font(.system(size: 13, weight: selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? Theme.onAccent : Theme.secondaryInk)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 8)
                                 .background(
                                     selected ? Theme.accent : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -657,6 +668,7 @@ private struct SDUINodeRenderer: View {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .strokeBorder(isSel ? Theme.accent.opacity(0.55) : Theme.hairline, lineWidth: 0.75)
                             }
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -755,6 +767,7 @@ private struct SDUINodeRenderer: View {
                             .strokeBorder(Theme.hairline, lineWidth: 0.8)
                     }
                 }
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
             .buttonStyle(PressableStyle(scale: 0.98))
             .disabled(isSubmitBtn && isSubmitting)

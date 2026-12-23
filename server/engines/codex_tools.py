@@ -14,6 +14,7 @@ from ._common import (
 )
 from .claude_sdk import modelflare_web_search
 from .sdui import build_sdui_card
+from .skills import delete_user_skill, load_skill_text, save_user_skill
 
 
 def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tuple[str, bool]:
@@ -186,6 +187,35 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 user_id=inp.user_id,
                 memory_id=str(args.get("memory_id") or "").strip(),
             )
+
+        if tool_name == "load_skill":
+            return load_skill_text(
+                str(args.get("name") or ""),
+                file=str(args.get("file") or ""),
+                tools_mode=inp.tools_mode,
+                user_skills_dir=inp.user_skills_dir,
+            )
+
+        if tool_name == "manage_skill":
+            action = str(args.get("action") or "").strip().lower()
+            if action == "list":
+                return load_skill_text("list", tools_mode=inp.tools_mode, user_skills_dir=inp.user_skills_dir)
+            if inp.memory_read_only:
+                return "临时对话中无法修改自定义技能。", False
+            if action == "save":
+                ok, msg, _ = save_user_skill(
+                    inp.user_skills_dir,
+                    name=str(args.get("name") or ""),
+                    description=str(args.get("description") or ""),
+                    content=str(args.get("content") or ""),
+                    aliases=str(args.get("aliases") or ""),
+                    requires_full=bool(args.get("requires_full", False)),
+                )
+                return msg, ok
+            if action == "delete":
+                ok, msg = delete_user_skill(inp.user_skills_dir, str(args.get("name") or ""))
+                return msg, ok
+            return "action 必须是 save、delete 或 list。", False
 
         if tool_name == "update_memory":
             if not inp.memory_enabled:

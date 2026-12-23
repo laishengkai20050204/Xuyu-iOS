@@ -230,6 +230,8 @@ enum ToolStyle {
         if n == "mcp__xuyu__write_outbox_file" || n == "write_outbox_file" || n == "write_file" || n == "edit_file" { return "square.and.pencil" }
         if n == "mcp__xuyu__emit_artifact" || n == "emit_artifact" { return "paperclip" }
         if n == "mcp__xuyu__emit_ui" || n == "emit_ui" { return "square.grid.2x2" }
+        if n == "mcp__xuyu__load_skill" || n == "load_skill" { return "book.pages" }
+        if n == "mcp__xuyu__manage_skill" || n == "manage_skill" { return "wrench.and.screwdriver" }
         if n == "mcp__xuyu__emit_card" || n == "emit_card" { return "rectangle.grid.1x2" }
         if n == "mcp__xuyu__ask_user" || n == "ask_user" { return "questionmark.bubble" }
         if n == "mcp__xuyu__read_artifact_state" || n == "read_artifact_state" { return "arrow.triangle.2.circlepath" }
@@ -271,6 +273,8 @@ enum ToolStyle {
         case "mcp__xuyu__task_detail", "task_detail": return "任务详情"
         case "mcp__xuyu__emit_artifact", "emit_artifact": return "生成产物"
         case "mcp__xuyu__emit_ui", "emit_ui": return "生成原生界面"
+        case "mcp__xuyu__load_skill", "load_skill": return "加载技能"
+        case "mcp__xuyu__manage_skill", "manage_skill": return "管理技能"
         case "mcp__xuyu__emit_card", "emit_card": return "生成卡片"
         case "mcp__xuyu__ask_user", "ask_user": return "向你提问"
         case "mcp__xuyu__read_artifact_state", "read_artifact_state": return "读取交互状态"

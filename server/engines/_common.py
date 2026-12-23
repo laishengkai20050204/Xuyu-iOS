@@ -421,6 +421,15 @@ def build_system_instructions(
         f"想知道有哪些后台任务在跑，用 {tp}list_tasks 和 {tp}task_detail 查看，不要猜。",
         f"现在是 {time.strftime('%Y-%m-%d %H:%M')}（服务器时间）。",
     ])
+    from .skills import build_skills_catalog_line
+    skills_line = build_skills_catalog_line(
+        tools_mode=inp.tools_mode,
+        tool_prefix=tp,
+        user_skills_dir=inp.user_skills_dir,
+        allow_manage=(not inp.memory_read_only),
+    )
+    if skills_line:
+        lines.append(skills_line)
     if inp.custom_mcp_servers:
         names = "、".join(sorted(inp.custom_mcp_servers.keys()))
         lines.append(f"【用户已启用的自定义 MCP 服务】{names}（可直接调用这些服务暴露的工具完成任务）。")

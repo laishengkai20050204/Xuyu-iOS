@@ -93,6 +93,10 @@ ROUTES = [
     ("POST", re.compile(r"^/v2/memories/extract$"), "extract_memories"),
     ("PATCH", re.compile(rf"^/v2/memories/{ID_RE}$"), "update_memory"),
     ("DELETE", re.compile(rf"^/v2/memories/{ID_RE}$"), "delete_memory"),
+    ("GET", re.compile(r"^/v2/skills$"), "list_skills"),
+    ("POST", re.compile(r"^/v2/skills$"), "save_skill"),
+    ("GET", re.compile(rf"^/v2/skills/{ID_RE}$"), "get_skill"),
+    ("DELETE", re.compile(rf"^/v2/skills/{ID_RE}$"), "delete_skill"),
     ("GET", re.compile(r"^/v2/mcp$"), "list_mcp"),
     ("POST", re.compile(r"^/v2/mcp$"), "create_mcp"),
     ("POST", re.compile(r"^/v2/mcp/import$"), "import_mcp"),
@@ -311,6 +315,49 @@ class Handler(BaseHTTPRequestHandler):
             "data": items,
             "settings": self.store.get_memory_settings(),
         })
+
+    def r_list_skills(self, query):
+        from engines.skills import list_skills_dto
+        items = list_skills_dto(
+            tools_mode=self.user.tools_mode,
+            user_skills_dir=self.store.skills_root,
+            include_disabled=True,
+        )
+        self._send(200, {"data": items})
+
+    def r_get_skill(self, name, query):
+        from engines.skills import get_skill_detail_dto
+        item = get_skill_detail_dto(
+            name,
+            tools_mode=self.user.tools_mode,
+            user_skills_dir=self.store.skills_root,
+        )
+        if item is None:
+            return self._err(404, f"找不到名为「{name}」的技能。")
+        self._send(200, {"skill": item})
+
+    def r_save_skill(self, query):
+        from engines.skills import save_user_skill
+        body = self._body()
+        ok, msg, dto = save_user_skill(
+            self.store.skills_root,
+            name=str(body.get("name") or ""),
+            description=str(body.get("description") or ""),
+            content=str(body.get("content") or ""),
+            aliases=str(body.get("aliases") or ""),
+            requires_full=bool(body.get("requires_full", False)),
+            enabled=bool(body.get("enabled", True)),
+        )
+        if not ok:
+            return self._err(400, msg)
+        self._send(200, {"ok": True, "message": msg, "skill": dto})
+
+    def r_delete_skill(self, name, query):
+        from engines.skills import delete_user_skill
+        ok, msg = delete_user_skill(self.store.skills_root, name)
+        if not ok:
+            return self._err(404, msg)
+        self._send(200, {"ok": True, "message": msg})
 
     def r_create_memory(self, query):
         body = self._body()

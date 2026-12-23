@@ -740,7 +740,128 @@ def run_tests() -> None:
         assert acc_sdui and acc_sdui["kind"] == "sdui" and acc_sdui["card"]["ui"]["type"] == "vstack", acc_sdui
         merged_a, merged_c = st.merge_artifact_states("msg_sdui_1", [], [dict(sdui_card, ui=None)])
         assert merged_c[0]["ui"]["type"] == "vstack", merged_c
-        print("[PASS] emit_ui (SDUI) validator, security guardrails & artifact persistence")
+
+        # SDUI 别名改写（choice {label, value} 与 when / set_state 自动对齐）与 toggle_state 动作
+        alias_card, alias_msg = build_sdui_card(
+            title="视角切换",
+            ui_json=json.dumps({
+                "state": {"tab": "detail", "expanded": False},
+                "root": {
+                    "type": "vstack",
+                    "children": [
+                        {"type": "choice", "bind": "tab", "options": [{"label": "概览", "value": "overview"}, {"label": "详情", "value": "detail"}]},
+                        {"type": "text", "text": "详情内容", "when": {"eq": ["tab", "detail"]}},
+                        {"type": "button", "label": "回概览", "action": {"type": "set_state", "tab": "overview"}},
+                        {"type": "button", "label": "展开", "action": {"type": "toggle_state", "key": "expanded"}},
+                    ],
+                },
+            }, ensure_ascii=False),
+        )
+        assert alias_card is not None, alias_msg
+        assert alias_card["state"]["tab"] == "详情", alias_card["state"]
+        assert alias_card["ui"]["children"][1]["when"] == {"eq": ["tab", "详情"]}, alias_card["ui"]["children"][1]
+        assert alias_card["ui"]["children"][2]["action"] == {"type": "set_state", "patch": {"tab": "概览"}}, alias_card["ui"]["children"][2]
+        assert alias_card["ui"]["children"][3]["action"] == {"type": "toggle_state", "key": "expanded"}, alias_card["ui"]["children"][3]
+        print("[PASS] emit_ui (SDUI) validator, alias rewrite, security guardrails & artifact persistence")
+
+        # 12) 可扩展按需技能引擎（渐进式披露、三层发现、自定义增删、防路径穿越）与 Office 工具链实测
+        from engines.skills import (
+            build_skills_catalog_line,
+            delete_user_skill,
+            discover_skills,
+            get_skill_detail_dto,
+            list_skills_dto,
+            load_skill_text,
+            save_user_skill,
+        )
+        full_skills = discover_skills(tools_mode="full", user_skills_dir=st.skills_root, global_skills_dir="")
+        full_names = {s.name for s in full_skills}
+        assert {"docx", "xlsx", "pptx", "pdf"}.issubset(full_names), full_names
+        safe_skills = discover_skills(tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert not ({"docx", "xlsx", "pptx", "pdf"} & {s.name for s in safe_skills}), safe_skills
+
+        cat_line = build_skills_catalog_line(tools_mode="full", tool_prefix="mcp__xuyu__", user_skills_dir=st.skills_root)
+        assert "mcp__xuyu__load_skill" in cat_line and "mcp__xuyu__manage_skill" in cat_line
+        assert "OOXML" not in cat_line and len(cat_line) < 600, f"技能索引过长，浪费 Token: {len(cat_line)}"
+
+        # 按别名按需加载内置技能（验证占位符替换）
+        docx_body, docx_ok = load_skill_text("word", tools_mode="full", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert docx_ok and "office_tool.py" in docx_body and "{{OFFICE_TOOL}}" not in docx_body, docx_body[:200]
+
+        # 新增用户自定义技能（safe 模式也可用）+ 附带资源文件 + 路径穿越拦截 + 删除
+        ok_save, msg_save, dto_save = save_user_skill(
+            st.skills_root,
+            name="paper-polish",
+            description="学术论文中英文润色与结构检查",
+            content="先检查逻辑连贯性，再润色学术表达。",
+            aliases="polish, 润色",
+            requires_full=False,
+        )
+        assert ok_save and dto_save and dto_save["name"] == "paper-polish", (ok_save, msg_save)
+        with open(os.path.join(st.skills_root, "paper-polish", "checklist.md"), "w", encoding="utf-8") as f:
+            f.write("- 摘要明确贡献\n")
+        safe_after = discover_skills(tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert any(s.name == "paper-polish" for s in safe_after), safe_after
+        p_txt, p_ok = load_skill_text("润色", tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert p_ok and "逻辑连贯性" in p_txt and "checklist.md" in p_txt, p_txt
+        r_txt, r_ok = load_skill_text("paper-polish", file="checklist.md", tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert r_ok and "摘要明确贡献" in r_txt, r_txt
+        bad_txt, bad_ok = load_skill_text("paper-polish", file="../../xuyu.db", tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir="")
+        assert not bad_ok and "拒绝" in bad_txt, (bad_ok, bad_txt)
+        detail_dto = get_skill_detail_dto("paper-polish", tools_mode="safe", user_skills_dir=st.skills_root)
+        assert detail_dto and detail_dto["editable"] is True and "checklist.md" in detail_dto["resources"], detail_dto
+        assert any(x["name"] == "paper-polish" for x in list_skills_dto(tools_mode="safe", user_skills_dir=st.skills_root))
+        ok_del, _ = delete_user_skill(st.skills_root, "paper-polish")
+        assert ok_del
+        assert not any(s.name == "paper-polish" for s in discover_skills(tools_mode="safe", user_skills_dir=st.skills_root, global_skills_dir=""))
+
+        # 实测 office_tool.py（Excel LibreOffice 公式重算 + 中文 Word 渲染缩略图拼图）
+        office_tool = os.path.join(SERVER_DIR, "skills", "scripts", "office_tool.py")
+        if os.path.isfile(office_tool) and shutil.which("soffice") and shutil.which("pdftoppm"):
+            import subprocess
+            import openpyxl
+            import docx as py_docx
+
+            off_dir = os.path.join(tmp, "office_test")
+            os.makedirs(off_dir, exist_ok=True)
+
+            # Excel 公式重算
+            xlsx_path = os.path.join(off_dir, "budget.xlsx")
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "预算"
+            ws.append(["项目", "金额"])
+            ws.append(["服务器", 120])
+            ws.append(["域名", 80])
+            ws.append(["合计", "=SUM(B2:B3)"])
+            wb.save(xlsx_path)
+
+            res_x = subprocess.run(
+                [sys.executable, office_tool, "recalc-xlsx", xlsx_path, "--in-place"],
+                capture_output=True, text=True, timeout=60, check=True,
+            )
+            xr = json.loads(res_x.stdout)
+            assert xr["ok"] is True and xr["error_count"] == 0 and xr["total_formulas"] == 1, xr
+            wb_check = openpyxl.load_workbook(xlsx_path, data_only=True)
+            assert wb_check["预算"]["B4"].value == 200, wb_check["预算"]["B4"].value
+
+            # 中文 Word 转 PDF + 缩略图拼图
+            docx_path = os.path.join(off_dir, "report.docx")
+            d = py_docx.Document()
+            d.add_heading("絮语办公引擎自检", level=1)
+            d.add_paragraph("测试 Noto Sans CJK SC 中文渲染与无头排版验收。")
+            d.save(docx_path)
+
+            ren_dir = os.path.join(off_dir, "render_out")
+            res_d = subprocess.run(
+                [sys.executable, office_tool, "render", docx_path, ren_dir, "--grid", "--dpi", "96"],
+                capture_output=True, text=True, timeout=60, check=True,
+            )
+            dr = json.loads(res_d.stdout)
+            assert dr["ok"] is True and dr["total_pages"] >= 1 and os.path.isfile(dr["grid"]), dr
+            print("[PASS] on-demand skills engine + LibreOffice/Poppler Office pipeline")
+        else:
+            print("[PASS] on-demand skills engine (office CLI skipped)")
 
         st.db.close()
         st_safe.db.close()

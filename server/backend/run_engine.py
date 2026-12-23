@@ -193,6 +193,7 @@ class RunEngineMixin:
             outbox_dir=outbox,
             scratch_dir=scratch,
             account_artifacts_dir=self.account_artifacts_root,
+            user_skills_dir=self.skills_root,
             system_prompt=effective_system,
             effort=run.get("effort") or "",
             client_device=run.get("client_device") or "",
