@@ -26,7 +26,12 @@ struct ChatScreen: View {
     @State private var selectingText: SelectTextPayload? = nil
     @State private var showWorkspaceFiles = false
     @State private var pendingJumpID: String? = nil
-    @State private var initialScrollTask: Task<Void, Never>? = nil
+    @State private var isPinningInitialBottom = false
+    @State private var pinHopCount = 0
+    @State private var activePinConvID: String? = nil
+    @State private var pinHopTask: Task<Void, Never>? = nil
+    @State private var pinDeadlineTask: Task<Void, Never>? = nil
+    @State private var lastDistToBottom: CGFloat = 0
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -46,6 +51,7 @@ struct ChatScreen: View {
             ZStack {
                 AmbientBackground()
 
+                let viewConvID = store.currentID
                 ScrollViewReader { proxy in
                     ScrollView {
                         if messages.isEmpty {
@@ -150,10 +156,26 @@ struct ChatScreen: View {
                         }
                     ))
                     .softScrollEdge([.top, .bottom])
-                    .modifier(ScrollTrackingModifier(atBottom: $atBottom, autoScroll: $autoScroll))
+                    .modifier(ScrollTrackingModifier(
+                        atBottom: $atBottom,
+                        autoScroll: $autoScroll,
+                        suppressAtBottomFlip: isPinningInitialBottom,
+                        onMetricsChanged: { dist, contentHeight in
+                            lastDistToBottom = dist
+                            handleInitialBottomMetrics(
+                                dist: dist,
+                                contentHeight: contentHeight,
+                                proxy: proxy,
+                                convID: viewConvID
+                            )
+                        },
+                        onUserScrollBegan: {
+                            stopInitialBottomPin()
+                        }
+                    ))
                     .overlay(alignment: .bottom) {
                         ZStack {
-                            if !atBottom && !messages.isEmpty {
+                            if !atBottom && !isPinningInitialBottom && !messages.isEmpty {
                                 Button {
                                     Haptics.soft()
                                     autoScroll = true
@@ -180,13 +202,11 @@ struct ChatScreen: View {
                     }
                     .onChange(of: autoScroll) { _, enabled in
                         if !enabled {
-                            initialScrollTask?.cancel()
-                            initialScrollTask = nil
+                            stopInitialBottomPin()
                         }
                     }
                     .onChange(of: store.sendPulse) { _, _ in
-                        initialScrollTask?.cancel()
-                        initialScrollTask = nil
+                        stopInitialBottomPin()
                         autoScroll = true
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 30_000_000)
@@ -225,28 +245,29 @@ struct ChatScreen: View {
                             pendingJumpID = target
                             attemptPendingJump(proxy: proxy)
                         } else if !messages.isEmpty {
-                            scheduleInitialScrollToBottom(proxy: proxy)
+                            beginInitialBottomPin(proxy: proxy, convID: viewConvID)
                         }
                     }
                     .onDisappear {
-                        initialScrollTask?.cancel()
-                        initialScrollTask = nil
+                        // 仅当离开的是当前正在贴底的会话时才取消，防止旧 ScrollView 的 onDisappear 误杀新会话的贴底任务
+                        if activePinConvID == viewConvID {
+                            stopInitialBottomPin()
+                        }
                     }
                     .onChange(of: store.current?.loaded ?? false) { _, loaded in
                         guard loaded, pendingJumpID == nil, !messages.isEmpty else { return }
                         autoScroll = true
                         editingMessage = nil
-                        scheduleInitialScrollToBottom(proxy: proxy)
+                        beginInitialBottomPin(proxy: proxy, convID: viewConvID)
                     }
                     .onChange(of: messages.isEmpty) { wasEmpty, isEmpty in
                         if wasEmpty && !isEmpty && pendingJumpID == nil && autoScroll {
-                            scheduleInitialScrollToBottom(proxy: proxy)
+                            beginInitialBottomPin(proxy: proxy, convID: viewConvID)
                         }
                     }
                     .onChange(of: jumpTargetID) { _, target in
                         guard let target, !target.isEmpty else { return }
-                        initialScrollTask?.cancel()
-                        initialScrollTask = nil
+                        stopInitialBottomPin()
                         jumpTargetID = nil
                         pendingJumpID = target
                         attemptPendingJump(proxy: proxy)
@@ -254,10 +275,12 @@ struct ChatScreen: View {
                     .onChange(of: messages.count) { _, _ in
                         if pendingJumpID != nil {
                             attemptPendingJump(proxy: proxy)
+                        } else if isPinningInitialBottom && !messages.isEmpty {
+                            beginInitialBottomPin(proxy: proxy, convID: viewConvID)
                         }
                     }
                 }
-                .id(store.currentID ?? "__new__")
+                .id(viewConvID ?? "__new__")
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 InputBar(
@@ -431,31 +454,101 @@ struct ChatScreen: View {
         }
     }
 
-    /// 无动画一次性定位到会话底部（避免 LazyVStack + defaultScrollAnchor(.bottom) 在 iOS 18+/26 下因高度重估引发的上下往复震荡）
-    private func scheduleInitialScrollToBottom(proxy: ScrollViewProxy) {
-        initialScrollTask?.cancel()
-        let targetConvID = store.currentID
-        initialScrollTask = Task { @MainActor in
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
-            // 等首屏 Markdown / 卡片排版稳定后再做最多一次无动画贴底校准；用户已滑动则立刻跳过
-            try? await Task.sleep(nanoseconds: 90_000_000)
+    /// 闭环无动画贴底：针对 LazyVStack 离屏行高度估算偏小导致单次 scrollTo 停在中间的问题，
+    /// 结合 onScrollGeometryChange 真实距底距离迭代无动画逼近至底部（最多 10 跳 / 850ms 硬上限，用户触碰立刻终止，零振荡）。
+    private func beginInitialBottomPin(proxy: ScrollViewProxy, convID: String?) {
+        pinHopTask?.cancel()
+        pinDeadlineTask?.cancel()
+        activePinConvID = convID
+        isPinningInitialBottom = true
+        pinHopCount = 0
+        atBottom = true
+        autoScroll = true
+
+        // 首帧与次帧无动画跳底，触发 LazyVStack 实例化尾部消息并回报真实 contentSize
+        pinHopTask = Task { @MainActor in
+            jumpToBottomWithoutAnimation(proxy: proxy)
+            try? await Task.sleep(nanoseconds: 35_000_000)
             guard !Task.isCancelled,
-                  store.currentID == targetConvID,
+                  isPinningInitialBottom,
+                  activePinConvID == convID,
+                  store.currentID == convID,
                   pendingJumpID == nil,
-                  autoScroll,
                   !messages.isEmpty else { return }
-            if !atBottom {
-                var tx2 = Transaction()
-                tx2.disablesAnimations = true
-                withTransaction(tx2) {
-                    proxy.scrollTo("bottom", anchor: .bottom)
+            jumpToBottomWithoutAnimation(proxy: proxy)
+
+            // iOS 17 兜底（无 onScrollGeometryChange 时再补两次渐进落底）
+            if #unavailable(iOS 18.0) {
+                for delayMs in [110, 260] {
+                    try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+                    guard !Task.isCancelled, isPinningInitialBottom, activePinConvID == convID else { return }
+                    jumpToBottomWithoutAnimation(proxy: proxy)
                 }
             }
-            initialScrollTask = nil
+        }
+
+        schedulePinDeadline(afterMs: 850, convID: convID)
+    }
+
+    private func handleInitialBottomMetrics(dist: CGFloat, contentHeight: CGFloat, proxy: ScrollViewProxy, convID: String?) {
+        guard isPinningInitialBottom,
+              activePinConvID == convID,
+              store.currentID == convID,
+              pendingJumpID == nil,
+              !messages.isEmpty else { return }
+
+        guard contentHeight > 40 else { return }
+
+        if dist <= 16 {
+            // 已稳稳贴底：给图片 / 内联卡片留 240ms 静默观察期，若无继续撑高则自动结束贴底窗
+            schedulePinDeadline(afterMs: 240, convID: convID)
+            return
+        }
+
+        guard pinHopCount < 10 else {
+            stopInitialBottomPin()
+            return
+        }
+        pinHopCount += 1
+        pinHopTask?.cancel()
+        pinHopTask = Task { @MainActor in
+            // 隔一帧再跳，避免被 SwiftUI 与同一布局周期内的上一次 scrollTo 合并忽略
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard !Task.isCancelled,
+                  isPinningInitialBottom,
+                  activePinConvID == convID,
+                  store.currentID == convID,
+                  pendingJumpID == nil,
+                  !messages.isEmpty else { return }
+            jumpToBottomWithoutAnimation(proxy: proxy)
+        }
+    }
+
+    private func schedulePinDeadline(afterMs: UInt64, convID: String?) {
+        pinDeadlineTask?.cancel()
+        pinDeadlineTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: afterMs * 1_000_000)
+            guard !Task.isCancelled, activePinConvID == convID else { return }
+            stopInitialBottomPin()
+        }
+    }
+
+    private func stopInitialBottomPin() {
+        pinHopTask?.cancel()
+        pinHopTask = nil
+        pinDeadlineTask?.cancel()
+        pinDeadlineTask = nil
+        if isPinningInitialBottom {
+            isPinningInitialBottom = false
+            atBottom = lastDistToBottom <= 80
+        }
+    }
+
+    private func jumpToBottomWithoutAnimation(proxy: ScrollViewProxy) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            proxy.scrollTo("bottom", anchor: .bottom)
         }
     }
 
@@ -593,22 +686,39 @@ struct EmptyState: View {
     }
 }
 
+private struct ScrollBottomMetrics: Equatable {
+    let distToBottom: CGFloat
+    let contentHeight: CGFloat
+}
+
 struct ScrollTrackingModifier: ViewModifier {
     @Binding var atBottom: Bool
     @Binding var autoScroll: Bool
+    var suppressAtBottomFlip: Bool = false
+    var onMetricsChanged: ((_ distToBottom: CGFloat, _ contentHeight: CGFloat) -> Void)? = nil
+    var onUserScrollBegan: (() -> Void)? = nil
     @State private var userInteracting = false
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
-                .onScrollGeometryChange(for: CGFloat.self) { geo in
-                    // 内容不足一屏时恒视为处于底部；其余返回距底部的量化像素距离（减少微小浮点抖动触发）
+                .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                    let quantizedH = (geo.contentSize.height / 8).rounded() * 8
                     if geo.contentSize.height <= geo.visibleRect.height + 24 {
-                        return 0
+                        return ScrollBottomMetrics(distToBottom: 0, contentHeight: quantizedH)
                     }
                     let dist = max(0, geo.contentSize.height - geo.visibleRect.maxY)
-                    return (dist / 8).rounded() * 8
-                } action: { _, dist in
+                    return ScrollBottomMetrics(
+                        distToBottom: (dist / 8).rounded() * 8,
+                        contentHeight: quantizedH
+                    )
+                } action: { _, metrics in
+                    let dist = metrics.distToBottom
+                    onMetricsChanged?(dist, metrics.contentHeight)
+
+                    if suppressAtBottomFlip {
+                        return
+                    }
                     // 滞回阈值（离开 >140pt，回到底部 <48pt），彻底杜绝临界线附近反复翻转
                     let nextAtBottom: Bool
                     if atBottom {
@@ -626,7 +736,11 @@ struct ScrollTrackingModifier: ViewModifier {
                     }
                 }
                 .onScrollPhaseChange { _, newPhase in
-                    userInteracting = (newPhase == .interacting || newPhase == .tracking)
+                    let interacting = (newPhase == .interacting || newPhase == .tracking)
+                    if interacting && !userInteracting {
+                        onUserScrollBegan?()
+                    }
+                    userInteracting = interacting
                     if userInteracting && !atBottom {
                         autoScroll = false
                     }
