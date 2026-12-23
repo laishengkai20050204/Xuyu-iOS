@@ -96,6 +96,7 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/skills$"), "list_skills"),
     ("POST", re.compile(r"^/v2/skills$"), "save_skill"),
     ("GET", re.compile(rf"^/v2/skills/{ID_RE}$"), "get_skill"),
+    ("PATCH", re.compile(rf"^/v2/skills/{ID_RE}$"), "toggle_skill"),
     ("DELETE", re.compile(rf"^/v2/skills/{ID_RE}$"), "delete_skill"),
     ("GET", re.compile(r"^/v2/mcp$"), "list_mcp"),
     ("POST", re.compile(r"^/v2/mcp$"), "create_mcp"),
@@ -134,6 +135,7 @@ ROUTES = [
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/unpromote$"), "unpromote_artifact"),
     ("PATCH", re.compile(rf"^/v2/artifacts/{ID_RE}/state$"), "artifact_state"),
     ("POST", re.compile(rf"^/v2/artifacts/{ID_RE}/submit$"), "artifact_submit"),
+    ("GET", re.compile(rf"^/v2/artifacts/{ID_RE}/export$"), "artifact_export"),
     ("GET", re.compile(r"^/v2/conversations$"), "list"),
     ("GET", re.compile(r"^/v2/search$"), "search_conversations"),
     ("GET", re.compile(rf"^/v2/conversations/{ID_RE}$"), "get"),
@@ -322,6 +324,7 @@ class Handler(BaseHTTPRequestHandler):
             tools_mode=self.user.tools_mode,
             user_skills_dir=self.store.skills_root,
             include_disabled=True,
+            disabled_skills=set(self.store.get_disabled_skills()),
         )
         self._send(200, {"data": items})
 
@@ -331,14 +334,31 @@ class Handler(BaseHTTPRequestHandler):
             name,
             tools_mode=self.user.tools_mode,
             user_skills_dir=self.store.skills_root,
+            disabled_skills=set(self.store.get_disabled_skills()),
         )
         if item is None:
             return self._err(404, f"找不到名为「{name}」的技能。")
         self._send(200, {"skill": item})
 
+    def r_toggle_skill(self, name, query):
+        from engines.skills import get_skill_detail_dto
+        body = self._body()
+        enabled = bool(body.get("enabled", True))
+        disabled_list = self.store.set_skill_enabled(name, enabled)
+        item = get_skill_detail_dto(
+            name,
+            tools_mode=self.user.tools_mode,
+            user_skills_dir=self.store.skills_root,
+            disabled_skills=set(disabled_list),
+        )
+        if item is None:
+            return self._err(404, f"找不到名为「{name}」的技能。")
+        self._send(200, {"ok": True, "skill": item})
+
     def r_save_skill(self, query):
         from engines.skills import save_user_skill
         body = self._body()
+        req_enabled = bool(body.get("enabled", True))
         ok, msg, dto = save_user_skill(
             self.store.skills_root,
             name=str(body.get("name") or ""),
@@ -346,10 +366,12 @@ class Handler(BaseHTTPRequestHandler):
             content=str(body.get("content") or ""),
             aliases=str(body.get("aliases") or ""),
             requires_full=bool(body.get("requires_full", False)),
-            enabled=bool(body.get("enabled", True)),
+            enabled=req_enabled,
         )
         if not ok:
             return self._err(400, msg)
+        if dto and dto.get("name"):
+            self.store.set_skill_enabled(dto["name"], req_enabled)
         self._send(200, {"ok": True, "message": msg, "skill": dto})
 
     def r_delete_skill(self, name, query):
@@ -357,6 +379,7 @@ class Handler(BaseHTTPRequestHandler):
         ok, msg = delete_user_skill(self.store.skills_root, name)
         if not ok:
             return self._err(404, msg)
+        self.store.set_skill_enabled(name, True)
         self._send(200, {"ok": True, "message": msg})
 
     def r_create_memory(self, query):
@@ -808,6 +831,35 @@ class Handler(BaseHTTPRequestHandler):
             )
             row = dict(st.db.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone())
         self._send(201, {"file": file_dto(row)})
+
+    def r_artifact_export(self, artifact_id, query):
+        from urllib.parse import quote
+        from engines.live_doc import compose_effective_markdown, export_live_doc
+
+        st = self.store
+        row = st.q1("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
+        if not row or row.get("kind") != "doc":
+            return self._err(404, "找不到对应的活文档。")
+        fmt = ((query.get("format") or ["docx"])[0] or "docx").strip().lower()
+        spec = _loads_json(row.get("spec_json"), {})
+        state = _loads_json(row.get("state_json"), {})
+        title = row.get("title") or "未命名文档"
+        md = compose_effective_markdown(spec, state, title=title)
+        try:
+            data, mime, filename = export_live_doc(title, md, fmt=fmt)
+        except ValueError as ve:
+            return self._err(400, str(ve))
+        except Exception as e:
+            log(f"[export] artifact={artifact_id} fmt={fmt} err={e}")
+            return self._err(500, f"导出失败：{e}")
+
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     def r_get_file(self, file_id, query):
         st = self.store

@@ -388,6 +388,171 @@ extension BackendAPI {
     static func clearProjectMemories(projectID: String, config: APIConfig) async throws {
         _ = try await call("POST", "/projects/\(projectID)/memories/clear", config: config, body: Data("{}".utf8), as: OK.self)
     }
+
+    // MARK: - 按需技能库（Skills）管理
+
+    private struct SkillListRespDTO: Decodable {
+        let data: [SkillItem]
+    }
+
+    private struct SkillDetailRespDTO: Decodable {
+        let skill: SkillDetailItem
+    }
+
+    private struct SkillSaveRespDTO: Decodable {
+        let ok: Bool
+        let message: String?
+        let skill: SkillItem?
+    }
+
+    static func listSkills(config: APIConfig) async throws -> [SkillItem] {
+        try await call("GET", "/skills", config: config, as: SkillListRespDTO.self).data
+    }
+
+    static func getSkill(name: String, config: APIConfig) async throws -> SkillDetailItem {
+        let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        return try await call("GET", "/skills/\(enc)", config: config, as: SkillDetailRespDTO.self).skill
+    }
+
+    static func toggleSkill(name: String, enabled: Bool, config: APIConfig) async throws -> SkillDetailItem {
+        let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        return try await call("PATCH", "/skills/\(enc)", config: config, body: body, as: SkillDetailRespDTO.self).skill
+    }
+
+    static func saveSkill(
+        name: String,
+        description: String,
+        content: String,
+        aliases: String = "",
+        requiresFull: Bool = false,
+        enabled: Bool = true,
+        config: APIConfig
+    ) async throws -> SkillItem? {
+        let payload: [String: Any] = [
+            "name": name,
+            "description": description,
+            "content": content,
+            "aliases": aliases,
+            "requires_full": requiresFull,
+            "enabled": enabled,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await call("POST", "/skills", config: config, body: body, as: SkillSaveRespDTO.self).skill
+    }
+
+    static func deleteSkill(name: String, config: APIConfig) async throws {
+        let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        _ = try await call("DELETE", "/skills/\(enc)", config: config, as: OK.self)
+    }
+
+    // MARK: - 活文档一键导出（Word / PDF / Markdown）
+
+    static func exportArtifactDoc(
+        artifactID: String,
+        title: String,
+        format: String,
+        config: APIConfig
+    ) async throws -> URL {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        let cleanFmt = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ext = cleanFmt == "pdf" ? "pdf" : (cleanFmt == "md" ? "md" : "docx")
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xuyu-doc-exports/\(artifactID)", isDirectory: true)
+        let badChars = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n")
+        let safeStem = title
+            .components(separatedBy: badChars)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = (safeStem.isEmpty ? "xuyu_doc" : String(safeStem.prefix(48))) + ".\(ext)"
+        let dest = dir.appendingPathComponent(finalName)
+
+        var req = URLRequest(url: try url("/artifacts/\(artifactID)/export?format=\(ext)", config: config))
+        req.httpMethod = "GET"
+        req.timeoutInterval = 120
+        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        let (tempURL, response) = try await ChatAPI.session.download(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            let msg = (try? String(contentsOf: tempURL, encoding: .utf8)) ?? "导出失败（HTTP \(http.statusCode)）"
+            throw APIError.http(http.statusCode, msg)
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        return dest
+    }
+}
+
+// MARK: - 按需技能库数据模型
+
+struct SkillItem: Identifiable, Codable, Equatable {
+    var id: String { name }
+    var name: String
+    var description: String
+    var aliases: [String]
+    var source: String          // builtin / global / user
+    var requiresFull: Bool
+    var enabled: Bool
+    var editable: Bool
+    var resources: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, aliases, source, enabled, editable, resources
+        case requiresFull = "requires_full"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        aliases = (try? c.decodeIfPresent([String].self, forKey: .aliases)) ?? []
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "builtin"
+        requiresFull = (try? c.decodeIfPresent(Bool.self, forKey: .requiresFull)) ?? false
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        editable = (try? c.decodeIfPresent(Bool.self, forKey: .editable)) ?? (source == "user")
+        resources = (try? c.decodeIfPresent([String].self, forKey: .resources)) ?? []
+    }
+
+    var sourceLabel: String {
+        switch source {
+        case "user": return "自定义"
+        case "global": return "全局"
+        default: return "内置"
+        }
+    }
+
+    var iconName: String {
+        switch name {
+        case "docx": return "doc.text"
+        case "xlsx": return "tablecells"
+        case "pptx": return "rectangle.on.rectangle"
+        case "pdf": return "doc.richtext"
+        case "live-doc": return "doc.badge.gearshape"
+        case "research-report": return "chart.xyaxis.line"
+        default: return source == "user" ? "sparkles" : "book.pages"
+        }
+    }
+}
+
+struct SkillDetailItem: Identifiable, Codable, Equatable {
+    var id: String { name }
+    var name: String
+    var description: String
+    var aliases: [String]
+    var source: String
+    var requiresFull: Bool
+    var enabled: Bool
+    var editable: Bool
+    var resources: [String]
+    var content: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, aliases, source, enabled, editable, resources, content
+        case requiresFull = "requires_full"
+    }
 }
 
 struct RecallRunResponse: Decodable {

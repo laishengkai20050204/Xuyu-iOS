@@ -66,6 +66,33 @@ class UserStore(
         self.live_runs: dict[str, dict] = {}
         self._init_db()
 
+    def get_disabled_skills(self) -> list[str]:
+        row = self.q1("SELECT value FROM user_prefs WHERE key='skills.disabled'")
+        if not row:
+            return []
+        try:
+            arr = json.loads(row["value"])
+            if isinstance(arr, list):
+                return sorted({str(x).strip().lower() for x in arr if str(x).strip()})
+        except Exception:
+            pass
+        return []
+
+    def set_skill_enabled(self, name: str, enabled: bool) -> list[str]:
+        slug = (name or "").strip().lower()
+        cur = set(self.get_disabled_skills())
+        if slug:
+            if enabled:
+                cur.discard(slug)
+            else:
+                cur.add(slug)
+        ordered = sorted(cur)
+        self.x(
+            "INSERT OR REPLACE INTO user_prefs(key, value, updated_at) VALUES(?,?,?)",
+            ("skills.disabled", json.dumps(ordered, ensure_ascii=False), time.time()),
+        )
+        return ordered
+
     def _init_db(self):
         os.makedirs(self.root_dir, exist_ok=True)
         os.makedirs(os.path.join(self.workspaces_root, "_staging"), exist_ok=True)

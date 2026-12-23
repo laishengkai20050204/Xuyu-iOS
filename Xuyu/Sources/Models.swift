@@ -234,9 +234,71 @@ struct CardItem: Identifiable, Codable, Equatable {
     var checked: Bool?
 }
 
+// MARK: - 絮语活文档（Xuyu Docs：原生阅读、按段批注/轻编辑与导出）
+
+struct LiveDocBlock: Identifiable, Codable, Equatable {
+    var id: String
+    var kind: String           // heading / paragraph / list / quote / code / table / divider
+    var text: String
+    var raw: String
+    var level: Int?
+    var lang: String?
+
+    init(id: String, kind: String, text: String, raw: String, level: Int? = nil, lang: String? = nil) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.raw = raw
+        self.level = level
+        self.lang = lang
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "paragraph"
+        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        raw = (try? c.decodeIfPresent(String.self, forKey: .raw)) ?? text
+        level = try? c.decodeIfPresent(Int.self, forKey: .level)
+        lang = try? c.decodeIfPresent(String.self, forKey: .lang)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, raw, level, lang
+    }
+}
+
+struct LiveDocPayload: Codable, Equatable {
+    var markdown: String
+    var blocks: [LiveDocBlock]
+    var wordCount: Int
+    var sectionCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case markdown, blocks
+        case wordCount = "word_count"
+        case sectionCount = "section_count"
+    }
+
+    init(markdown: String, blocks: [LiveDocBlock], wordCount: Int = 0, sectionCount: Int = 0) {
+        self.markdown = markdown
+        self.blocks = blocks
+        self.wordCount = wordCount
+        self.sectionCount = sectionCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        markdown = (try? c.decodeIfPresent(String.self, forKey: .markdown)) ?? ""
+        blocks = (try? c.decodeIfPresent([LiveDocBlock].self, forKey: .blocks)) ?? []
+        wordCount = (try? c.decodeIfPresent(Int.self, forKey: .wordCount)) ?? markdown.count
+        sectionCount = (try? c.decodeIfPresent(Int.self, forKey: .sectionCount)) ?? 0
+    }
+}
+
 struct ArtifactCard: Identifiable, Codable, Equatable {
     var id: String
-    var type: String           // sdui / form / metrics / key_value / checklist
+    var type: String           // sdui / doc / form / metrics / key_value / checklist
     var scope: String?         // session / account
     var mode: String?          // static / synced / prompt
     var status: String?        // open / submitted
@@ -246,12 +308,13 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
     var items: [CardItem]
     var fields: [FormField]?
     var ui: SDUINode?
+    var doc: LiveDocPayload?
     var state: [String: JSONValue]?
     var stateRev: Int?
     var contentRev: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id, type, scope, mode, status, title, description, items, fields, ui, state
+        case id, type, scope, mode, status, title, description, items, fields, ui, doc, state
         case submitLabel = "submit_label"
         case stateRev = "state_rev"
         case contentRev = "content_rev"
@@ -268,6 +331,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
          items: [CardItem] = [],
          fields: [FormField]? = nil,
          ui: SDUINode? = nil,
+         doc: LiveDocPayload? = nil,
          state: [String: JSONValue]? = nil,
          stateRev: Int? = 1,
          contentRev: Int? = 1) {
@@ -282,6 +346,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         self.items = items
         self.fields = fields
         self.ui = ui
+        self.doc = doc
         self.state = state
         self.stateRev = stateRev
         self.contentRev = contentRev
@@ -300,6 +365,7 @@ struct ArtifactCard: Identifiable, Codable, Equatable {
         items = (try? c.decodeIfPresent([CardItem].self, forKey: .items)) ?? []
         fields = try? c.decodeIfPresent([FormField].self, forKey: .fields)
         ui = try? c.decodeIfPresent(SDUINode.self, forKey: .ui)
+        doc = try? c.decodeIfPresent(LiveDocPayload.self, forKey: .doc)
         state = try? c.decodeIfPresent([String: JSONValue].self, forKey: .state)
         stateRev = try? c.decodeIfPresent(Int.self, forKey: .stateRev)
         contentRev = try? c.decodeIfPresent(Int.self, forKey: .contentRev)
@@ -385,6 +451,7 @@ struct AccountArtifact: Identifiable, Codable, Equatable {
         if let f = file { return f.iconName }
         switch kind {
         case "sdui": return "square.grid.2x2"
+        case "doc": return "doc.richtext"
         case "html": return "sparkles.rectangle.stack"
         case "svg": return "scribble.variable"
         case "checklist": return "checklist"
@@ -397,6 +464,7 @@ struct AccountArtifact: Identifiable, Codable, Equatable {
     var kindLabel: String {
         switch kind {
         case "sdui": return "原生交互卡片"
+        case "doc": return "絮语活文档"
         case "html": return "交互微应用"
         case "svg": return "矢量图表"
         case "checklist": return "待办清单"

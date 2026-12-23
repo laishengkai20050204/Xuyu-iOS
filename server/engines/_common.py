@@ -409,6 +409,7 @@ def build_system_instructions(
         "      * window.xuyu.setState(obj)：自定义状态变更时调用，350ms 防抖静默同步到服务器，下一轮你能直接看到；",
         "      * window.xuyu.submit(payload, summary)：用户点击页面内确认/提交按钮时调用，静默落库并立刻带着最新状态唤醒你继续执行（聊天界面不产生多余气泡）。",
         f"  - 【优先用原生界面 emit_ui】凡是需要展示指标看板、键值摘要、进度条、趋势曲线/柱状图（原生 Swift Charts）、可勾选待办清单、多 Tab 切换或轻量参数控制面板时，优先直接调用 {tp}emit_ui 输出极简原生 SDUI 卡片（加载零延迟、自动锁死曜石黑白灰主题，状态自动同步）；仅当需要外部 iframe、自定义 Canvas/SVG 绘图或高度自由的独立网页微应用时，再用 {tp}emit_artifact 交付 HTML。",
+        f"  - 【长文协作优先用活文档 emit_doc】凡是撰写、起草或反复迭代方案、文章、论文草稿、报告、纪要或长篇文档时，优先直接调用 {tp}emit_doc 输出絮语原生活文档（支持用户在手机上按段阅读、留批注、轻编辑、一键唤醒你按 artifact_id 原地修订升级 v1→v2，并一键导出精美中文 Word / PDF）。",
         f"  - 【硬性规则·交互式提问】凡是需要向用户澄清需求、收集 2 个及以上偏好/参数、让用户做方案选择，或在执行高危/耗时操作前征求确认时，禁止在回复正文里用纯文本列出 1/2/3 问题让用户打字回答！必须直接调用 {tp}ask_user 弹出原生表单卡片（单选/多选/滑块/开关/文本），调用成功后只用一句话简短提示用户在卡片中点选提交，立刻结束本轮回复等待续跑；用户点选提交后你会直接收到最新状态并无缝接话，不要向用户复述原始 JSON。",
         "  - 会话工件 vs 账号工件（scope 解耦）：",
         "      * 默认 scope=\"session\"（随本对话存在、删对话即清理），适合临时分析图表、提问表单（ask_user）、一次性报告；",
@@ -427,6 +428,7 @@ def build_system_instructions(
         tool_prefix=tp,
         user_skills_dir=inp.user_skills_dir,
         allow_manage=(not inp.memory_read_only),
+        disabled_skills=set(inp.disabled_skills or ()),
     )
     if skills_line:
         lines.append(skills_line)

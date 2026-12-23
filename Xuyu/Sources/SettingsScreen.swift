@@ -16,6 +16,8 @@ struct SettingsScreen: View {
     @State private var mcpAllowStdio = false
     @State private var memoryCount: Int = 0
     @State private var memoryEnabled: Bool = true
+    @State private var skillCount: Int = 0
+    @State private var enabledSkillCount: Int = 0
     @State private var usageSummary: UsageSummaryResponse? = nil
 
     private var usageRowSubtitle: String {
@@ -104,6 +106,21 @@ struct SettingsScreen: View {
                                     tint: Theme.accent,
                                     title: "自定义 MCP",
                                     subtitle: enabledMCPCount > 0 ? "已启用 \(enabledMCPCount) 个" : (mcpServers.isEmpty ? "未配置" : "共 \(mcpServers.count) 个")
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            rowDivider
+
+                            NavigationLink {
+                                SkillsSettingsView(skillCount: $skillCount, enabledSkillCount: $enabledSkillCount)
+                                    .environment(settings)
+                            } label: {
+                                navRow(
+                                    icon: "book.pages.fill",
+                                    tint: Theme.accent,
+                                    title: "技能库（Skills）",
+                                    subtitle: skillCount > 0 ? "已启用 \(enabledSkillCount)/\(skillCount)" : "按需加载"
                                 )
                             }
                             .buttonStyle(.plain)
@@ -426,6 +443,10 @@ struct SettingsScreen: View {
         if let mem = try? await BackendAPI.listMemories(config: settings.config) {
             memoryCount = mem.data.count
             memoryEnabled = mem.settings.enabled
+        }
+        if let sk = try? await BackendAPI.listSkills(config: settings.config) {
+            skillCount = sk.count
+            enabledSkillCount = sk.filter(\.enabled).count
         }
         if let usg = try? await BackendAPI.getUsageSummary(days: 30, config: settings.config) {
             usageSummary = usg

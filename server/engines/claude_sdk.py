@@ -65,6 +65,7 @@ from ._common import (
     validate_url_target,
     write_memory_text,
 )
+from .live_doc import build_live_doc_card
 from .sdui import build_sdui_card
 from .skills import delete_user_skill, load_skill_text, save_user_skill
 
@@ -88,6 +89,7 @@ PRIMARY = {
     "mcp__xuyu__write_outbox_file": "filename",
     "mcp__xuyu__emit_artifact": "title",
     "mcp__xuyu__emit_ui": "title",
+    "mcp__xuyu__emit_doc": "title",
     "mcp__xuyu__load_skill": "name",
     "mcp__xuyu__manage_skill": "name",
     "mcp__xuyu__ask_user": "title",
@@ -114,6 +116,7 @@ TOOL_LABELS = {
     "mcp__xuyu__task_detail": "任务详情",
     "mcp__xuyu__emit_artifact": "生成产物",
     "mcp__xuyu__emit_ui": "生成原生界面",
+    "mcp__xuyu__emit_doc": "生成活文档",
     "mcp__xuyu__load_skill": "加载技能",
     "mcp__xuyu__manage_skill": "管理技能",
     "mcp__xuyu__ask_user": "向你提问",
@@ -923,6 +926,28 @@ class ClaudeSDKAgent(AgentEngine):
             return {"content": [{"type": "text", "text": res}]}
 
         @tool(
+            "emit_doc",
+            "向用户的 iPhone 手机端交付一篇絮语原生活文档（Xuyu Docs）：支持纸张感阅读、轻点任意段落留批注或轻编辑、"
+            "一键唤醒你按 artifact_id 原地修订升级（v1→v2），并支持右上角一键导出精美中文 Word(.docx) / PDF / Markdown。"
+            "凡是起草或迭代方案、文章、论文草稿、报告、纪要或长篇文档时优先调用此工具。"
+            "参数：title（标题）、markdown（完整 Markdown 正文）、description（选填摘要或修订说明）、"
+            "scope（session 默认或 account 常驻工作台）、artifact_id（修订已有活文档时填原 ID 实现原地升级）。",
+            {"title": str, "markdown": str, "description": str, "scope": str, "artifact_id": str},
+        )
+        async def emit_doc(args):
+            card, msg = build_live_doc_card(
+                title=str(args.get("title") or "未命名文档"),
+                markdown=str(args.get("markdown") or ""),
+                description=str(args.get("description") or ""),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+            )
+            if card is None:
+                return {"content": [{"type": "text", "text": msg}], "is_error": True}
+            self._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return {"content": [{"type": "text", "text": msg}]}
+
+        @tool(
             "load_skill",
             "按需加载指定专业技能的完整操作手册（SKILL.md）或该技能目录内的附带参考文件。"
             "仅当任务匹配技能目录中的某项技能时调用，避免日常对话浪费额度；name 传 'list' 可查看全部可用技能；"
@@ -935,6 +960,7 @@ class ClaudeSDKAgent(AgentEngine):
                 file=str(args.get("file") or ""),
                 tools_mode=inp.tools_mode,
                 user_skills_dir=inp.user_skills_dir,
+                disabled_skills=set(inp.disabled_skills or ()),
             )
             return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
 
@@ -948,7 +974,12 @@ class ClaudeSDKAgent(AgentEngine):
         async def manage_skill(args):
             action = str(args.get("action") or "").strip().lower()
             if action == "list":
-                txt, ok = load_skill_text("list", tools_mode=inp.tools_mode, user_skills_dir=inp.user_skills_dir)
+                txt, ok = load_skill_text(
+                    "list",
+                    tools_mode=inp.tools_mode,
+                    user_skills_dir=inp.user_skills_dir,
+                    disabled_skills=set(inp.disabled_skills or ()),
+                )
                 return {"content": [{"type": "text", "text": txt}], "is_error": not ok}
             if inp.memory_read_only:
                 return {"content": [{"type": "text", "text": "临时对话中无法修改自定义技能。"}], "is_error": True}
@@ -976,6 +1007,7 @@ class ClaudeSDKAgent(AgentEngine):
             task_detail,
             emit_artifact,
             emit_ui,
+            emit_doc,
             load_skill,
             manage_skill,
             ask_user,

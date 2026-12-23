@@ -137,10 +137,12 @@ def discover_skills(
     user_skills_dir: str = "",
     global_skills_dir: str | None = None,
     include_disabled: bool = False,
+    disabled_skills: set[str] | frozenset[str] | None = None,
 ) -> list[SkillMeta]:
-    """按优先级合并内置 / 全局 / 用户技能（同名以用户专属优先）。"""
+    """按优先级合并内置 / 全局 / 用户技能（同名以用户专属优先），支持用户级启停覆盖。"""
     is_full = (tools_mode == "full")
     g_dir = get_global_skills_dir() if global_skills_dir is None else global_skills_dir
+    disabled_set = {s.strip().lower() for s in (disabled_skills or ()) if s and s.strip()}
     merged: dict[str, SkillMeta] = {}
     for base, src in (
         (get_builtin_skills_dir(), "builtin"),
@@ -153,6 +155,19 @@ def discover_skills(
     result: list[SkillMeta] = []
     for name in sorted(merged.keys()):
         s = merged[name]
+        eff_enabled = s.enabled and (s.name not in disabled_set)
+        if eff_enabled != s.enabled:
+            s = SkillMeta(
+                name=s.name,
+                description=s.description,
+                path=s.path,
+                dir_path=s.dir_path,
+                source=s.source,
+                requires_full=s.requires_full,
+                enabled=eff_enabled,
+                aliases=s.aliases,
+                resources=s.resources,
+            )
         if not include_disabled and not s.enabled:
             continue
         if s.requires_full and not is_full:
@@ -167,9 +182,14 @@ def build_skills_catalog_line(
     tool_prefix: str = "",
     user_skills_dir: str = "",
     allow_manage: bool = True,
+    disabled_skills: set[str] | frozenset[str] | None = None,
 ) -> str:
     """生成单行超精简技能索引，常规对话几乎零 Token 消耗。"""
-    skills = discover_skills(tools_mode=tools_mode, user_skills_dir=user_skills_dir)
+    skills = discover_skills(
+        tools_mode=tools_mode,
+        user_skills_dir=user_skills_dir,
+        disabled_skills=disabled_skills,
+    )
     manage_hint = (
         f"；若用户明确要求把某套流程沉淀为新技能或更新/删除自定义技能，调用 {tool_prefix}manage_skill"
         if allow_manage
@@ -205,12 +225,14 @@ def load_skill_text(
     tools_mode: str = "full",
     user_skills_dir: str = "",
     global_skills_dir: str | None = None,
+    disabled_skills: set[str] | frozenset[str] | None = None,
 ) -> tuple[str, bool]:
     """按名称或别名按需加载单个技能的 SKILL.md 或其附带资源文件。"""
     skills = discover_skills(
         tools_mode=tools_mode,
         user_skills_dir=user_skills_dir,
         global_skills_dir=global_skills_dir,
+        disabled_skills=disabled_skills,
     )
     req = (name or "").strip().lower()
     if not req or req in ("list", "all", "?"):
@@ -351,12 +373,14 @@ def list_skills_dto(
     tools_mode: str = "full",
     user_skills_dir: str = "",
     include_disabled: bool = True,
+    disabled_skills: set[str] | frozenset[str] | None = None,
 ) -> list[dict]:
     """供 /v2/skills HTTP 接口返回结构化技能列表。"""
     skills = discover_skills(
         tools_mode=tools_mode,
         user_skills_dir=user_skills_dir,
         include_disabled=include_disabled,
+        disabled_skills=disabled_skills,
     )
     return [
         {
@@ -378,9 +402,15 @@ def get_skill_detail_dto(
     *,
     tools_mode: str = "full",
     user_skills_dir: str = "",
+    disabled_skills: set[str] | frozenset[str] | None = None,
 ) -> dict | None:
     slug = (name or "").strip().lower()
-    for s in discover_skills(tools_mode=tools_mode, user_skills_dir=user_skills_dir, include_disabled=True):
+    for s in discover_skills(
+        tools_mode=tools_mode,
+        user_skills_dir=user_skills_dir,
+        include_disabled=True,
+        disabled_skills=disabled_skills,
+    ):
         if s.name == slug:
             try:
                 raw = open(s.path, encoding="utf-8").read()

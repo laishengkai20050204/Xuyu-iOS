@@ -54,6 +54,7 @@ class AgentInput:
     scratch_dir: str = ""
     account_artifacts_dir: str = ""
     user_skills_dir: str = ""
+    disabled_skills: list[str] = field(default_factory=list)
     system_prompt: str = ""
     effort: str = ""
     client_device: str = ""        # phone / pad / desktop（由客户端上报，指导回复与工件适配对应屏幕）

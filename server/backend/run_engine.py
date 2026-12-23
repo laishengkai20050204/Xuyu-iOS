@@ -97,6 +97,10 @@ class RunEngineMixin:
             }
             if file_path:
                 e["file_path"] = file_path
+            if ar["kind"] == "doc":
+                from engines.live_doc import compose_effective_markdown
+                spec_obj = _loads_json(ar.get("spec_json"), {})
+                e["markdown"] = compose_effective_markdown(spec_obj, st_obj, title=ar["title"])[:16000]
             return e
 
         for ar in session_art_rows:
@@ -194,6 +198,7 @@ class RunEngineMixin:
             scratch_dir=scratch,
             account_artifacts_dir=self.account_artifacts_root,
             user_skills_dir=self.skills_root,
+            disabled_skills=self.get_disabled_skills(),
             system_prompt=effective_system,
             effort=run.get("effort") or "",
             client_device=run.get("client_device") or "",
@@ -278,23 +283,40 @@ class RunEngineMixin:
                 if not cid or cid in reg_cards:
                     continue
                 ctype = c.get("type") or "key_value"
-                cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype in ("checklist", "sdui") else "static"))
+                cmode = c.get("mode") or ("prompt" if ctype == "form" else ("synced" if ctype in ("checklist", "sdui", "doc") else "static"))
                 cscope = "account" if c.get("scope") == "account" else "session"
                 if cscope == "account" or cmode in ("synced", "prompt"):
-                    spec_payload = (
-                        {"ui": c.get("ui"), "version": 1}
-                        if ctype == "sdui"
-                        else {"fields": c.get("fields") or [], "items": c.get("items") or []}
-                    )
+                    if ctype == "sdui":
+                        spec_payload = {"ui": c.get("ui"), "version": 1}
+                    elif ctype == "doc":
+                        spec_payload = {"doc": c.get("doc") or {}, "version": 1}
+                    else:
+                        spec_payload = {"fields": c.get("fields") or [], "items": c.get("items") or []}
                     existing = self.q1("SELECT * FROM artifacts WHERE id=?", (cid,))
-                    if existing and existing.get("scope") == "account":
-                        self.db.execute(
-                            "UPDATE artifacts SET kind=?, title=?, description=?, spec_json=?, content_rev=COALESCE(content_rev,1)+1, updated_at=? WHERE id=?",
-                            (ctype, c.get("title") or existing["title"],
-                             c.get("description") if c.get("description") is not None else (existing.get("description") or ""),
-                             json.dumps(spec_payload, ensure_ascii=False),
-                             time.time(), cid),
-                        )
+                    if existing and (existing.get("scope") == "account" or ctype == "doc"):
+                        if ctype == "doc":
+                            # 活文档原地修订升级：递增 content_rev / state_rev，清空已采纳的旧批注与手改
+                            self.db.execute(
+                                """UPDATE artifacts
+                                   SET kind=?, title=?, description=?, spec_json=?,
+                                       state_json=?, content_rev=COALESCE(content_rev,1)+1,
+                                       state_rev=COALESCE(state_rev,1)+1, seen_rev=COALESCE(state_rev,1)+1,
+                                       updated_at=?
+                                   WHERE id=?""",
+                                (ctype, c.get("title") or existing["title"],
+                                 c.get("description") if c.get("description") is not None else (existing.get("description") or ""),
+                                 json.dumps(spec_payload, ensure_ascii=False),
+                                 json.dumps({"edits": {}, "annotations": []}, ensure_ascii=False),
+                                 time.time(), cid),
+                            )
+                        else:
+                            self.db.execute(
+                                "UPDATE artifacts SET kind=?, title=?, description=?, spec_json=?, content_rev=COALESCE(content_rev,1)+1, updated_at=? WHERE id=?",
+                                (ctype, c.get("title") or existing["title"],
+                                 c.get("description") if c.get("description") is not None else (existing.get("description") or ""),
+                                 json.dumps(spec_payload, ensure_ascii=False),
+                                 time.time(), cid),
+                            )
                     else:
                         self.register_stateful_artifact(
                             aid=cid,

@@ -10,6 +10,8 @@ struct NativeCardView: View {
     var body: some View {
         if card.type == "sdui" {
             SDUICardView(card: card)
+        } else if card.type == "doc" {
+            LiveDocCardView(card: card)
         } else if card.type == "form" {
             InteractiveFormCardView(card: card)
         } else {

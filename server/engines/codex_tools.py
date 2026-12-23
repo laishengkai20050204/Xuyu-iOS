@@ -13,6 +13,7 @@ from ._common import (
     write_memory_text,
 )
 from .claude_sdk import modelflare_web_search
+from .live_doc import build_live_doc_card
 from .sdui import build_sdui_card
 from .skills import delete_user_skill, load_skill_text, save_user_skill
 
@@ -131,6 +132,19 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
             engine._mutate(rec, lambda r: r.snapshot.cards.append(card))
             return msg, True
 
+        if tool_name == "emit_doc":
+            card, msg = build_live_doc_card(
+                title=str(args.get("title") or "未命名文档"),
+                markdown=str(args.get("markdown") or ""),
+                description=str(args.get("description") or ""),
+                scope=str(args.get("scope") or "session"),
+                artifact_id=str(args.get("artifact_id") or ""),
+            )
+            if card is None:
+                return msg, False
+            engine._mutate(rec, lambda r: r.snapshot.cards.append(card))
+            return msg, True
+
         if tool_name == "ask_user":
             card, msg = build_ask_user_card(
                 title=str(args.get("title") or "请确认以下信息"),
@@ -194,12 +208,18 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 file=str(args.get("file") or ""),
                 tools_mode=inp.tools_mode,
                 user_skills_dir=inp.user_skills_dir,
+                disabled_skills=set(inp.disabled_skills or ()),
             )
 
         if tool_name == "manage_skill":
             action = str(args.get("action") or "").strip().lower()
             if action == "list":
-                return load_skill_text("list", tools_mode=inp.tools_mode, user_skills_dir=inp.user_skills_dir)
+                return load_skill_text(
+                    "list",
+                    tools_mode=inp.tools_mode,
+                    user_skills_dir=inp.user_skills_dir,
+                    disabled_skills=set(inp.disabled_skills or ()),
+                )
             if inp.memory_read_only:
                 return "临时对话中无法修改自定义技能。", False
             if action == "save":

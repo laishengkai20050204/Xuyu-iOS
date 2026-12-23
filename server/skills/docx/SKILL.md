@@ -24,7 +24,12 @@ requires_full: true
    再用读图工具检查 `<scratch>/preview/grid.png`。
 
 ## 二、从零创建高质量 `.docx`
-- 优先使用 `{{VENV_PYTHON}}` + `python-docx`（或复杂表格/样式时用 Node `docx`；简单 Markdown 转正式文档可用 `pandoc`）。
+- **极速高质量路线（推荐用于报告、方案、技术文档、论文草稿）**：先写好规范 Markdown，直接套用内置中文极简三线表母版一键生成：
+  ```bash
+  pandoc "<scratch>/draft.md" --reference-doc="{{SKILL_DIR}}/templates/reference.docx" -o "<outbox>/output.docx"
+  ```
+  母版已预置 A4 页边距、`Noto Sans CJK SC` 中文字体、H1 底线与防孤立标题、极简三线表样式、灰底引用/代码块与居中动态页码。
+- **精细定制路线（复杂合并单元格、多栏、自定义封面或图表混排）**：使用 `{{VENV_PYTHON}}` + `python-docx`（或 Node `docx`）。
 - **必须遵守的排版与中文规范**：
   1. **显式设置中文字体（East Asia Font）**：在 `python-docx` 中仅设 `font.name` 在中文环境下容易失效，必须同时设 `rFonts` 的 `w:eastAsia` 为 `Noto Sans CJK SC` 或 `Noto Serif CJK SC`：
      ```python

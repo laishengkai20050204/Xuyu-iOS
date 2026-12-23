@@ -863,6 +863,56 @@ def run_tests() -> None:
         else:
             print("[PASS] on-demand skills engine (office CLI skipped)")
 
+        # 13) 用户级技能启停 + 絮语活文档（emit_doc 解析、手改合并、原地升级、Word/PDF 导出）
+        st.set_skill_enabled("pptx", False)
+        assert "pptx" in st.get_disabled_skills()
+        vis_after_off = discover_skills(
+            tools_mode="full",
+            user_skills_dir=st.skills_root,
+            global_skills_dir="",
+            disabled_skills=set(st.get_disabled_skills()),
+        )
+        assert all(s.name != "pptx" for s in vis_after_off)
+        st.set_skill_enabled("pptx", True)
+        assert "pptx" not in st.get_disabled_skills()
+
+        from engines.live_doc import build_live_doc_card, compose_effective_markdown, export_live_doc
+        doc_md = (
+            "## 一、背景目标\n\n"
+            "这是第一段正文，介绍絮语活文档的原生协作能力。\n\n"
+            "> 核心价值：手机端按段批注，定稿一键导出 Word 与 PDF。\n\n"
+            "| 指标 | 当前 | 目标 |\n|---|---|---|\n| 耗时 | 12s | 3s |\n"
+        )
+        doc_card, doc_msg = build_live_doc_card(title="絮语活文档方案", markdown=doc_md, description="初稿")
+        assert doc_card is not None and doc_card["type"] == "doc" and len(doc_card["doc"]["blocks"]) == 4, (doc_card, doc_msg)
+        st.register_stateful_artifact(
+            aid=doc_card["id"],
+            conv_id="conv_new",
+            msg_id="msg_doc_1",
+            kind="doc",
+            mode="synced",
+            title=doc_card["title"],
+            spec={"doc": doc_card["doc"], "version": 1},
+            initial_state=doc_card["state"],
+            scope="session",
+            description="初稿",
+        )
+        eff_md = compose_effective_markdown(
+            {"doc": doc_card["doc"]},
+            {"edits": {"b_2": "这是用户手动润色后的第一段正文。"}, "annotations": []},
+            title=doc_card["title"],
+        )
+        assert "# 絮语活文档方案" in eff_md and "手动润色后" in eff_md, eff_md
+        md_bytes, md_mime, md_fn = export_live_doc("絮语活文档方案", eff_md, fmt="md")
+        assert md_fn.endswith(".md") and "手动润色后" in md_bytes.decode("utf-8")
+        if shutil.which("pandoc"):
+            docx_bytes, docx_mime, docx_fn = export_live_doc("絮语活文档方案", eff_md, fmt="docx")
+            assert docx_fn.endswith(".docx") and docx_bytes[:2] == b"PK" and len(docx_bytes) > 4000
+        if shutil.which("pandoc") and shutil.which("soffice"):
+            pdf_bytes, pdf_mime, pdf_fn = export_live_doc("絮语活文档方案", eff_md, fmt="pdf")
+            assert pdf_fn.endswith(".pdf") and pdf_bytes[:4] == b"%PDF" and len(pdf_bytes) > 4000
+        print("[PASS] skill enable/disable & live-doc (emit_doc) parse, edit merge & docx/pdf export")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

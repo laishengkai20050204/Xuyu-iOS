@@ -50,6 +50,7 @@ CODEX_TOOL_LABELS = {
     "task_detail": "任务详情",
     "emit_artifact": "生成产物",
     "emit_ui": "生成原生界面",
+    "emit_doc": "生成活文档",
     "load_skill": "加载技能",
     "manage_skill": "管理技能",
     "ask_user": "向你提问",
@@ -84,6 +85,7 @@ CODEX_PRIMARY_ARG = {
     "task_detail": "conversation",
     "emit_artifact": "title",
     "emit_ui": "title",
+    "emit_doc": "title",
     "load_skill": "name",
     "manage_skill": "name",
     "ask_user": "title",
@@ -503,6 +505,26 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
                     "memory_id": {"type": "string", "description": "要删除的记忆 id（如 mem_xxx）"},
                 },
                 "required": ["memory_id"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "emit_doc",
+            "description": (
+                "向用户端交付一篇絮语原生活文档（Xuyu Docs）：支持手机端纸张感阅读、轻点任意段落留批注或轻编辑、"
+                "一键唤醒你按 artifact_id 原地修订升级（v1→v2），并支持右上角一键导出精美中文 Word(.docx) / PDF / Markdown。"
+                "凡是起草或迭代方案、文章、论文草稿、报告、纪要或长篇文档时优先调用此工具。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "文档标题"},
+                    "markdown": {"type": "string", "description": "完整 Markdown 正文（建议结构清晰、合理分段与小节标题，方便按段批注）"},
+                    "description": {"type": "string", "description": "可选：一句话文档摘要或修订说明"},
+                    "scope": {"type": "string", "description": "session（默认）或 account（保存到我的工件）"},
+                    "artifact_id": {"type": "string", "description": "可选：修订已有活文档时填入原文档 ID 实现原地升级"},
+                },
+                "required": ["title", "markdown"],
             },
         },
         {
