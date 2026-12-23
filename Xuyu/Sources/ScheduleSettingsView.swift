@@ -110,6 +110,7 @@ struct ScheduleSettingsView: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(item: $selectedTemplate) { tpl in
             ScheduleEditorSheet(existing: nil, template: tpl) { saved in
@@ -117,6 +118,7 @@ struct ScheduleSettingsView: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(item: $editingItem) { target in
             ScheduleEditorSheet(existing: target, template: nil) { saved in
@@ -126,11 +128,13 @@ struct ScheduleSettingsView: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(item: $runsTarget) { target in
             ScheduleRunsSheet(schedule: target)
                 .environment(settings)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("提示", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) {}

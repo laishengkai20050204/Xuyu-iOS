@@ -237,21 +237,6 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 return msg, ok
             return "action 必须是 save、delete 或 list。", False
 
-        if tool_name == "update_memory":
-            if not inp.memory_enabled:
-                return "当前账号已关闭长期记忆功能。", False
-            if inp.memory_read_only:
-                return "临时对话中长期记忆为只读，无法写入。", False
-            if inspector is not None:
-                conv_id = inp.session_key.split(":", 1)[1] if ":" in (inp.session_key or "") else ""
-                return inspector.save_memory(
-                    user_id=inp.user_id,
-                    content=str(args.get("content") or ""),
-                    category="profile",
-                    source_conv_id=conv_id,
-                )
-            return write_memory_text(inp.memory_path, str(args.get("content") or ""))
-
         return f"未知的动态工具：{tool_name}", False
     except Exception as e:
         return f"工具 {tool_name} 执行失败：{type(e).__name__}: {e}", False

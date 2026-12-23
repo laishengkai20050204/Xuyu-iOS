@@ -14,10 +14,42 @@ struct ProjectSettingsView: View {
 
     @State private var showEditor = false
     @State private var showAddNote = false
-    @State private var showMemoryEditor = false
+    @State private var showAddMemory = false
     @State private var editingMemory: ProjectMemoryItem? = nil
     @State private var viewingFile: SelectTextPayload? = nil
     @State private var errorMsg: String? = nil
+
+    private enum PendingProjectDelete: Equatable {
+        case memory(ProjectMemoryItem)
+        case file(ProjectKnowledgeFile)
+
+        var id: String {
+            switch self {
+            case .memory(let m): return "mem-\(m.id)"
+            case .file(let f): return "file-\(f.id)"
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .memory(let m): return "已删除记忆「\(String(m.content.prefix(18)))」"
+            case .file(let f): return "已删除资料「\(f.title)」"
+            }
+        }
+    }
+
+    @State private var pendingDelete: PendingProjectDelete? = nil
+    @State private var pendingDeleteTask: Task<Void, Never>? = nil
+
+    private var visibleFiles: [ProjectKnowledgeFile] {
+        guard case .file(let del) = pendingDelete else { return files }
+        return files.filter { $0.id != del.id }
+    }
+
+    private var visibleMemories: [ProjectMemoryItem] {
+        guard case .memory(let del) = pendingDelete else { return memories }
+        return memories.filter { $0.id != del.id }
+    }
 
     var body: some View {
         ScrollView {
@@ -28,7 +60,7 @@ struct ProjectSettingsView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 12)
-            .padding(.bottom, 24)
+            .padding(.bottom, pendingDelete == nil ? 24 : 84)
         }
         .background(Theme.background.ignoresSafeArea())
         .navigationTitle("项目设定")
@@ -45,6 +77,40 @@ struct ProjectSettingsView: View {
         .refreshable {
             await onReload()
         }
+        .overlay(alignment: .bottom) {
+            if let pending = pendingDelete {
+                HStack(spacing: 10) {
+                    Text(pending.label)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        Haptics.selection()
+                        undoPendingDelete()
+                    } label: {
+                        Text("撤销")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.accentSoft, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .liquidGlassCard(cornerRadius: 16)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.24), value: pendingDelete?.id)
+        .onDisappear {
+            commitPendingDelete()
+        }
         .sheet(isPresented: $showEditor) {
             ProjectEditorSheet(existing: project) { updated in
                 project = updated
@@ -52,6 +118,7 @@ struct ProjectSettingsView: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(isPresented: $showAddNote) {
             AddProjectNoteSheet(projectID: project.id) { created in
@@ -61,27 +128,28 @@ struct ProjectSettingsView: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .sheet(isPresented: $showMemoryEditor) {
-            AddProjectMemorySheet(projectID: project.id, existing: editingMemory) { saved in
-                if let idx = memories.firstIndex(where: { $0.id == saved.id }) {
-                    memories[idx] = saved
-                } else {
-                    memories.insert(saved, at: 0)
-                }
-                memories.sort {
-                    if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
-                    return $0.updatedAt > $1.updatedAt
-                }
-                project.memoryCount = memories.count
-                store.upsertLocalProject(project)
+        .sheet(isPresented: $showAddMemory) {
+            AddProjectMemorySheet(projectID: project.id, existing: nil) { saved in
+                upsertLocalMemory(saved)
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
+        }
+        .sheet(item: $editingMemory) { target in
+            AddProjectMemorySheet(projectID: project.id, existing: target) { saved in
+                upsertLocalMemory(saved)
+            }
+            .environment(settings)
+            .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(item: $viewingFile) { payload in
             TextSelectionSheet(payload: payload)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("操作失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
             Button("好", role: .cancel) {}
@@ -161,8 +229,8 @@ struct ProjectSettingsView: View {
                 Text("项目记忆")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.secondaryInk)
-                if !memories.isEmpty {
-                    Text("\(memories.count)")
+                if !visibleMemories.isEmpty {
+                    Text("\(visibleMemories.count)")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.tertiaryInk)
                         .monospacedDigit()
@@ -183,8 +251,7 @@ struct ProjectSettingsView: View {
 
                 Button {
                     Haptics.tap()
-                    editingMemory = nil
-                    showMemoryEditor = true
+                    showAddMemory = true
                 } label: {
                     Label("添加", systemImage: "plus")
                         .font(.system(size: 12, weight: .medium))
@@ -197,7 +264,7 @@ struct ProjectSettingsView: View {
             }
             .padding(.horizontal, 4)
 
-            if memories.isEmpty {
+            if visibleMemories.isEmpty {
                 Text("暂无记忆 · 本项目对话将自动沉淀决策与规范")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.tertiaryInk)
@@ -211,7 +278,7 @@ struct ProjectSettingsView: View {
                     }
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(memories.enumerated()), id: \.element.id) { idx, mem in
+                    ForEach(Array(visibleMemories.enumerated()), id: \.element.id) { idx, mem in
                         if idx > 0 {
                             Rectangle()
                                 .fill(Theme.hairline)
@@ -222,7 +289,6 @@ struct ProjectSettingsView: View {
                             Button {
                                 Haptics.tap()
                                 editingMemory = mem
-                                showMemoryEditor = true
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text(mem.content)
@@ -263,12 +329,13 @@ struct ProjectSettingsView: View {
 
                                 Button(role: .destructive) {
                                     Haptics.tap()
-                                    Task { await deleteMemory(mem) }
+                                    schedulePendingDelete(.memory(mem))
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 12))
                                         .foregroundStyle(Theme.tertiaryInk)
                                         .frame(width: 26, height: 26)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -292,8 +359,8 @@ struct ProjectSettingsView: View {
                 Text("项目知识库")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.secondaryInk)
-                if !files.isEmpty {
-                    Text("\(files.count)")
+                if !visibleFiles.isEmpty {
+                    Text("\(visibleFiles.count)")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Theme.tertiaryInk)
                         .monospacedDigit()
@@ -327,7 +394,7 @@ struct ProjectSettingsView: View {
             }
             .padding(.horizontal, 4)
 
-            if files.isEmpty {
+            if visibleFiles.isEmpty {
                 Text("暂无资料 · 添加笔记或导入文档，项目内对话将自动参考")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.tertiaryInk)
@@ -341,7 +408,7 @@ struct ProjectSettingsView: View {
                     }
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(files.enumerated()), id: \.element.id) { idx, file in
+                    ForEach(Array(visibleFiles.enumerated()), id: \.element.id) { idx, file in
                         if idx > 0 {
                             Rectangle()
                                 .fill(Theme.hairline)
@@ -380,12 +447,13 @@ struct ProjectSettingsView: View {
 
                             Button(role: .destructive) {
                                 Haptics.tap()
-                                Task { await deleteFile(file) }
+                                schedulePendingDelete(.file(file))
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 13))
                                     .foregroundStyle(Theme.tertiaryInk)
                                     .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -399,6 +467,68 @@ struct ProjectSettingsView: View {
                         .strokeBorder(Theme.hairline, lineWidth: 0.7)
                 }
             }
+        }
+    }
+
+    private func upsertLocalMemory(_ saved: ProjectMemoryItem) {
+        if let idx = memories.firstIndex(where: { $0.id == saved.id }) {
+            memories[idx] = saved
+        } else {
+            memories.insert(saved, at: 0)
+        }
+        memories.sort {
+            if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
+            return $0.updatedAt > $1.updatedAt
+        }
+        project.memoryCount = memories.count
+        store.upsertLocalProject(project)
+    }
+
+    private func schedulePendingDelete(_ item: PendingProjectDelete) {
+        commitPendingDelete()
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDelete = item
+        }
+        let targetID = item.id
+        pendingDeleteTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if pendingDelete?.id == targetID {
+                let current = pendingDelete
+                withAnimation(.snappy(duration: 0.2)) {
+                    pendingDelete = nil
+                }
+                pendingDeleteTask = nil
+                if let current {
+                    await performPendingDelete(current)
+                }
+            }
+        }
+    }
+
+    private func undoPendingDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        withAnimation(.snappy(duration: 0.24)) {
+            pendingDelete = nil
+        }
+    }
+
+    private func commitPendingDelete() {
+        pendingDeleteTask?.cancel()
+        pendingDeleteTask = nil
+        if let prev = pendingDelete {
+            pendingDelete = nil
+            Task { await performPendingDelete(prev) }
+        }
+    }
+
+    private func performPendingDelete(_ item: PendingProjectDelete) async {
+        switch item {
+        case .memory(let mem):
+            await deleteMemory(mem)
+        case .file(let file):
+            await deleteFile(file)
         }
     }
 

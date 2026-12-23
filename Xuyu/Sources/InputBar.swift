@@ -189,11 +189,13 @@ struct InputBar: View {
         .sheet(item: $previewingSnippet) { snippet in
             TextSelectionSheet(payload: SelectTextPayload(text: snippet.text))
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .sheet(isPresented: $showModelSheet) {
             ModelAndEffortSheet(openSettings: openSettings)
                 .environment(settings)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }

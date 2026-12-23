@@ -146,6 +146,7 @@ struct ProjectsScreen: View {
             }
             .environment(settings)
             .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("删除项目？", isPresented: Binding(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } })) {
             Button("取消", role: .cancel) {}
@@ -310,6 +311,7 @@ struct ProjectDetailView: View {
                 .environment(store)
                 .environment(settings)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("操作失败", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
             Button("好", role: .cancel) {}

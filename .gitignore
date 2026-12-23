@@ -5,3 +5,4 @@ DerivedData/
 .DS_Store
 Xuyu/Info.plist
 __pycache__/
+.local/

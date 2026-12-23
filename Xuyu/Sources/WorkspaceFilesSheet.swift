@@ -1,6 +1,11 @@
 import QuickLook
 import SwiftUI
 
+private struct WorkspacePreviewItem: Identifiable {
+    var id: String { url.path }
+    let url: URL
+}
+
 /// 可嵌入右侧抽屉「文件」标签页的本对话文件与产物浏览器：
 /// 上半部分展示本对话已生成的产物（点击复用原生图片/网页/QuickLook 预览），
 /// 下半部分展示本对话工作区文件（outbox / scratch / inbox）。
@@ -13,7 +18,7 @@ struct WorkspaceFilesTabView: View {
     @State private var files: [WorkspaceFileItem] = []
     @State private var loading = false
     @State private var downloadingPath: String?
-    @State private var previewURL: URL?
+    @State private var previewItem: WorkspacePreviewItem?
     @State private var errorMsg: String?
 
     private var grouped: [(String, String, [WorkspaceFileItem])] {
@@ -140,11 +145,10 @@ struct WorkspaceFilesTabView: View {
         .task(id: conversationID) {
             await reload()
         }
-        .sheet(isPresented: Binding(get: { previewURL != nil }, set: { if !$0 { previewURL = nil } })) {
-            if let url = previewURL {
-                WorkspaceQuickLookSheet(url: url)
-                    .ignoresSafeArea()
-            }
+        .sheet(item: $previewItem) { item in
+            WorkspaceQuickLookSheet(url: item.url)
+                .ignoresSafeArea()
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("无法打开文件", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
             Button("好", role: .cancel) {}
@@ -195,7 +199,7 @@ struct WorkspaceFilesTabView: View {
                     name: file.name,
                     config: settings.config
                 )
-                previewURL = localURL
+                previewItem = WorkspacePreviewItem(url: localURL)
             } catch {
                 errorMsg = error.localizedDescription
             }

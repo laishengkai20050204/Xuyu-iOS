@@ -1,6 +1,13 @@
 import QuickLook
 import SwiftUI
 
+private struct AccountWebPreviewItem: Identifiable {
+    var id: String { "\(artifact.id)-\(url.path)" }
+    let artifact: AccountArtifact
+    let file: FileAttachment
+    let url: URL
+}
+
 /// 账号常驻工件工作台（脱离单条会话独立存在，删对话不丢，支持随时打开交互、原地升级与带入对话）
 struct AccountArtifactsScreen: View {
     @Environment(ChatStore.self) private var store
@@ -12,7 +19,7 @@ struct AccountArtifactsScreen: View {
     @State private var query = ""
     @State private var openRowID: String?
     @State private var loadingID: String?
-    @State private var webPreview: (artifact: AccountArtifact, file: FileAttachment, url: URL)?
+    @State private var webPreview: AccountWebPreviewItem?
     @State private var cardPreview: AccountArtifact?
     @State private var quickLookURL: URL?
     @State private var renaming: AccountArtifact?
@@ -108,21 +115,23 @@ struct AccountArtifactsScreen: View {
                 await store.refreshAccountArtifacts()
             }
             .quickLookPreview($quickLookURL)
-            .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
-                if let item = webPreview {
-                    HTMLPreviewSheet(
-                        title: item.artifact.title,
-                        fileURL: item.url,
-                        isSVG: item.file.isSVG,
-                        artifact: item.file.isInteractive ? item.file : nil,
-                        accountArtifact: item.artifact,
-                        onChatWithArtifact: { art in
-                            webPreview = nil
-                            dismiss()
-                            onChatWithArtifact(art)
-                        }
-                    )
-                }
+            .sheet(item: $webPreview) { item in
+                HTMLPreviewSheet(
+                    title: item.artifact.title,
+                    fileURL: item.url,
+                    isSVG: item.file.isSVG,
+                    artifact: item.file.isInteractive ? item.file : nil,
+                    accountArtifact: item.artifact,
+                    onChatWithArtifact: { art in
+                        webPreview = nil
+                        dismiss()
+                        onChatWithArtifact(art)
+                    }
+                )
+                .environment(store)
+                .environment(settings)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .sheet(item: $cardPreview) { art in
                 AccountCardDetailSheet(artifact: art) { selected in
@@ -356,7 +365,7 @@ struct AccountArtifactsScreen: View {
                 do {
                     let url = try await BackendAPI.downloadFile(file, config: settings.config)
                     if file.isWebPreviewable {
-                        webPreview = (latest, file, url)
+                        webPreview = AccountWebPreviewItem(artifact: latest, file: file, url: url)
                     } else {
                         quickLookURL = url
                     }
@@ -389,27 +398,32 @@ private struct AccountCardDetailSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                if let card = liveArtifact.card {
-                    NativeCardView(card: card)
-                        .padding(18)
-                }
-            }
-            .background(Theme.background)
-            .navigationTitle(liveArtifact.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Haptics.selection()
-                        onChat(liveArtifact)
-                    } label: {
-                        Label("找 AI 聊", systemImage: "plus.bubble")
+        if let card = liveArtifact.card, card.type == "doc" {
+            LiveDocReaderSheet(card: card)
+                .environment(store)
+        } else {
+            NavigationStack {
+                ScrollView {
+                    if let card = liveArtifact.card {
+                        NativeCardView(card: card)
+                            .padding(18)
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                .background(Theme.background)
+                .navigationTitle(liveArtifact.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            Haptics.selection()
+                            onChat(liveArtifact)
+                        } label: {
+                            Label("找 AI 聊", systemImage: "plus.bubble")
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
                 }
             }
         }

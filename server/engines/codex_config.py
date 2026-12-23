@@ -563,19 +563,6 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
                 "required": ["action"],
             },
         },
-        {
-            "type": "function",
-            "name": "update_memory",
-            "description": "兼容旧版：新增一条长期记忆（请优先使用 save_memory / delete_memory 管理单条记忆）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string", "description": "精炼的记忆内容"},
-                    "summary": {"type": "string", "description": "可选：简短更新说明"},
-                },
-                "required": ["content"],
-            },
-        },
     ]
 
 

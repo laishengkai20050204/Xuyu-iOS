@@ -60,6 +60,18 @@ final class ImageMemoryCache {
     }
 }
 
+private struct AttachmentWebPreviewItem: Identifiable {
+    var id: String { "\(file.id)-\(url.path)" }
+    let file: FileAttachment
+    let url: URL
+}
+
+private struct AttachmentImagePreviewItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    let url: URL
+}
+
 // MARK: - 用户消息附件条（图片缩略图 + 任意文件胶囊）
 
 struct UserAttachmentsView: View {
@@ -67,8 +79,8 @@ struct UserAttachmentsView: View {
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
-    @State private var webPreview: (file: FileAttachment, url: URL)?
-    @State private var fullImage: (UIImage, URL)?
+    @State private var webPreview: AttachmentWebPreviewItem?
+    @State private var fullImage: AttachmentImagePreviewItem?
     @State private var loadingID: String?
 
     var body: some View {
@@ -80,7 +92,7 @@ struct UserAttachmentsView: View {
                 HStack(spacing: 6) {
                     ForEach(images) { img in
                         AuthenticatedImageThumb(file: img, size: 118) { uiImg, url in
-                            fullImage = (uiImg, url)
+                            fullImage = AttachmentImagePreviewItem(image: uiImg, url: url)
                         }
                     }
                 }
@@ -121,15 +133,15 @@ struct UserAttachmentsView: View {
             }
         }
         .quickLookPreview($quickLookURL)
-        .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
-            if let item = webPreview {
-                HTMLPreviewSheet(title: item.file.displayTitle, fileURL: item.url, isSVG: item.file.isSVG, artifact: nil)
-            }
+        .sheet(item: $webPreview) { item in
+            HTMLPreviewSheet(title: item.file.displayTitle, fileURL: item.url, isSVG: item.file.isSVG, artifact: nil)
+                .environment(settings)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
-            if let item = fullImage {
-                ImageDetailSheet(image: item.0, fileURL: item.1)
-            }
+        .fullScreenCover(item: $fullImage) { item in
+            ImageDetailSheet(image: item.image, fileURL: item.url)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
     }
 
@@ -140,7 +152,7 @@ struct UserAttachmentsView: View {
             defer { loadingID = nil }
             if let url = try? await BackendAPI.downloadFile(file, config: settings.config) {
                 if file.isWebPreviewable {
-                    webPreview = (file, url)
+                    webPreview = AttachmentWebPreviewItem(file: file, url: url)
                 } else {
                     quickLookURL = url
                 }
@@ -157,8 +169,8 @@ struct ArtifactsListView: View {
     @Environment(SettingsStore.self) private var settings
 
     @State private var quickLookURL: URL?
-    @State private var webPreview: (file: FileAttachment, url: URL)?
-    @State private var fullImage: (UIImage, URL)?
+    @State private var webPreview: AttachmentWebPreviewItem?
+    @State private var fullImage: AttachmentImagePreviewItem?
     @State private var loadingID: String?
     @State private var errorTip: String?
 
@@ -167,11 +179,11 @@ struct ArtifactsListView: View {
             ForEach(artifacts) { item in
                 if item.isImage {
                     AuthenticatedImageBlock(file: item) { img, url in
-                        fullImage = (img, url)
+                        fullImage = AttachmentImagePreviewItem(image: img, url: url)
                     }
                 } else if item.isWebPreviewable {
                     InlineWebArtifactCard(file: item) { localURL in
-                        webPreview = (item, localURL)
+                        webPreview = AttachmentWebPreviewItem(file: item, url: localURL)
                     }
                 } else {
                     artifactCard(item)
@@ -179,20 +191,21 @@ struct ArtifactsListView: View {
             }
         }
         .quickLookPreview($quickLookURL)
-        .sheet(isPresented: Binding(get: { webPreview != nil }, set: { if !$0 { webPreview = nil } })) {
-            if let item = webPreview {
-                HTMLPreviewSheet(
-                    title: item.file.displayTitle,
-                    fileURL: item.url,
-                    isSVG: item.file.isSVG,
-                    artifact: item.file.isInteractive ? item.file : nil
-                )
-            }
+        .sheet(item: $webPreview) { item in
+            HTMLPreviewSheet(
+                title: item.file.displayTitle,
+                fileURL: item.url,
+                isSVG: item.file.isSVG,
+                artifact: item.file.isInteractive ? item.file : nil
+            )
+            .environment(store)
+            .environment(settings)
+            .tint(Theme.accent)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .fullScreenCover(isPresented: Binding(get: { fullImage != nil }, set: { if !$0 { fullImage = nil } })) {
-            if let item = fullImage {
-                ImageDetailSheet(image: item.0, fileURL: item.1)
-            }
+        .fullScreenCover(item: $fullImage) { item in
+            ImageDetailSheet(image: item.image, fileURL: item.url)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("无法打开文件", isPresented: Binding(get: { errorTip != nil }, set: { if !$0 { errorTip = nil } })) {
             Button("好", role: .cancel) {}
@@ -307,7 +320,7 @@ struct ArtifactsListView: View {
             do {
                 let localURL = try await BackendAPI.downloadFile(item, config: settings.config)
                 if item.isWebPreviewable {
-                    webPreview = (item, localURL)
+                    webPreview = AttachmentWebPreviewItem(file: item, url: localURL)
                 } else {
                     quickLookURL = localURL
                 }

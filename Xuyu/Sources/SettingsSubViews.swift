@@ -89,6 +89,7 @@ struct ModelAndChatSettingsView: View {
             ModelAndEffortSheet()
                 .environment(settings)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }

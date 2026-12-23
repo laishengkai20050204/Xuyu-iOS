@@ -315,6 +315,7 @@ struct AssistantBody: View {
     var onSendQueuedNow: (() -> Void)? = nil
 
     @Environment(\.textSelectionActions) private var selectionActions
+    @Environment(SettingsStore.self) private var settings
     @State private var showTraceSheet = false
 
     private var blocks: [TraceBlock] {
@@ -471,6 +472,7 @@ struct AssistantBody: View {
                         blocks: traceBlocks,
                         title: message.isActive ? liveLabel : finishedSummary(for: traceBlocks)
                     )
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .presentationCornerRadius(28)

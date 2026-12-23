@@ -131,19 +131,19 @@ class MemoryMixin:
                    VALUES(?,?,?,?,?,?,?,?)""",
                 (mid, cat, s, 0, "migrated", "", now, now),
             )
-            self._sync_memory_fts(mid, cat, s)
+            self._sync_memory_fts_locked(mid, cat, s)
             imported += 1
         if imported > 0:
-            self._mirror_memory_md()
+            self._mirror_memory_md_locked()
 
-    def _sync_memory_fts(self, mem_id: str, category: str, content: str):
+    def _sync_memory_fts_locked(self, mem_id: str, category: str, content: str):
         self.db.execute("DELETE FROM memories_fts WHERE mem_id=?", (mem_id,))
         self.db.execute(
             "INSERT INTO memories_fts(mem_id, category, content) VALUES(?,?,?)",
             (mem_id, category, content),
         )
 
-    def _delete_memory_fts(self, mem_id: str):
+    def _delete_memory_fts_locked(self, mem_id: str):
         self.db.execute("DELETE FROM memories_fts WHERE mem_id=?", (mem_id,))
 
     def _memory_dto(self, row: dict) -> dict:
@@ -161,7 +161,7 @@ class MemoryMixin:
             "updated_at": float(row.get("updated_at") or 0),
         }
 
-    def _mirror_memory_md(self):
+    def _mirror_memory_md_locked(self):
         """同步写一份精简可读的 MEMORY.md，兼容统计、备份与外部查看。"""
         if not self.memory_path:
             return
@@ -332,8 +332,8 @@ class MemoryMixin:
                         "UPDATE memories SET category=?, content=?, pinned=?, updated_at=? WHERE id=?",
                         (cat, cleaned, new_pinned, now, mid),
                     )
-                    self._sync_memory_fts(mid, cat, cleaned)
-                    self._mirror_memory_md()
+                    self._sync_memory_fts_locked(mid, cat, cleaned)
+                    self._mirror_memory_md_locked()
                     fresh = dict(self.db.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone())
                     return 200, {"memory": self._memory_dto(fresh), "updated": True}
 
@@ -349,8 +349,8 @@ class MemoryMixin:
                     "UPDATE memories SET category=?, content=?, pinned=?, updated_at=? WHERE id=?",
                     (cat, cleaned, new_pinned, now, dup_id),
                 )
-                self._sync_memory_fts(dup_id, cat, cleaned)
-                self._mirror_memory_md()
+                self._sync_memory_fts_locked(dup_id, cat, cleaned)
+                self._mirror_memory_md_locked()
                 fresh = dict(self.db.execute("SELECT * FROM memories WHERE id=?", (dup_id,)).fetchone())
                 return 200, {"memory": self._memory_dto(fresh), "updated": True}
 
@@ -365,7 +365,7 @@ class MemoryMixin:
                 ).fetchall()
                 for r in old_rows:
                     self.db.execute("DELETE FROM memories WHERE id=?", (r["id"],))
-                    self._delete_memory_fts(r["id"])
+                    self._delete_memory_fts_locked(r["id"])
 
             new_id = "mem_" + uuid.uuid4().hex[:12]
             pin_val = 1 if pinned else 0
@@ -374,8 +374,8 @@ class MemoryMixin:
                    VALUES(?,?,?,?,?,?,?,?)""",
                 (new_id, cat, cleaned, pin_val, source or "manual", source_conv_id or "", now, now),
             )
-            self._sync_memory_fts(new_id, cat, cleaned)
-            self._mirror_memory_md()
+            self._sync_memory_fts_locked(new_id, cat, cleaned)
+            self._mirror_memory_md_locked()
             fresh = dict(self.db.execute("SELECT * FROM memories WHERE id=?", (new_id,)).fetchone())
             return 201, {"memory": self._memory_dto(fresh), "updated": False}
 
@@ -399,8 +399,8 @@ class MemoryMixin:
                 "UPDATE memories SET category=?, content=?, pinned=?, updated_at=? WHERE id=?",
                 (new_cat, new_content, new_pinned, now, mem_id),
             )
-            self._sync_memory_fts(mem_id, new_cat, new_content)
-            self._mirror_memory_md()
+            self._sync_memory_fts_locked(mem_id, new_cat, new_content)
+            self._mirror_memory_md_locked()
             fresh = dict(self.db.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone())
             return 200, {"memory": self._memory_dto(fresh)}
 
@@ -410,15 +410,15 @@ class MemoryMixin:
             if not existing:
                 return 404, {"error": {"message": "没有这条记忆。"}}
             self.db.execute("DELETE FROM memories WHERE id=?", (mem_id,))
-            self._delete_memory_fts(mem_id)
-            self._mirror_memory_md()
+            self._delete_memory_fts_locked(mem_id)
+            self._mirror_memory_md_locked()
             return 200, {"ok": True}
 
     def clear_memories(self) -> tuple[int, dict]:
         with self.lock:
             self.db.execute("DELETE FROM memories")
             self.db.execute("DELETE FROM memories_fts")
-            self._mirror_memory_md()
+            self._mirror_memory_md_locked()
             return 200, {"ok": True}
 
     def build_memory_prompt(self, is_ephemeral: bool = False) -> tuple[str, bool, bool]:
