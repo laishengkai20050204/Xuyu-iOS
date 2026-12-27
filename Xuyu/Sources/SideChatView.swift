@@ -4,9 +4,10 @@ import UIKit
 
 // MARK: - 右侧抽屉（顶部切换：临时 ｜ 目录 ｜ 文件 ｜ 子代理）
 
-struct SidePendingImage: Identifiable {
+struct SidePendingAttachment: Identifiable {
     let id = UUID()
-    let thumbnail: Data
+    let filename: String
+    let thumbnail: Data?
     var uploaded: FileAttachment?
     var failed: Bool = false
 }
@@ -20,7 +21,7 @@ struct SideChatDrawer: View {
     let conversationID: String?
     let mainMessages: [ChatMessage]
     @Binding var selectedTab: RightPanelTab
-    var inputFocused: FocusState<Bool>.Binding
+    var inputFocused: Binding<Bool>
     let onClose: () -> Void
     let onSendToMainQuote: (String) -> Void
     let onJumpToMainMessage: (String) -> Void
@@ -31,10 +32,11 @@ struct SideChatDrawer: View {
     @State var slideToCancel = false
     @State var holdArmTask: Task<Void, Never>?
     @State var dragStartedAt: Date?
-    @State var pendingImages: [SidePendingImage] = []
+    @State var pendingAttachments: [SidePendingAttachment] = []
     @State var photoPickerItem: PhotosPickerItem? = nil
     @State var showPhotoPicker = false
     @State var uploadError: String? = nil
+    @State var clipboardJob: UUID? = nil
     @State private var selectingText: SelectTextPayload? = nil
 
     private var messages: [ChatMessage] { sideStore.messages(for: sessionKey) }
@@ -46,19 +48,19 @@ struct SideChatDrawer: View {
         (quoteBinding.wrappedValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var hasUploadingImage: Bool {
-        pendingImages.contains { $0.uploaded == nil && !$0.failed }
+    var hasUploadingAttachment: Bool {
+        clipboardJob != nil || pendingAttachments.contains { $0.uploaded == nil && !$0.failed }
     }
 
-    var readyImages: [FileAttachment] {
-        pendingImages.compactMap(\.uploaded)
+    var readyAttachments: [FileAttachment] {
+        pendingAttachments.compactMap(\.uploaded)
     }
 
     var canSend: Bool {
-        !isBusy && !hasUploadingImage && (
+        !isBusy && !hasUploadingAttachment && (
             !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
             !trimmedQuote.isEmpty ||
-            !readyImages.isEmpty
+            !readyAttachments.isEmpty
         )
     }
 
@@ -114,7 +116,8 @@ struct SideChatDrawer: View {
             }
         }
         .onChange(of: sessionKey) { _, _ in
-            pendingImages.removeAll()
+            clipboardJob = nil
+            pendingAttachments.removeAll()
             speech.cancel()
             holdArmTask?.cancel()
             holdArmTask = nil
@@ -148,7 +151,7 @@ struct SideChatDrawer: View {
         } message: {
             Text(speech.errorMessage ?? "")
         }
-        .alert("图片上传失败", isPresented: Binding(get: { uploadError != nil }, set: { if !$0 { uploadError = nil } })) {
+        .alert("附件上传提示", isPresented: Binding(get: { uploadError != nil }, set: { if !$0 { uploadError = nil } })) {
             Button("好", role: .cancel) {}
         } message: {
             Text(uploadError ?? "")
@@ -224,11 +227,12 @@ struct SideChatDrawer: View {
             .padding(3)
             .background(Theme.surfaceSubtle, in: Capsule())
 
-            if selectedTab == .chat && (!messages.isEmpty || !trimmedQuote.isEmpty || !pendingImages.isEmpty) {
+            if selectedTab == .chat && (!messages.isEmpty || !trimmedQuote.isEmpty || !pendingAttachments.isEmpty || clipboardJob != nil) {
                 Button {
                     Haptics.tap()
                     withAnimation(.snappy(duration: 0.2)) {
-                        pendingImages.removeAll()
+                        clipboardJob = nil
+                        pendingAttachments.removeAll()
                         sideStore.clear(for: sessionKey, config: settings.config)
                     }
                 } label: {

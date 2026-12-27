@@ -34,7 +34,7 @@ struct InputBar: View {
     @Binding var text: String
     @Binding var quotedText: String?
     @Binding var editingMessage: EditingMessageTarget?
-    var focused: FocusState<Bool>.Binding
+    var focused: Binding<Bool>
     let openSettings: () -> Void
 
     @State private var textBeforeSpeech = ""
@@ -46,10 +46,11 @@ struct InputBar: View {
     @State private var pastedTexts: [PastedTextSnippet] = []
     @State private var previewingSnippet: PastedTextSnippet? = nil
     @State private var uploadAlert: String?
+    @State private var clipboardJob: UUID?
     @State private var showModelSheet = false
 
     private var hasUploading: Bool {
-        uploads.contains { if case .uploading = $0.state { return true }; return false }
+        clipboardJob != nil || uploads.contains { if case .uploading = $0.state { return true }; return false }
     }
 
     private var readyAttachments: [FileAttachment] {
@@ -122,20 +123,11 @@ struct InputBar: View {
             }
 
             // 2. 上排：干净的多行输入区（未聚焦且空闲时，整块输入区支持长按说话 + 端侧逐字上屏）
-            TextField(
-                inputPlaceholder,
-                text: $text,
-                axis: .vertical
-            )
-            .font(.system(size: 16.5))
-            .foregroundStyle(Theme.ink)
-            .tint(Theme.accent)
-            .lineLimit(1...6)
-            .focused(focused)
+            ClipboardComposer(text: $text, focused: focused, placeholder: inputPlaceholder,
+                              fontSize: 16.5, maxLines: 6, onAttachmentPaste: pasteAttachments)
             .padding(.horizontal, 16)
             .padding(.top, hasTopBarChips ? 6 : 13)
             .padding(.bottom, 6)
-            .submitLabel(.return)
             .overlay {
                 if (!focused.wrappedValue && !speech.isActive) || isHoldRecording {
                     Color.clear
@@ -178,6 +170,10 @@ struct InputBar: View {
         .animation(.snappy(duration: 0.16), value: isHoldRecording)
         .animation(.snappy(duration: 0.16), value: slideToCancel)
         .animation(.easeOut(duration: 0.2), value: focused.wrappedValue)
+        .onChange(of: store.currentID) { _, _ in
+            clipboardJob = nil
+            uploads.removeAll()
+        }
         .onChange(of: text) { _, newValue in
             // 超长粘贴文本自动折叠为顶部片段胶囊，彻底消除 TextField 多行排版卡顿
             guard editingMessage == nil, !speech.isActive, newValue.count >= 3_000 else { return }
@@ -237,13 +233,6 @@ struct InputBar: View {
 
     private var plusMenuButton: some View {
         Menu {
-            if UIPasteboard.general.hasImages {
-                Button {
-                    pasteClipboardImage()
-                } label: { Label("粘贴剪贴板图片", systemImage: "photo.badge.plus") }
-                Divider()
-            }
-
             Button {
                 dismissKeyboard()
                 NativeMediaPresenter.shared.presentCamera { image in
@@ -284,8 +273,9 @@ struct InputBar: View {
             Divider()
 
             Button {
-                if UIPasteboard.general.hasImages {
-                    pasteClipboardImage()
+                let providers = ClipboardAttachments.fromPasteboard()
+                if !providers.isEmpty {
+                    pasteAttachments(providers)
                 } else if let s = UIPasteboard.general.string {
                     if editingMessage == nil && s.count >= 3_000 {
                         pastedTexts.append(makePastedSnippet(from: s))
@@ -298,15 +288,17 @@ struct InputBar: View {
 
             Button {
                 Haptics.selection()
+                clipboardJob = nil
                 store.startNewConversation()
                 text = ""
                 pastedTexts.removeAll()
                 uploads.removeAll()
             } label: { Label("新建对话", systemImage: "square.and.pencil") }
 
-            if !text.isEmpty || !pastedTexts.isEmpty || !uploads.isEmpty {
+            if clipboardJob != nil || !text.isEmpty || !pastedTexts.isEmpty || !uploads.isEmpty {
                 Divider()
                 Button(role: .destructive) {
+                    clipboardJob = nil
                     text = ""
                     pastedTexts.removeAll()
                     uploads.removeAll()
@@ -821,16 +813,32 @@ struct InputBar: View {
         }
     }
 
-    private func pasteClipboardImage() {
-        guard let img = UIPasteboard.general.image else { return }
-        let data = img.jpegData(compressionQuality: 0.88) ?? img.pngData()
-        guard let data else { return }
-        let isPNG = img.jpegData(compressionQuality: 0.88) == nil
-        let name = "Paste_\(Int(Date().timeIntervalSince1970) % 100000).\(isPNG ? "png" : "jpg")"
-        let mime = isPNG ? "image/png" : "image/jpeg"
+    private func pasteAttachments(_ providers: [NSItemProvider]) {
+        guard editingMessage == nil else {
+            uploadAlert = "编辑历史消息暂不支持添加附件，请发送新消息。"
+            return
+        }
+        guard clipboardJob == nil else { return }
+        let job = UUID()
+        let target = store.currentID
+        clipboardJob = job
         Haptics.tap()
-        Task {
-            await enqueueUpload(data: data, filename: name, mime: mime, isImage: true)
+        Task { @MainActor in
+            defer { if clipboardJob == job { clipboardJob = nil } }
+            var failures: [String] = []
+            for provider in providers {
+                guard clipboardJob == job, store.currentID == target else { return }
+                do {
+                    let item = try await ClipboardAttachments.load(provider)
+                    guard clipboardJob == job, store.currentID == target, editingMessage == nil else { return }
+                    await enqueueUpload(data: item.data, filename: item.filename, mime: item.mime, isImage: item.isImage)
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
+            }
+            if clipboardJob == job, !failures.isEmpty {
+                uploadAlert = failures.joined(separator: "\n")
+            }
         }
     }
 

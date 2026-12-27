@@ -39,36 +39,50 @@ extension SideChatDrawer {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if !pendingImages.isEmpty {
+            if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(pendingImages) { item in
+                        ForEach(pendingAttachments) { item in
                             ZStack(alignment: .topTrailing) {
-                                if let uiImg = UIImage(data: item.thumbnail) {
-                                    Image(uiImage: uiImg)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 48, height: 48)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay {
-                                            if item.uploaded == nil && !item.failed {
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .fill(Color.black.opacity(0.35))
-                                                ProgressView()
-                                                    .controlSize(.mini)
-                                                    .tint(.white)
-                                            } else if item.failed {
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .fill(Theme.destructive.opacity(0.55))
-                                                Image(systemName: "exclamationmark.triangle.fill")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white)
-                                            }
+                                Group {
+                                    if let thumbnail = item.thumbnail, let uiImg = UIImage(data: thumbnail) {
+                                        Image(uiImage: uiImg)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 48, height: 48)
+                                    } else {
+                                        VStack(spacing: 3) {
+                                            Image(systemName: "doc.fill")
+                                                .font(.system(size: 16))
+                                            Text(item.filename)
+                                                .font(.system(size: 9))
+                                                .lineLimit(1)
                                         }
+                                        .foregroundStyle(Theme.ink)
+                                        .padding(4)
+                                        .frame(width: 84, height: 48)
+                                        .background(Theme.accentSoft)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay {
+                                    if item.uploaded == nil && !item.failed {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.black.opacity(0.35))
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                    } else if item.failed {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Theme.destructive.opacity(0.55))
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white)
+                                    }
                                 }
                                 Button {
                                     Haptics.tap()
-                                    pendingImages.removeAll { $0.id == item.id }
+                                    pendingAttachments.removeAll { $0.id == item.id }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 15))
@@ -115,18 +129,16 @@ extension SideChatDrawer {
                 .padding(.vertical, 8)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    TextField(
-                        isHoldRecording
+                    ClipboardComposer(
+                        text: draftBinding,
+                        focused: inputFocused,
+                        placeholder: isHoldRecording
                             ? (slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消")
                             : "临时问一句，长按说话…",
-                        text: draftBinding,
-                        axis: .vertical
+                        fontSize: 15.5,
+                        maxLines: 5,
+                        onAttachmentPaste: pasteAttachments
                     )
-                    .font(.system(size: 15.5))
-                    .foregroundStyle(Theme.ink)
-                    .tint(Theme.accent)
-                    .lineLimit(1...5)
-                    .focused(inputFocused)
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
                     .padding(.bottom, 4)
@@ -177,12 +189,29 @@ extension SideChatDrawer {
                                 } label: {
                                     Label("从相册选图", systemImage: "photo")
                                 }
-                                if UIPasteboard.general.hasImages {
-                                    Button {
-                                        pasteClipboardImage()
-                                    } label: {
-                                        Label("粘贴剪贴板图片", systemImage: "doc.on.clipboard")
-                                    }
+                                Button {
+                                    inputFocused.wrappedValue = false
+                                    NativeMediaPresenter.shared.presentFilePicker { urls in
+                                        Task {
+                                            for url in urls {
+                                                do {
+                                                    let item = try ClipboardAttachments.readFile(url)
+                                                    await uploadAttachment(item)
+                                                } catch {
+                                                    uploadError = error.localizedDescription
+                                                }
+                                            }
+                                        }
+                                    } onError: { uploadError = $0 }
+                                } label: {
+                                    Label("选择任意文件", systemImage: "doc")
+                                }
+                                Button {
+                                    let providers = ClipboardAttachments.fromPasteboard()
+                                    if !providers.isEmpty { pasteAttachments(providers) }
+                                    else if let value = UIPasteboard.general.string { draftBinding.wrappedValue += value }
+                                } label: {
+                                    Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
                                 }
                             } label: {
                                 Image(systemName: "photo.badge.plus")
@@ -192,11 +221,11 @@ extension SideChatDrawer {
                                     .contentShape(Circle())
                             }
                             .padding(.leading, 6)
-                            .accessibilityLabel("添加图片")
+                            .accessibilityLabel("添加附件")
 
                             Spacer(minLength: 4)
 
-                            if hasUploadingImage {
+                            if hasUploadingAttachment {
                                 ProgressView()
                                     .controlSize(.small)
                                     .tint(Theme.accent)
@@ -242,7 +271,7 @@ extension SideChatDrawer {
         }
         .liquidGlassCard(cornerRadius: 22, focused: inputFocused.wrappedValue, interactive: false)
         .animation(.snappy(duration: 0.2), value: trimmedQuote.isEmpty)
-        .animation(.snappy(duration: 0.2), value: pendingImages.count)
+        .animation(.snappy(duration: 0.2), value: pendingAttachments.count)
         .animation(.snappy(duration: 0.2), value: canSend)
         .animation(.snappy(duration: 0.2), value: isBusy)
         .animation(.snappy(duration: 0.2), value: speech.state)
@@ -376,14 +405,27 @@ extension SideChatDrawer {
         }
     }
 
-    private func pasteClipboardImage() {
-        guard let img = UIPasteboard.general.image else { return }
-        let jpg = img.jpegData(compressionQuality: 0.86)
-        guard let data = jpg ?? img.pngData() else { return }
-        let ext = jpg != nil ? "jpg" : "png"
+    private func pasteAttachments(_ providers: [NSItemProvider]) {
+        guard clipboardJob == nil else { return }
+        let job = UUID()
+        clipboardJob = job
         Haptics.tap()
-        Task {
-            await uploadImageData(data, filename: "SidePaste_\(Int(Date().timeIntervalSince1970) % 100000).\(ext)")
+        Task { @MainActor in
+            defer { if clipboardJob == job { clipboardJob = nil } }
+            var failures: [String] = []
+            for provider in providers {
+                guard clipboardJob == job else { return }
+                do {
+                    let item = try await ClipboardAttachments.load(provider)
+                    guard clipboardJob == job else { return }
+                    await uploadAttachment(item)
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
+            }
+            if clipboardJob == job, !failures.isEmpty {
+                uploadError = failures.joined(separator: "\n")
+            }
         }
     }
 
@@ -397,26 +439,36 @@ extension SideChatDrawer {
             compressed = raw
             mime = filename.hasSuffix(".png") ? "image/png" : "image/jpeg"
         }
-        let item = SidePendingImage(thumbnail: compressed)
+        let safeFilename = mime == "image/jpeg"
+            ? (filename as NSString).deletingPathExtension + ".jpg" : filename
+        await uploadAttachment(PickedMediaItem(data: compressed, filename: safeFilename, mime: mime, isImage: true))
+    }
+
+    private func uploadAttachment(_ media: PickedMediaItem) async {
+        guard media.data.count <= ClipboardAttachments.maxBytes else {
+            uploadError = "「\(media.filename)」超过 95 MB 上传上限。"
+            return
+        }
+        let item = SidePendingAttachment(filename: media.filename, thumbnail: media.isImage ? media.data : nil)
         let itemID = item.id
-        pendingImages.append(item)
+        pendingAttachments.append(item)
         let ephID = sideStore.ephemeralConvID(for: sessionKey)
         do {
             let uploaded = try await BackendAPI.uploadFile(
-                data: compressed,
-                filename: filename,
-                mime: mime,
+                data: media.data,
+                filename: media.filename,
+                mime: media.mime,
                 conversationID: ephID,
                 config: settings.config
             )
-            if let idx = pendingImages.firstIndex(where: { $0.id == itemID }) {
-                pendingImages[idx].uploaded = uploaded
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == itemID }) {
+                pendingAttachments[idx].uploaded = uploaded
             }
         } catch {
-            if let idx = pendingImages.firstIndex(where: { $0.id == itemID }) {
-                pendingImages[idx].failed = true
+            if let idx = pendingAttachments.firstIndex(where: { $0.id == itemID }) {
+                pendingAttachments[idx].failed = true
+                uploadError = error.localizedDescription
             }
-            uploadError = error.localizedDescription
         }
     }
 
@@ -424,8 +476,8 @@ extension SideChatDrawer {
         guard canSend else { return }
         Haptics.send()
         inputFocused.wrappedValue = false
-        let atts = readyImages
-        pendingImages.removeAll()
+        let atts = readyAttachments
+        pendingAttachments.removeAll()
         sideStore.send(
             for: sessionKey,
             attachments: atts,

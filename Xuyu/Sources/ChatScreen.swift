@@ -8,7 +8,7 @@ struct ChatScreen: View {
     @Binding var draft: String
     @Binding var quotedText: String?
     @Binding var jumpTargetID: String?
-    var inputFocused: FocusState<Bool>.Binding
+    var inputFocused: Binding<Bool>
     let hasSideChatActivity: Bool
     let isSideChatRunning: Bool
     let openDrawer: () -> Void

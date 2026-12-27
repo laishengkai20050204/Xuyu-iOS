@@ -16,8 +16,8 @@ struct RootView: View {
     @State private var leftRefreshTask: Task<Void, Never>? = nil
     @State private var drafts: [String: String] = [:]
     @State private var quotes: [String: String] = [:]
-    @FocusState private var inputFocused: Bool
-    @FocusState private var sideInputFocused: Bool
+    @State private var inputFocused = false
+    @State private var sideInputFocused = false
 
     private var activeDraftKey: String { store.currentID ?? "__new__" }
 
