@@ -143,6 +143,16 @@ struct TraceChainView: View {
     let blocks: [TraceBlock]
     let isActive: Bool
 
+    private static func attributedThinking(_ raw: String) -> AttributedString {
+        let opts = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let md = try? AttributedString(markdown: raw, options: opts) {
+            return md
+        }
+        return AttributedString(raw)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if blocks.isEmpty {
@@ -170,7 +180,7 @@ struct TraceChainView: View {
                                     .foregroundStyle(Theme.tertiaryInk)
                                     .shimmer(streaming)
                             }
-                            Text(text)
+                            Text(Self.attributedThinking(text))
                                 .font(.system(size: 14.5))
                                 .foregroundStyle(Theme.ink.opacity(0.86))
                                 .lineSpacing(5.5)

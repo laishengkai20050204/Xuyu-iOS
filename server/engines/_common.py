@@ -69,6 +69,26 @@ def fmt_size(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
+_BOLD_LINE_RE = re.compile(r"\*\*([^\n*]+?)\*\*")
+_ATX_HEADING_RE = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_STRAY_BOLD_START_RE = re.compile(r"(?m)^[ \t]*\*\*[ \t]*")
+_STRAY_BOLD_END_RE = re.compile(r"[ \t]*\*\*[ \t]*$", re.M)
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def clean_thinking_text(text: str) -> str:
+    """清理思考过程摘要与中间说明中的裸 `**` 粗体符号及 ATX `#` 标题前缀。"""
+    s = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not s.strip():
+        return ""
+    s = _BOLD_LINE_RE.sub(r"\1", s)
+    s = _ATX_HEADING_RE.sub("", s)
+    s = _STRAY_BOLD_START_RE.sub("", s)
+    s = _STRAY_BOLD_END_RE.sub("", s)
+    s = _MULTI_NL_RE.sub("\n\n", s)
+    return s.strip()
+
+
 def is_within_dir(path: str, base_dir: str) -> bool:
     if not path or not base_dir:
         return False

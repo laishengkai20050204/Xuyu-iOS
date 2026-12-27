@@ -13,6 +13,7 @@ import traceback
 import uuid
 
 from engines import AgentEngine, AgentInput, AgentSnapshot, InputFile
+from engines._common import clean_thinking_text
 
 from .artifacts_store import ArtifactsMixin
 from .auth import REGISTRY
@@ -404,12 +405,27 @@ class UserStore(
         return "新对话"
 
     @staticmethod
+    def _clean_trace(trace: list[dict]) -> list[dict]:
+        cleaned: list[dict] = []
+        for it in trace or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("kind") == "thinking":
+                txt = clean_thinking_text(str(it.get("text") or ""))
+                if not txt:
+                    continue
+                cleaned.append({**it, "text": txt})
+            else:
+                cleaned.append(it)
+        return cleaned
+
+    @staticmethod
     def _synthesize_trace(m: dict) -> list[dict]:
         trace = _loads_json(m.get("trace_json"), [])
         if trace:
-            return trace
+            return UserStore._clean_trace(trace)
         out = []
-        thinking = (m.get("thinking_text") or "").strip()
+        thinking = clean_thinking_text(m.get("thinking_text") or "")
         if thinking:
             out.append({"id": "k_legacy", "kind": "thinking", "text": thinking})
         for idx, st in enumerate(_loads_json(m.get("steps_json"), [])):
@@ -485,8 +501,8 @@ class UserStore(
             "artifacts": arts,
             "cards": cards,
             "steps": _loads_json(m.get("steps_json"), []),
-            "trace": live_trace if live_trace is not None else self._synthesize_trace(m),
-            "thinking": m.get("thinking_text") or "",
+            "trace": self._clean_trace(live_trace) if live_trace is not None else self._synthesize_trace(m),
+            "thinking": clean_thinking_text(m.get("thinking_text") or ""),
             "stats": enrich_stats_with_cost(
                 _loads_json(m.get("stats_json"), None) or None,
                 fallback_model=str(m.get("model") or ""),

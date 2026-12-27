@@ -48,6 +48,7 @@ from ._common import (
     SEARCH_MODEL,
     WORKDIR,
     build_system_instructions,
+    clean_thinking_text,
     fmt_size,
     format_missed_history,
     get_global_semaphore,
@@ -340,6 +341,7 @@ class _TaskState:
     auto_release: bool = False
     step_index: dict[str, int] = field(default_factory=dict)
     texts: list[str] = field(default_factory=list)
+    pending_texts: list[str] = field(default_factory=list)
     trace_seq: int = 0
 
 
@@ -478,22 +480,37 @@ class ClaudeSDKAgent(AgentEngine):
             fn(rec)
             rec.snapshot.rev += 1
 
+    def _append_thinking_unlocked(self, r: _TaskState, text: str):
+        cleaned = clean_thinking_text(text)
+        if not cleaned:
+            return
+        if r.snapshot.trace and r.snapshot.trace[-1].get("kind") == "thinking":
+            r.snapshot.trace[-1]["text"] += "\n\n" + cleaned
+        else:
+            r.trace_seq += 1
+            r.snapshot.trace.append({"id": f"k{r.trace_seq}", "kind": "thinking", "text": cleaned})
+
+    def _flush_pending_texts_unlocked(self, r: _TaskState):
+        if not r.pending_texts:
+            return
+        for t in r.pending_texts:
+            self._append_thinking_unlocked(r, t)
+        r.pending_texts.clear()
+
     def _add_thinking(self, rec: _TaskState, text: str):
-        t = (text or "").strip()
-        if not t:
+        cleaned = clean_thinking_text(text)
+        if not cleaned:
             return
         def _op(r: _TaskState):
-            if r.snapshot.trace and r.snapshot.trace[-1].get("kind") == "thinking":
-                r.snapshot.trace[-1]["text"] += "\n\n" + t
-            else:
-                r.trace_seq += 1
-                r.snapshot.trace.append({"id": f"k{r.trace_seq}", "kind": "thinking", "text": t})
+            self._append_thinking_unlocked(r, cleaned)
             r.snapshot.progress = "正在思考…"
         self._mutate(rec, _op)
 
     def _add_step(self, rec: _TaskState, step_id: str, name: str, detail: str, inp_str: str, sub: bool, parent_id: str | None = None):
         norm_name = normalize_tool_name(name)
         def _op(r: _TaskState):
+            if not sub:
+                self._flush_pending_texts_unlocked(r)
             r.trace_seq += 1
             sid = step_id or f"s{r.trace_seq}"
             entry = {
@@ -746,6 +763,7 @@ class ClaudeSDKAgent(AgentEngine):
             r.snapshot.cards.clear()
             r.snapshot.progress = "正在重建会话上下文…"
             r.texts.clear()
+            r.pending_texts.clear()
             r.step_index.clear()
             r.trace_seq = 0
             r.session_id = None
@@ -765,6 +783,7 @@ class ClaudeSDKAgent(AgentEngine):
                         self._mutate(rec, _save_sid)
             elif isinstance(msg, AssistantMessage):
                 sub = bool(msg.parent_tool_use_id)
+                has_tool_use = any(isinstance(x, ToolUseBlock) for x in msg.content)
                 for b in msg.content:
                     if isinstance(b, ToolUseBlock):
                         det = tool_detail(b.name, b.input)
@@ -782,9 +801,14 @@ class ClaudeSDKAgent(AgentEngine):
                     elif isinstance(b, ThinkingBlock) and b.thinking.strip():
                         self._add_thinking(rec, b.thinking)
                     elif isinstance(b, TextBlock) and b.text.strip():
-                        def _add_txt(r: _TaskState):
-                            r.texts.append(b.text)
-                            r.snapshot.progress = "正在整理回复…"
+                        def _add_txt(r: _TaskState, txt: str = b.text, with_tool: bool = has_tool_use):
+                            r.texts.append(txt)
+                            if with_tool:
+                                self._append_thinking_unlocked(r, txt)
+                                r.snapshot.progress = "正在思考…"
+                            else:
+                                r.pending_texts.append(txt)
+                                r.snapshot.progress = "正在整理回复…"
                         self._mutate(rec, _add_txt)
             elif isinstance(msg, UserMessage):
                 if isinstance(msg.content, list):
@@ -880,6 +904,13 @@ class ClaudeSDKAgent(AgentEngine):
             self._finalize(rec, "error", self._partial_text(rec), short(err, 500), stats)
             return False
         final_text = (result.result or self._partial_text(rec)).strip()
+        def _flush_leftovers(r: _TaskState):
+            if r.pending_texts:
+                for t in r.pending_texts:
+                    if t.strip() and t.strip() != final_text:
+                        self._append_thinking_unlocked(r, t)
+                r.pending_texts.clear()
+        self._mutate(rec, _flush_leftovers)
         self._finalize(rec, "done", final_text, None, stats)
         return False
 

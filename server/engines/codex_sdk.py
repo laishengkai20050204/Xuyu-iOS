@@ -29,6 +29,7 @@ from ._common import (
     MAX_RUNTIME,
     WORKDIR,
     build_system_instructions,
+    clean_thinking_text,
     fmt_size,
     format_missed_history,
     get_global_semaphore,
@@ -70,7 +71,12 @@ class _CodexTaskState:
     step_index: dict[str, int] = field(default_factory=dict)
     all_texts: list[str] = field(default_factory=list)
     final_texts: list[str] = field(default_factory=list)
+    unpromoted_texts: list[str] = field(default_factory=list)
+    pending_unphased_msg: tuple[str, str] | None = None
     reasoning_seen: set[str] = field(default_factory=set)
+    reasoning_buffers: dict[str, dict[int, str]] = field(default_factory=dict)
+    thinking_slots: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
+    thinking_key_to_idx: dict[str, int] = field(default_factory=dict)
     streaming_text: bool = False
     trace_seq: int = 0
     in_tokens: int = 0
@@ -254,21 +260,70 @@ class CodexSDKEngine(AgentEngine):
             fn(rec)
             rec.snapshot.rev += 1
 
+    def _upsert_thinking_segment(self, r: _CodexTaskState, key: str, text: str):
+        cleaned = clean_thinking_text(text)
+        if not cleaned:
+            return
+        if key in r.thinking_key_to_idx:
+            tidx = r.thinking_key_to_idx[key]
+            if 0 <= tidx < len(r.snapshot.trace):
+                slots = r.thinking_slots.setdefault(tidx, [])
+                for i, (k, _) in enumerate(slots):
+                    if k == key:
+                        slots[i] = (key, cleaned)
+                        break
+                else:
+                    slots.append((key, cleaned))
+                r.snapshot.trace[tidx]["text"] = "\n\n".join(seg for _, seg in slots if seg)
+                return
+        if r.snapshot.trace and r.snapshot.trace[-1].get("kind") == "thinking":
+            tidx = len(r.snapshot.trace) - 1
+            slots = r.thinking_slots.setdefault(tidx, [])
+        else:
+            r.trace_seq += 1
+            tidx = len(r.snapshot.trace)
+            r.snapshot.trace.append({"id": f"k{r.trace_seq}", "kind": "thinking", "text": ""})
+            slots = []
+            r.thinking_slots[tidx] = slots
+        r.thinking_key_to_idx[key] = tidx
+        slots.append((key, cleaned))
+        r.snapshot.trace[tidx]["text"] = "\n\n".join(seg for _, seg in slots if seg)
+
+    def _promote_pending_unphased(self, r: _CodexTaskState):
+        if not r.pending_unphased_msg:
+            return
+        pid, ptxt = r.pending_unphased_msg
+        r.pending_unphased_msg = None
+        if r.unpromoted_texts and r.unpromoted_texts[-1] == ptxt:
+            r.unpromoted_texts.pop()
+        self._upsert_thinking_segment(r, f"c:{pid}", ptxt)
+
     def _add_thinking(self, rec: _CodexTaskState, text: str, item_id: str | None = None):
-        t = (text or "").strip()
-        if not t:
+        cleaned = clean_thinking_text(text)
+        if not cleaned:
             return
 
         def _op(r: _CodexTaskState):
             if item_id:
-                if item_id in r.reasoning_seen:
-                    return
                 r.reasoning_seen.add(item_id)
-            if r.snapshot.trace and r.snapshot.trace[-1].get("kind") == "thinking":
-                r.snapshot.trace[-1]["text"] += "\n\n" + t
+                key = f"r:{item_id}"
             else:
-                r.trace_seq += 1
-                r.snapshot.trace.append({"id": f"k{r.trace_seq}", "kind": "thinking", "text": t})
+                key = f"k:{r.trace_seq + 1}:{len(r.thinking_key_to_idx)}"
+            self._upsert_thinking_segment(r, key, cleaned)
+            r.snapshot.progress = "正在思考…"
+
+        self._mutate(rec, _op)
+
+    def _append_reasoning_delta(self, rec: _CodexTaskState, item_id: str, part_idx: int, delta: str):
+        if not item_id or not delta:
+            return
+
+        def _op(r: _CodexTaskState):
+            parts = r.reasoning_buffers.setdefault(item_id, {})
+            parts[part_idx] = parts.get(part_idx, "") + delta
+            joined = "\n\n".join(parts[k] for k in sorted(parts) if parts[k].strip())
+            if joined:
+                self._upsert_thinking_segment(r, f"r:{item_id}", joined)
             r.snapshot.progress = "正在思考…"
 
         self._mutate(rec, _op)
@@ -284,6 +339,7 @@ class CodexSDKEngine(AgentEngine):
         parent_id: str | None = None,
     ):
         def _op(r: _CodexTaskState):
+            self._promote_pending_unphased(r)
             r.trace_seq += 1
             sid = step_id or f"s{r.trace_seq}"
             if sid in r.step_index:
@@ -325,9 +381,16 @@ class CodexSDKEngine(AgentEngine):
 
         self._mutate(rec, _op)
 
-    def _best_text(self, rec: _CodexTaskState) -> str:
+    def _best_text(self, rec: _CodexTaskState, *, allow_commentary_fallback: bool = False) -> str:
         with self._lock:
-            src = rec.final_texts if rec.final_texts else rec.all_texts
+            if rec.final_texts:
+                src = rec.final_texts
+            elif rec.unpromoted_texts:
+                src = rec.unpromoted_texts
+            elif allow_commentary_fallback and rec.all_texts:
+                src = rec.all_texts[-1:]
+            else:
+                src = []
             return "\n\n".join(t.strip() for t in src if t.strip()).strip()
 
     def _reset_for_retry(self, rec: _CodexTaskState):
@@ -338,7 +401,12 @@ class CodexSDKEngine(AgentEngine):
             r.snapshot.progress = "正在重建会话上下文…"
             r.all_texts.clear()
             r.final_texts.clear()
+            r.unpromoted_texts.clear()
+            r.pending_unphased_msg = None
             r.reasoning_seen.clear()
+            r.reasoning_buffers.clear()
+            r.thinking_slots.clear()
+            r.thinking_key_to_idx.clear()
             r.step_index.clear()
             r.streaming_text = False
             r.trace_seq = 0
@@ -712,8 +780,19 @@ class CodexSDKEngine(AgentEngine):
                 method = notif.method
                 payload = notif.payload
 
-                if method in ("item/reasoning/summaryPartAdded", "item/reasoning/summaryTextDelta"):
+                if method == "item/reasoning/summaryPartAdded":
                     self._mutate(rec, lambda r: setattr(r.snapshot, "progress", "正在思考…"))
+                elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                    item_id = str(getattr(payload, "item_id", "") or "")
+                    delta = str(getattr(payload, "delta", "") or "")
+                    if method == "item/reasoning/summaryTextDelta":
+                        part_idx = int(getattr(payload, "summary_index", 0) or 0)
+                    else:
+                        part_idx = int(getattr(payload, "content_index", 0) or 0)
+                    if item_id and delta:
+                        self._append_reasoning_delta(rec, item_id, part_idx, delta)
+                    else:
+                        self._mutate(rec, lambda r: setattr(r.snapshot, "progress", "正在思考…"))
                 elif method == "item/agentMessage/delta":
                     if not rec.streaming_text:
                         def _mark_stream(r: _CodexTaskState):
@@ -767,7 +846,7 @@ class CodexSDKEngine(AgentEngine):
                             return True
                         self._finalize(rec, "error", self._best_text(rec), short(str(err_txt), 500), stats)
                         return False
-                    self._finalize(rec, "done", self._best_text(rec), None, stats)
+                    self._finalize(rec, "done", self._best_text(rec, allow_commentary_fallback=True), None, stats)
                     return False
         finally:
             try:
@@ -893,10 +972,19 @@ class CodexSDKEngine(AgentEngine):
         elif itype == "agentMessage":
             txt = str(getattr(it, "text", "") or "").strip()
             phase = _enum_val(getattr(it, "phase", None))
+            mid = str(iid or f"m{rec.trace_seq + 1}")
             if txt:
                 def _add_msg(r: _CodexTaskState):
+                    self._promote_pending_unphased(r)
                     r.all_texts.append(txt)
                     if phase == "final_answer":
                         r.final_texts.append(txt)
+                        r.snapshot.progress = "正在整理回复…"
+                    elif phase in ("commentary", "partial_answer"):
+                        self._upsert_thinking_segment(r, f"c:{mid}", txt)
+                        r.snapshot.progress = "正在思考…"
+                    else:
+                        r.unpromoted_texts.append(txt)
+                        r.pending_unphased_msg = (mid, txt)
                         r.snapshot.progress = "正在整理回复…"
                 self._mutate(rec, _add_msg)

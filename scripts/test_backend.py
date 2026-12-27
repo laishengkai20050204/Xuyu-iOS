@@ -913,6 +913,55 @@ def run_tests() -> None:
             assert pdf_fn.endswith(".pdf") and pdf_bytes[:4] == b"%PDF" and len(pdf_bytes) > 4000
         print("[PASS] skill enable/disable & live-doc (emit_doc) parse, edit merge & docx/pdf export")
 
+        # 14) 思考过程清理（** ** / # 前缀）+ Codex/Claude 中途过程实时流式与保留
+        import types
+        from engines._common import clean_thinking_text
+        from engines.codex_sdk import CodexSDKEngine, _CodexTaskState
+        from engines.claude_sdk import ClaudeSDKAgent, _TaskState
+        from engines import AgentInput, AgentSnapshot
+
+        assert clean_thinking_text("**Inspecting OS**\n\n### Next step\n**Streaming head") == "Inspecting OS\n\nNext step\nStreaming head"
+        assert clean_thinking_text("普通中文说明，保留 *重点*。") == "普通中文说明，保留 *重点*。"
+
+        # CodexSDKEngine: streaming reasoning delta + item/completed dedup + commentary + unphased promotion
+        c_eng = CodexSDKEngine()
+        c_inp = AgentInput(
+            session_key="u:c1", title="test", text="hi", model="openai-agent/gpt-6.2-sol",
+            workspace_dir=tmp, inbox_dir=tmp, outbox_dir=tmp, scratch_dir=tmp,
+        )
+        c_rec = _CodexTaskState(task_id="tc1", inp=c_inp, snapshot=AgentSnapshot(task_id="tc1", status="running"))
+        c_eng._append_reasoning_delta(c_rec, "r1", 0, "**Inspect")
+        c_eng._append_reasoning_delta(c_rec, "r1", 0, "ing OS**")
+        assert len(c_rec.snapshot.trace) == 1 and c_rec.snapshot.trace[0]["text"] == "Inspecting OS", c_rec.snapshot.trace
+        c_eng._handle_item_completed(c_rec, types.SimpleNamespace(type="reasoning", id="r1", summary=["**Inspecting OS**"], content=[]))
+        assert len(c_rec.snapshot.trace) == 1 and c_rec.snapshot.trace[0]["text"] == "Inspecting OS", c_rec.snapshot.trace
+        c_eng._handle_item_completed(c_rec, types.SimpleNamespace(type="agentMessage", id="m1", phase="commentary", text="我先检查一下环境。"))
+        assert "我先检查一下环境。" in c_rec.snapshot.trace[0]["text"], c_rec.snapshot.trace
+        c_eng._handle_item_completed(c_rec, types.SimpleNamespace(type="agentMessage", id="m2", phase=None, text="接着查看配置。"))
+        c_eng._start_step(c_rec, "s1", "Bash", "ls", '{"command":"ls"}')
+        assert c_rec.snapshot.trace[0]["kind"] == "thinking" and "接着查看配置。" in c_rec.snapshot.trace[0]["text"], c_rec.snapshot.trace
+        assert c_rec.snapshot.trace[1]["kind"] == "step", c_rec.snapshot.trace
+        c_eng._handle_item_completed(c_rec, types.SimpleNamespace(type="agentMessage", id="m3", phase="final_answer", text="最终答案。"))
+        assert c_eng._best_text(c_rec, allow_commentary_fallback=True) == "最终答案。", c_eng._best_text(c_rec)
+        # Stopped case does not duplicate commentary into final content
+        c_rec2 = _CodexTaskState(task_id="tc2", inp=c_inp, snapshot=AgentSnapshot(task_id="tc2", status="running"))
+        c_eng._handle_item_completed(c_rec2, types.SimpleNamespace(type="agentMessage", id="mc", phase="commentary", text="中途汇报。"))
+        assert c_eng._best_text(c_rec2) == "", c_eng._best_text(c_rec2)
+        assert c_rec2.snapshot.trace[0]["text"] == "中途汇报。", c_rec2.snapshot.trace
+
+        # ClaudeSDKAgent: pre-tool TextBlock flows into trace cleanly
+        cl_eng = ClaudeSDKAgent()
+        cl_rec = _TaskState(task_id="tcl1", inp=c_inp, snapshot=AgentSnapshot(task_id="tcl1", status="running"))
+        cl_eng._mutate(cl_rec, lambda r: r.pending_texts.append("**先查一下文件**"))
+        cl_eng._add_step(cl_rec, "st1", "Read", "a.py", "{}", sub=False)
+        assert len(cl_rec.snapshot.trace) == 2
+        assert cl_rec.snapshot.trace[0]["kind"] == "thinking" and cl_rec.snapshot.trace[0]["text"] == "先查一下文件", cl_rec.snapshot.trace
+        assert cl_rec.snapshot.trace[1]["kind"] == "step", cl_rec.snapshot.trace
+        # store._clean_trace cleans historical DB thinking entries
+        cleaned_legacy = st._clean_trace([{"id": "k1", "kind": "thinking", "text": "**Old Title**\n\n**Half"}])
+        assert cleaned_legacy == [{"id": "k1", "kind": "thinking", "text": "Old Title\n\nHalf"}], cleaned_legacy
+        print("[PASS] thinking cleanup, live reasoning deltas & commentary preservation")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")
