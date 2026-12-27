@@ -1,11 +1,6 @@
 import QuickLook
 import SwiftUI
 
-private struct WorkspacePreviewItem: Identifiable {
-    var id: String { url.path }
-    let url: URL
-}
-
 /// 可嵌入右侧抽屉「文件」标签页的本对话文件与产物浏览器：
 /// 上半部分展示本对话已生成的产物（点击复用原生图片/网页/QuickLook 预览），
 /// 下半部分展示本对话工作区文件（outbox / scratch / inbox）。
@@ -17,8 +12,7 @@ struct WorkspaceFilesTabView: View {
 
     @State private var files: [WorkspaceFileItem] = []
     @State private var loading = false
-    @State private var downloadingPath: String?
-    @State private var previewItem: WorkspacePreviewItem?
+    @State private var previewItem: FileDownloadSpec?
     @State private var errorMsg: String?
 
     private var grouped: [(String, String, [WorkspaceFileItem])] {
@@ -107,17 +101,14 @@ struct WorkspaceFilesTabView: View {
                                                     Text("\(file.formattedSize) · \(relativeTime(file.modifiedDate))")
                                                         .font(.system(size: 11))
                                                         .foregroundStyle(Theme.tertiaryInk)
+                                                    if let conversationID {
+                                                        DownloadCardStatus(spec: .workspace(file, conversationID: conversationID, config: settings.config))
+                                                    }
                                                 }
                                                 Spacer(minLength: 4)
-                                                if downloadingPath == file.path {
-                                                    ProgressView()
-                                                        .controlSize(.mini)
-                                                        .tint(Theme.accent)
-                                                } else {
-                                                    Image(systemName: "chevron.right")
-                                                        .font(.system(size: 10.5, weight: .semibold))
-                                                        .foregroundStyle(Theme.tertiaryInk)
-                                                }
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(Theme.tertiaryInk)
                                             }
                                             .padding(.horizontal, 11)
                                             .padding(.vertical, 9)
@@ -146,9 +137,11 @@ struct WorkspaceFilesTabView: View {
             await reload()
         }
         .sheet(item: $previewItem) { item in
-            WorkspaceQuickLookSheet(url: item.url)
-                .ignoresSafeArea()
-                .preferredColorScheme(settings.appearanceMode.colorScheme)
+            ManagedFilePreview(spec: item) { url in
+                LocalFilePreviewSheet(url: url, title: item.title)
+            }
+            .environment(settings)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .alert("无法打开文件", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
             Button("好", role: .cancel) {}
@@ -187,23 +180,9 @@ struct WorkspaceFilesTabView: View {
     }
 
     private func openFile(_ file: WorkspaceFileItem) {
-        guard let conversationID, downloadingPath == nil else { return }
+        guard let conversationID else { return }
         Haptics.tap()
-        downloadingPath = file.path
-        Task {
-            defer { downloadingPath = nil }
-            do {
-                let localURL = try await BackendAPI.downloadWorkspaceFile(
-                    conversationID: conversationID,
-                    path: file.path,
-                    name: file.name,
-                    config: settings.config
-                )
-                previewItem = WorkspacePreviewItem(url: localURL)
-            } catch {
-                errorMsg = error.localizedDescription
-            }
-        }
+        previewItem = .workspace(file, conversationID: conversationID, config: settings.config)
     }
 
     private func relativeTime(_ date: Date) -> String {
@@ -232,30 +211,6 @@ struct WorkspaceFilesSheet: View {
                             .font(.system(size: 15, weight: .semibold))
                     }
                 }
-        }
-    }
-}
-
-private struct WorkspaceQuickLookSheet: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
-
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let ql = QLPreviewController()
-        ql.dataSource = context.coordinator
-        return UINavigationController(rootViewController: ql)
-    }
-
-    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
-
-    final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let url: URL
-        init(url: URL) { self.url = url }
-
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
         }
     }
 }

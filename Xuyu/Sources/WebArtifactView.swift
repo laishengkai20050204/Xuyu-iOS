@@ -35,8 +35,10 @@ struct InlineWebArtifactCard: View {
     @State private var failed = false
     @State private var measuredHeight: CGFloat
     @State private var syncBadge = false
+    @State private var retry = 0
+    @State private var downloads = FileDownloadManager.shared
 
-    private var cacheKey: String { "\(file.id)-v\(file.contentRev ?? 1)" }
+    private var cacheKey: String { FileDownloadSpec.attachment(file, config: settings.config).id }
     private var minHeight: CGFloat { file.isSVG ? 120 : 140 }
     // 放开高度让移动端微应用、幻灯片等完整展开，仅保留极端超长页的安全兜底上限
     private var maxHeight: CGFloat { file.isSVG ? 1000 : 1600 }
@@ -44,9 +46,8 @@ struct InlineWebArtifactCard: View {
     init(file: FileAttachment, onExpand: @escaping (URL) -> Void) {
         self.file = file
         self.onExpand = onExpand
-        let key = "\(file.id)-v\(file.contentRev ?? 1)"
-        _localURL = State(initialValue: BackendAPI.cachedFileURL(file))
-        _measuredHeight = State(initialValue: InlineWebHeightCache.shared.height(for: key) ?? 0)
+        _localURL = State(initialValue: nil)
+        _measuredHeight = State(initialValue: 0)
     }
 
     private var clampedHeight: CGFloat {
@@ -110,7 +111,7 @@ struct InlineWebArtifactCard: View {
                             .font(.footnote)
                             .foregroundStyle(Theme.secondaryInk)
                         Button("重试") {
-                            Task { await loadFile() }
+                            retry += 1
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
@@ -118,7 +119,11 @@ struct InlineWebArtifactCard: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 8) {
-                        ProgressView().tint(Theme.accent)
+                        if let record = downloads.status(.attachment(file, config: settings.config)), record.phase == .downloading {
+                            DownloadProgressLine(record: record).padding(.horizontal, 24)
+                        } else {
+                            ProgressView().tint(Theme.accent)
+                        }
                         Text("正在加载预览…")
                             .font(.caption)
                             .foregroundStyle(Theme.tertiaryInk)
@@ -171,9 +176,11 @@ struct InlineWebArtifactCard: View {
                 .accessibilityLabel(isPinned ? "从我的工件移除" : "保存到我的工件")
 
                 Button {
-                    if let url = localURL {
+                    if let url = localURL, FileManager.default.fileExists(atPath: url.path) {
                         Haptics.tap()
                         onExpand(url)
+                    } else {
+                        retry += 1
                     }
                 } label: {
                     Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -185,19 +192,21 @@ struct InlineWebArtifactCard: View {
             }
             .padding(.horizontal, 2)
         }
-        .task(id: cacheKey) {
-            if localURL == nil {
-                await loadFile()
-            }
+        .task(id: cacheKey + "-\(retry)") {
+            localURL = BackendAPI.cachedFileURL(file, config: settings.config)
+            measuredHeight = InlineWebHeightCache.shared.height(for: cacheKey) ?? 0
+            if localURL == nil { await loadFile() }
         }
     }
 
     private func loadFile() async {
         failed = false
         do {
-            localURL = try await BackendAPI.downloadFile(file, config: settings.config)
+            let url = try await BackendAPI.downloadFile(file, config: settings.config)
+            try Task.checkCancellation()
+            localURL = url
         } catch {
-            failed = true
+            if !Task.isCancelled { failed = true }
         }
     }
 
@@ -242,35 +251,8 @@ struct HTMLPreviewSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            LocalWebContentView(
-                fileURL: fileURL,
-                inlineHTML: isSVG ? svgWrappedHTML() : nil,
-                artifact: isSVG ? nil : artifact,
-                onStateChange: { nextState in
-                    guard let art = artifact else { return }
-                    store.syncArtifactState(artifactID: art.id, state: nextState, config: settings.config)
-                    withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
-                },
-                onSubmit: { payload, summary in
-                    guard let art = artifact else { return }
-                    Haptics.send()
-                    store.submitArtifact(
-                        artifactID: art.id,
-                        title: art.displayTitle,
-                        state: payload,
-                        summary: summary ?? "",
-                        config: settings.config
-                    )
-                    dismiss()
-                }
-            )
-            .background(Theme.background)
-            .ignoresSafeArea(edges: .bottom)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+        VStack(spacing: 0) {
+            FilePreviewHeader(title: title, onClose: { dismiss() }) {
                     HStack(spacing: 12) {
                         ShareLink(item: fileURL) {
                             Image(systemName: "square.and.arrow.up")
@@ -317,12 +299,33 @@ struct HTMLPreviewSheet: View {
                                 .transition(.opacity)
                         }
                     }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
             }
+            LocalWebContentView(
+                fileURL: fileURL,
+                inlineHTML: isSVG ? svgWrappedHTML() : nil,
+                artifact: isSVG ? nil : artifact,
+                onStateChange: { nextState in
+                    guard let art = artifact else { return }
+                    store.syncArtifactState(artifactID: art.id, state: nextState, config: settings.config)
+                    withAnimation(.easeOut(duration: 0.2)) { syncBadge = true }
+                },
+                onSubmit: { payload, summary in
+                    guard let art = artifact else { return }
+                    Haptics.send()
+                    store.submitArtifact(
+                        artifactID: art.id,
+                        title: art.displayTitle,
+                        state: payload,
+                        summary: summary ?? "",
+                        config: settings.config
+                    )
+                    dismiss()
+                }
+            )
+            .background(Theme.background)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(Theme.background)
         .preferredColorScheme(settings.appearanceMode.colorScheme)
     }
 
@@ -374,7 +377,8 @@ struct InlineWebPreviewSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            FilePreviewHeader(title: title, onClose: { dismiss() }) { EmptyView() }
             LocalWebContentView(
                 fileURL: nil,
                 inlineHTML: isSVG ? Self.wrapSVG(code) : code,
@@ -383,15 +387,9 @@ struct InlineWebPreviewSheet: View {
                 onSubmit: { _, _ in }
             )
             .background(Theme.background)
-            .ignoresSafeArea(edges: .bottom)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(Theme.background)
         .preferredColorScheme(settings.appearanceMode.colorScheme)
     }
 }

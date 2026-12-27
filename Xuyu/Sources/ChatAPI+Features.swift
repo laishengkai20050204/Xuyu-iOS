@@ -205,28 +205,8 @@ extension BackendAPI {
         try await call("GET", "/conversations/\(conversationID)/workspace-files", config: config, as: WorkspaceFilesRespDTO.self).data
     }
 
-    static func downloadWorkspaceFile(conversationID: String, path: String, name: String, config: APIConfig) async throws -> URL {
-        guard config.hasAccessCode else { throw APIError.notConfigured }
-        let encodedPath = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? path
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("xuyu-ws-files/\(conversationID)", isDirectory: true)
-        let safeName = name.replacingOccurrences(of: "/", with: "_")
-        let dest = dir.appendingPathComponent(safeName.isEmpty ? "file" : safeName)
-        var req = URLRequest(url: try url("/conversations/\(conversationID)/workspace-file?path=\(encodedPath)", config: config))
-        req.httpMethod = "GET"
-        req.timeoutInterval = 90
-        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        let (tempURL, response) = try await ChatAPI.session.download(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError.http(http.statusCode, "下载文件失败")
-        }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try? FileManager.default.removeItem(at: dest)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: dest)
-        return dest
+    static func downloadWorkspaceFile(conversationID: String, file: WorkspaceFileItem, config: APIConfig) async throws -> URL {
+        try await FileDownloadManager.shared.download(.workspace(file, conversationID: conversationID, config: config), config: config)
     }
 
     // MARK: - 定时任务执行记录
@@ -457,32 +437,11 @@ extension BackendAPI {
         guard config.hasAccessCode else { throw APIError.notConfigured }
         let cleanFmt = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let ext = cleanFmt == "pdf" ? "pdf" : (cleanFmt == "md" ? "md" : "docx")
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("xuyu-doc-exports/\(artifactID)", isDirectory: true)
-        let badChars = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n")
-        let safeStem = title
-            .components(separatedBy: badChars)
-            .joined(separator: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = (safeStem.isEmpty ? "xuyu_doc" : String(safeStem.prefix(48))) + ".\(ext)"
-        let dest = dir.appendingPathComponent(finalName)
+        let name = FileDownloadSpec.safeName(title) + "." + ext
+        let spec = FileDownloadSpec(config: config, identity: "export:\(artifactID):\(ext):\(UUID().uuidString)",
+            name: name, title: title, path: "/artifacts/\(artifactID)/export?format=\(ext)", expectedBytes: 0)
+        return try await FileDownloadManager.shared.download(spec, config: config)
 
-        var req = URLRequest(url: try url("/artifacts/\(artifactID)/export?format=\(ext)", config: config))
-        req.httpMethod = "GET"
-        req.timeoutInterval = 120
-        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        let (tempURL, response) = try await ChatAPI.session.download(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            let msg = (try? String(contentsOf: tempURL, encoding: .utf8)) ?? "导出失败（HTTP \(http.statusCode)）"
-            throw APIError.http(http.statusCode, msg)
-        }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try? FileManager.default.removeItem(at: dest)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: dest)
-        return dest
     }
 }
 

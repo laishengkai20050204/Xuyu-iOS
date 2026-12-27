@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct XuyuApp: App {
+    @UIApplicationDelegateAdaptor(XuyuDownloadAppDelegate.self) private var downloadAppDelegate
     @State private var settings = SettingsStore()
     @State private var store = ChatStore()
 
@@ -12,6 +13,7 @@ struct XuyuApp: App {
                 .environment(store)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+                .task { FileDownloadManager.shared.activate() }
         }
     }
 }

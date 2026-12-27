@@ -146,7 +146,7 @@ struct LiveDocCardView: View {
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .quickLookPreview($exportedURL)
+        .stableFilePreview($exportedURL)
         .alert("导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
             Button("好", role: .cancel) {}
         } message: {
@@ -429,7 +429,7 @@ struct LiveDocReaderSheet: View {
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
-            .quickLookPreview($exportedURL)
+            .stableFilePreview($exportedURL)
             .alert("导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
                 Button("好", role: .cancel) {}
             } message: {

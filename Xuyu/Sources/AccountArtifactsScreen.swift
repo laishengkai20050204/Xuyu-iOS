@@ -1,13 +1,6 @@
 import QuickLook
 import SwiftUI
 
-private struct AccountWebPreviewItem: Identifiable {
-    var id: String { "\(artifact.id)-\(url.path)" }
-    let artifact: AccountArtifact
-    let file: FileAttachment
-    let url: URL
-}
-
 /// 账号常驻工件工作台（脱离单条会话独立存在，删对话不丢，支持随时打开交互、原地升级与带入对话）
 struct AccountArtifactsScreen: View {
     @Environment(ChatStore.self) private var store
@@ -18,10 +11,7 @@ struct AccountArtifactsScreen: View {
 
     @State private var query = ""
     @State private var openRowID: String?
-    @State private var loadingID: String?
-    @State private var webPreview: AccountWebPreviewItem?
-    @State private var cardPreview: AccountArtifact?
-    @State private var quickLookURL: URL?
+    @State private var previewArtifact: AccountArtifact?
     @State private var renaming: AccountArtifact?
     @State private var renameDraft = ""
     @State private var descDraft = ""
@@ -114,30 +104,11 @@ struct AccountArtifactsScreen: View {
             .task {
                 await store.refreshAccountArtifacts()
             }
-            .quickLookPreview($quickLookURL)
-            .sheet(item: $webPreview) { item in
-                HTMLPreviewSheet(
-                    title: item.artifact.title,
-                    fileURL: item.url,
-                    isSVG: item.file.isSVG,
-                    artifact: item.file.isInteractive ? item.file : nil,
-                    accountArtifact: item.artifact,
-                    onChatWithArtifact: { art in
-                        webPreview = nil
-                        dismiss()
-                        onChatWithArtifact(art)
-                    }
-                )
-                .environment(store)
-                .environment(settings)
-                .tint(Theme.accent)
-                .preferredColorScheme(settings.appearanceMode.colorScheme)
-            }
-            .sheet(item: $cardPreview) { art in
-                AccountCardDetailSheet(artifact: art) { selected in
-                    cardPreview = nil
+            .sheet(item: $previewArtifact) { item in
+                AccountArtifactPreviewLauncher(item: item) { art in
+                    previewArtifact = nil
                     dismiss()
-                    onChatWithArtifact(selected)
+                    onChatWithArtifact(art)
                 }
                 .environment(store)
                 .environment(settings)
@@ -299,6 +270,9 @@ struct AccountArtifactsScreen: View {
                             .font(.system(size: 12.5))
                             .foregroundStyle(Theme.secondaryInk)
                             .lineLimit(1)
+                        if let file = item.file {
+                            DownloadCardStatus(spec: .attachment(file, config: settings.config))
+                        }
                     }
 
                     Spacer(minLength: 4)
@@ -307,26 +281,19 @@ struct AccountArtifactsScreen: View {
             }
             .buttonStyle(.plain)
 
-            if loadingID == item.id {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Theme.accent)
+            Button {
+                Haptics.selection()
+                dismiss()
+                onChatWithArtifact(item)
+            } label: {
+                Image(systemName: "plus.bubble")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(Theme.accent)
                     .frame(width: 34, height: 34)
-            } else {
-                Button {
-                    Haptics.selection()
-                    dismiss()
-                    onChatWithArtifact(item)
-                } label: {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 34, height: 34)
-                        .background(Theme.accentSoft, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("添加到对话")
+                    .background(Theme.accentSoft, in: Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加到对话")
         }
         .padding(12)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -357,31 +324,57 @@ struct AccountArtifactsScreen: View {
 
     private func openArtifact(_ item: AccountArtifact) {
         Haptics.tap()
-        loadingID = item.id
-        Task {
-            defer { loadingID = nil }
-            let latest = await store.fetchLatestAccountArtifact(item.id, config: settings.config) ?? item
-            if let file = latest.file {
-                do {
-                    let url = try await BackendAPI.downloadFile(file, config: settings.config)
-                    if file.isWebPreviewable {
-                        webPreview = AccountWebPreviewItem(artifact: latest, file: file, url: url)
-                    } else {
-                        quickLookURL = url
-                    }
-                } catch {
-                    errorTip = error.localizedDescription
-                }
-            } else if latest.card != nil {
-                cardPreview = latest
-            } else {
-                errorTip = "该工件暂无可预览内容。"
-            }
-        }
+        previewArtifact = item
     }
 
     private func relativeTime(_ date: Date) -> String {
         XuyuDateFormatters.relativeString(for: date)
+    }
+}
+
+/// Fetch updated metadata without delaying a valid local cached preview.
+private struct AccountArtifactPreviewLauncher: View {
+    let item: AccountArtifact
+    let onChat: (AccountArtifact) -> Void
+    @Environment(ChatStore.self) private var store
+    @Environment(SettingsStore.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+    @State private var latest: AccountArtifact?
+
+    var body: some View {
+        Group {
+            if let latest {
+                if let file = latest.file {
+                    AttachmentDownloadSheet(file: file, interactive: true,
+                        accountArtifact: latest, onChatWithArtifact: onChat)
+                } else if latest.card != nil {
+                    AccountCardDetailSheet(artifact: latest, onChat: onChat)
+                } else {
+                    VStack(spacing: 0) {
+                        FilePreviewHeader(title: latest.title, onClose: { dismiss() }) { EmptyView() }
+                        Spacer()
+                        Text("该工件暂无可预览内容。").foregroundStyle(Theme.secondaryInk)
+                        Spacer()
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    FilePreviewHeader(title: item.title, onClose: { dismiss() }) { EmptyView() }
+                    Spacer()
+                    ProgressView().tint(Theme.accent)
+                    Spacer()
+                }
+            }
+        }
+        .background(Theme.background)
+        .task(id: item.id) {
+            if let file = item.file, BackendAPI.cachedFileURL(file, config: settings.config) != nil {
+                latest = item
+            } else {
+                let result = await store.fetchLatestAccountArtifact(item.id, config: settings.config) ?? item
+                if !Task.isCancelled { latest = result }
+            }
+        }
     }
 }
 

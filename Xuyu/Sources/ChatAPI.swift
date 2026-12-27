@@ -495,40 +495,15 @@ enum BackendAPI {
         return dto.file
     }
 
-    static func cachedFileURL(_ file: FileAttachment) -> URL? {
-        let revTag = "v\(file.contentRev ?? 1)"
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)/\(revTag)", isDirectory: true)
-        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
-        let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
-        return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
+    static func cachedFileURL(_ file: FileAttachment, config: APIConfig) -> URL? {
+        guard config.hasAccessCode else { return nil }
+        return FileDownloadManager.cachedURL(.attachment(file, config: config))
     }
 
     static func downloadFile(_ file: FileAttachment, config: APIConfig) async throws -> URL {
-        if let cached = cachedFileURL(file) {
-            return cached
-        }
-        let revTag = "v\(file.contentRev ?? 1)"
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xuyu-files/\(file.id)/\(revTag)", isDirectory: true)
-        let safeName = file.name.replacingOccurrences(of: "/", with: "_")
-        let dest = dir.appendingPathComponent(safeName.isEmpty ? file.id : safeName)
-        guard config.hasAccessCode else { throw APIError.notConfigured }
-        var req = URLRequest(url: try url(file.url, config: config))
-        req.httpMethod = "GET"
-        req.timeoutInterval = 180
-        req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
-                     forHTTPHeaderField: "Authorization")
-        let (tempURL, response) = try await ChatAPI.session.download(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError.http(http.statusCode, "下载文件失败")
-        }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try? FileManager.default.removeItem(at: dest)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: dest)
-        return dest
+        try await FileDownloadManager.shared.download(.attachment(file, config: config), config: config)
     }
+
 }
 
 // MARK: - 模型列表

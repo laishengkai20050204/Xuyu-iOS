@@ -158,6 +158,17 @@ struct SettingsScreen: View {
                             rowDivider
 
                             NavigationLink {
+                                FileDownloadCenter()
+                                    .environment(settings)
+                            } label: {
+                                navRow(icon: "arrow.down.circle", tint: Theme.accent,
+                                    title: "文件下载与缓存", subtitle: "后台下载与本地文件")
+                            }
+                            .buttonStyle(.plain)
+
+                            rowDivider
+
+                            NavigationLink {
                                 UsageSettingsView(initialSummary: usageSummary) { updated in
                                     usageSummary = updated
                                 }

@@ -78,10 +78,8 @@ struct UserAttachmentsView: View {
     let attachments: [FileAttachment]
     @Environment(SettingsStore.self) private var settings
 
-    @State private var quickLookURL: URL?
-    @State private var webPreview: AttachmentWebPreviewItem?
+    @State private var selectedFile: FileAttachment?
     @State private var fullImage: AttachmentImagePreviewItem?
-    @State private var loadingID: String?
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
@@ -116,9 +114,7 @@ struct UserAttachmentsView: View {
                             Text("\(file.fileExtension) · \(file.formattedSize)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Theme.secondaryInk)
-                        }
-                        if loadingID == file.id {
-                            ProgressView().controlSize(.mini).tint(Theme.accent)
+                            DownloadCardStatus(spec: .attachment(file, config: settings.config))
                         }
                     }
                     .padding(.horizontal, 11)
@@ -132,12 +128,9 @@ struct UserAttachmentsView: View {
                 .buttonStyle(PressableStyle(scale: 0.97))
             }
         }
-        .quickLookPreview($quickLookURL)
-        .sheet(item: $webPreview) { item in
-            HTMLPreviewSheet(title: item.file.displayTitle, fileURL: item.url, isSVG: item.file.isSVG, artifact: nil)
+        .sheet(item: $selectedFile) { file in
+            AttachmentDownloadSheet(file: file)
                 .environment(settings)
-                .tint(Theme.accent)
-                .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
         .fullScreenCover(item: $fullImage) { item in
             ImageDetailSheet(image: item.image, fileURL: item.url)
@@ -147,18 +140,9 @@ struct UserAttachmentsView: View {
 
     private func openFile(_ file: FileAttachment) {
         Haptics.tap()
-        loadingID = file.id
-        Task {
-            defer { loadingID = nil }
-            if let url = try? await BackendAPI.downloadFile(file, config: settings.config) {
-                if file.isWebPreviewable {
-                    webPreview = AttachmentWebPreviewItem(file: file, url: url)
-                } else {
-                    quickLookURL = url
-                }
-            }
-        }
+        selectedFile = file
     }
+
 }
 
 // MARK: - 智能体产物列表（内嵌位图 / 双向同步 HTML & SVG 预览卡 / 原生 QuickLook 文件卡）
@@ -168,11 +152,9 @@ struct ArtifactsListView: View {
     @Environment(ChatStore.self) private var store
     @Environment(SettingsStore.self) private var settings
 
-    @State private var quickLookURL: URL?
+    @State private var selectedFile: FileAttachment?
     @State private var webPreview: AttachmentWebPreviewItem?
     @State private var fullImage: AttachmentImagePreviewItem?
-    @State private var loadingID: String?
-    @State private var errorTip: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -190,7 +172,11 @@ struct ArtifactsListView: View {
                 }
             }
         }
-        .quickLookPreview($quickLookURL)
+        .sheet(item: $selectedFile) { file in
+            AttachmentDownloadSheet(file: file, interactive: true)
+                .environment(store)
+                .environment(settings)
+        }
         .sheet(item: $webPreview) { item in
             HTMLPreviewSheet(
                 title: item.file.displayTitle,
@@ -207,11 +193,7 @@ struct ArtifactsListView: View {
             ImageDetailSheet(image: item.image, fileURL: item.url)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
         }
-        .alert("无法打开文件", isPresented: Binding(get: { errorTip != nil }, set: { if !$0 { errorTip = nil } })) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(errorTip ?? "")
-        }
+
     }
 
     private func artifactCard(_ item: FileAttachment) -> some View {
@@ -243,23 +225,18 @@ struct ArtifactsListView: View {
                     Text(subtitle(for: item))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.secondaryInk)
+                    DownloadCardStatus(spec: .attachment(item, config: settings.config))
                 }
 
                 Spacer(minLength: 8)
 
-                if loadingID == item.id {
-                    ProgressView().controlSize(.small).tint(Theme.accent)
-                } else {
-                    Text(actionBadge(for: item))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(item.isSubmitted ? Theme.secondaryInk : Theme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (item.isSubmitted ? Theme.surfaceSubtle : Theme.accentSoft),
-                            in: Capsule()
-                        )
-                }
+                Text(actionBadge(for: item))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(item.isSubmitted ? Theme.secondaryInk : Theme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background((item.isSubmitted ? Theme.surfaceSubtle : Theme.accentSoft), in: Capsule())
+
             }
             .padding(12)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -314,21 +291,9 @@ struct ArtifactsListView: View {
 
     private func openArtifact(_ item: FileAttachment) {
         Haptics.tap()
-        loadingID = item.id
-        Task {
-            defer { loadingID = nil }
-            do {
-                let localURL = try await BackendAPI.downloadFile(item, config: settings.config)
-                if item.isWebPreviewable {
-                    webPreview = AttachmentWebPreviewItem(file: item, url: localURL)
-                } else {
-                    quickLookURL = localURL
-                }
-            } catch {
-                errorTip = error.localizedDescription
-            }
-        }
+        selectedFile = item
     }
+
 }
 
 // MARK: - 认证图片渲染（全宽成品图 & 缩略图）
@@ -341,6 +306,8 @@ struct AuthenticatedImageBlock: View {
     @State private var image: UIImage?
     @State private var localURL: URL?
     @State private var failed = false
+    @State private var retry = 0
+    @State private var downloads = FileDownloadManager.shared
 
     private var aspectRatio: CGFloat? {
         guard let w = file.meta?.width, let h = file.meta?.height, w > 0, h > 0 else { return nil }
@@ -358,16 +325,22 @@ struct AuthenticatedImageBlock: View {
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            if let localURL {
+                            if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
                                 Haptics.tap()
                                 onTap(image, localURL)
+                            } else {
+                                retry += 1
                             }
                         }
                 } else if failed {
-                    Label("图片加载失败", systemImage: "photo.badge.exclamationmark")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.secondaryInk)
-                        .padding(24)
+                    Button { retry += 1 } label: {
+                        Label("图片加载失败，重试", systemImage: "photo.badge.exclamationmark")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .padding(24)
+                    }
+                } else if let record = downloads.status(.attachment(file, config: settings.config)), record.phase == .downloading {
+                    DownloadProgressLine(record: record).padding(24)
                 } else {
                     ProgressView().tint(Theme.accent).padding(36)
                 }
@@ -394,23 +367,31 @@ struct AuthenticatedImageBlock: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.8)
         }
-        .task(id: file.id) { await load() }
+        .task(id: FileDownloadSpec.attachment(file, config: settings.config).id + "-\(retry)") {
+            image = nil
+            localURL = nil
+            failed = false
+            await load()
+        }
     }
 
     private func load() async {
         let maxPx = 1200
-        let cacheKey = "\(file.id)@\(maxPx)"
+        let fileKey = FileDownloadSpec.attachment(file, config: settings.config).id
+        let cacheKey = "\(fileKey)@\(maxPx)"
         if let cached = ImageMemoryCache.shared.image(for: cacheKey) {
             image = cached
         }
         do {
             let url = try await BackendAPI.downloadFile(file, config: settings.config)
+            try Task.checkCancellation()
             localURL = url
             if image == nil {
-                image = await ImageMemoryCache.shared.loadThumbnail(id: file.id, url: url, maxPixelSize: maxPx)
+                let thumbnail = await ImageMemoryCache.shared.loadThumbnail(id: fileKey, url: url, maxPixelSize: maxPx)
+                if !Task.isCancelled { image = thumbnail }
             }
         } catch {
-            failed = (image == nil)
+            if !Task.isCancelled { failed = (image == nil) }
         }
     }
 }
@@ -423,6 +404,9 @@ struct AuthenticatedImageThumb: View {
 
     @State private var image: UIImage?
     @State private var localURL: URL?
+    @State private var failed = false
+    @State private var retry = 0
+    @State private var downloads = FileDownloadManager.shared
 
     var body: some View {
         ZStack {
@@ -439,6 +423,13 @@ struct AuthenticatedImageThumb: View {
                             onTap(image, localURL)
                         }
                     }
+            } else if failed {
+                Button { retry += 1 } label: {
+                    Image(systemName: "arrow.clockwise").foregroundStyle(Theme.secondaryInk)
+                }
+                .accessibilityLabel("重试图片下载")
+            } else if let record = downloads.status(.attachment(file, config: settings.config)), record.phase == .downloading {
+                DownloadProgressLine(record: record, compact: true).padding(8)
             } else {
                 ProgressView().controlSize(.small).tint(Theme.accent)
             }
@@ -449,17 +440,24 @@ struct AuthenticatedImageThumb: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Theme.hairline, lineWidth: 0.8)
         }
-        .task(id: file.id) {
+        .task(id: FileDownloadSpec.attachment(file, config: settings.config).id + "-\(retry)") {
+            image = nil
+            localURL = nil
+            failed = false
             let maxPx = Int(ceil(size * 3))
-            let cacheKey = "\(file.id)@\(maxPx)"
-            if let cached = ImageMemoryCache.shared.image(for: cacheKey) {
-                image = cached
-            }
-            if let url = try? await BackendAPI.downloadFile(file, config: settings.config) {
+            let fileKey = FileDownloadSpec.attachment(file, config: settings.config).id
+            let cacheKey = "\(fileKey)@\(maxPx)"
+            if let cached = ImageMemoryCache.shared.image(for: cacheKey) { image = cached }
+            do {
+                let url = try await BackendAPI.downloadFile(file, config: settings.config)
+                try Task.checkCancellation()
                 localURL = url
                 if image == nil {
-                    image = await ImageMemoryCache.shared.loadThumbnail(id: file.id, url: url, maxPixelSize: maxPx)
+                    let thumbnail = await ImageMemoryCache.shared.loadThumbnail(id: fileKey, url: url, maxPixelSize: maxPx)
+                if !Task.isCancelled { image = thumbnail }
                 }
+            } catch {
+                if !Task.isCancelled { failed = (image == nil) }
             }
         }
     }
@@ -486,48 +484,43 @@ struct ImageDetailSheet: View {
     @State private var displayImage: UIImage?
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            FilePreviewHeader(title: fileURL.lastPathComponent, onClose: { dismiss() }) {
+                ShareLink(item: fileURL) {
+                    Image(systemName: "square.and.arrow.up").frame(width: 36, height: 40)
+                }
+                .accessibilityLabel("分享图片")
+            }
+            .environment(\.colorScheme, .dark)
             ZStack {
-                Color.black.ignoresSafeArea()
+                Color.black
                 Image(uiImage: displayImage ?? image)
                     .resizable()
                     .scaledToFit()
                     .scaleEffect(scale)
                     .gesture(
                         MagnifyGesture()
-                            .onChanged { value in
-                                scale = min(max(value.magnification, 1), 4)
-                            }
+                            .onChanged { value in scale = min(max(value.magnification, 1), 4) }
                             .onEnded { _ in
-                                if scale < 1.05 {
-                                    withAnimation(.snappy) { scale = 1 }
-                                }
+                                if scale < 1.05 { withAnimation(.snappy) { scale = 1 } }
                             }
                     )
                     .onTapGesture(count: 2) {
                         withAnimation(.snappy) { scale = scale > 1 ? 1 : 2.2 }
                     }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .task(id: fileURL) {
                 let url = fileURL
                 if let hiRes = await Task.detached(priority: .userInitiated, operation: {
                     ImageMemoryCache.decodeDownsampled(url: url, maxPixelSize: 2400)
-                }).value {
+                }).value, !Task.isCancelled {
                     displayImage = hiRes
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    ShareLink(item: fileURL) {
-                        Image(systemName: "square.and.arrow.up")
-                            .foregroundStyle(.white)
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .toolbarBackground(.hidden, for: .navigationBar)
         }
+        .background(Color.black.ignoresSafeArea())
+
     }
 }
