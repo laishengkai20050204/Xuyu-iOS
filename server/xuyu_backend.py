@@ -56,6 +56,7 @@ from backend.config import (
     probe_image_size,
     safe_filename,
 )
+from backend.local_bridge import LOCAL_BRIDGE
 from backend.mcp_store import normalize_mcp_payload, probe_mcp_server
 from backend.runtime import AGENTS, LOOP, agent_for, submit_coro
 from backend.store import (
@@ -110,6 +111,10 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/browser/state$"), "browser_state"),
     ("GET", re.compile(r"^/v2/browser/frame$"), "browser_frame"),
     ("POST", re.compile(r"^/v2/browser/action$"), "browser_action"),
+    ("GET", re.compile(r"^/v2/local-bridge/status$"), "local_bridge_status"),
+    ("POST", re.compile(r"^/v2/local-bridge/register$"), "local_bridge_register"),
+    ("GET", re.compile(r"^/v2/local-bridge/poll$"), "local_bridge_poll"),
+    ("POST", re.compile(r"^/v2/local-bridge/result$"), "local_bridge_result"),
     ("POST", re.compile(r"^/v2/auth/password$"), "auth_password"),
     ("GET", re.compile(r"^/v2/models$"), "models"),
     ("GET", re.compile(r"^/v2/usage$"), "get_usage"),
@@ -641,6 +646,48 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "请求格式不对。")
         state = submit_coro(CLOUD_BROWSER.perform_action(body)).result(timeout=12)
         self._send(200 if state.get("available") else 503, state)
+
+    def r_local_bridge_status(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用本地电脑模式。")
+        self._send(200, LOCAL_BRIDGE.status(self.user.id))
+
+    def r_local_bridge_register(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用本地电脑模式。")
+        body = self._body()
+        if not isinstance(body, dict):
+            return self._err(400, "请求格式不对。")
+        self._send(200, LOCAL_BRIDGE.register(self.user.id, body))
+
+    def r_local_bridge_poll(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用本地电脑模式。")
+        bridge_id = (query.get("bridge_id") or [""])[0].strip()
+        if not bridge_id:
+            return self._err(400, "缺少 bridge_id。")
+        raw_wait = (query.get("wait") or ["25"])[0]
+        try:
+            wait_sec = float(raw_wait)
+        except ValueError:
+            wait_sec = 25.0
+        code, resp = LOCAL_BRIDGE.poll(self.user.id, bridge_id, wait_sec=wait_sec)
+        self._send(code, resp)
+
+    def r_local_bridge_result(self, query):
+        if self.user.tools_mode != "full":
+            return self._err(403, "仅完整权限账号可使用本地电脑模式。")
+        body = self._body()
+        if not isinstance(body, dict):
+            return self._err(400, "请求格式不对。")
+        bridge_id = str(body.get("bridge_id") or "").strip()
+        call_id = str(body.get("call_id") or "").strip()
+        if not bridge_id or not call_id:
+            return self._err(400, "缺少 bridge_id 或 call_id。")
+        ok = bool(body.get("ok", False))
+        output = str(body.get("output") if body.get("output") is not None else "")
+        code, resp = LOCAL_BRIDGE.submit_result(self.user.id, bridge_id, call_id, ok, output)
+        self._send(code, resp)
 
     def r_models(self, query):
         out = []

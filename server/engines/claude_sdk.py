@@ -65,6 +65,13 @@ SAFE_DISALLOWED_TOOLS = [
     "Grep", "Glob", "Task", "Agent", "TodoWrite", "Skill",
 ]
 
+LOCAL_HOST_DISALLOWED_TOOLS = [
+    "WebSearch", "AskUserQuestion", "Bash", "BashOutput", "KillShell",
+    "Read", "Write", "Edit", "MultiEdit",
+    "NotebookRead", "NotebookEdit",
+    "Grep", "Glob",
+]
+
 PRIMARY = {
     "Bash": "command", "Read": "file_path", "Write": "file_path", "Edit": "file_path",
     "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern",
@@ -89,6 +96,13 @@ PRIMARY = {
     "mcp__xuyu__delete_memory": "memory_id",
     "mcp__xuyu__create_schedule": "name",
     "mcp__xuyu__delete_schedule": "schedule_id",
+    "mcp__xuyu__local_exec": "command",
+    "mcp__xuyu__local_read": "path",
+    "mcp__xuyu__local_write": "path",
+    "mcp__xuyu__local_edit": "path",
+    "mcp__xuyu__local_list": "path",
+    "mcp__xuyu__local_search": "pattern",
+    "mcp__xuyu__local_open": "target",
 }
 
 TOOL_LABELS = {
@@ -118,6 +132,13 @@ TOOL_LABELS = {
     "mcp__xuyu__create_schedule": "创建定时任务",
     "mcp__xuyu__list_schedules": "查看定时任务",
     "mcp__xuyu__delete_schedule": "删除定时任务",
+    "mcp__xuyu__local_exec": "本机终端",
+    "mcp__xuyu__local_read": "本机读文件",
+    "mcp__xuyu__local_write": "本机写文件",
+    "mcp__xuyu__local_edit": "本机改文件",
+    "mcp__xuyu__local_list": "本机列目录",
+    "mcp__xuyu__local_search": "本机搜索",
+    "mcp__xuyu__local_open": "本机打开",
 }
 
 
@@ -622,6 +643,8 @@ class ClaudeSDKAgent(AgentEngine):
                 lines.append(f"- {f.name} ({f.mime}, {fmt_size(f.size)}{dim}) -> 路径: {f.path}")
             if inp.tools_mode == "safe":
                 lines.append("请使用 mcp__xuyu__read_workspace_file 读取上述文件并处理。")
+            elif inp.execution_mode == "local":
+                lines.append("当前为本地电脑模式（云端宿主 Read/Bash 已屏蔽），请使用 mcp__xuyu__read_workspace_file 读取上述云端附件。")
             else:
                 lines.append("请根据文件类型自行决定用 Read 工具直接查看（图片/PDF/文本）或用 Bash(Python) 解析处理。")
             parts.append("\n".join(lines))
@@ -651,6 +674,7 @@ class ClaudeSDKAgent(AgentEngine):
     def _build_options(self, rec: _TaskState, sid: str | None, env: dict, err_tail: list[str]) -> ClaudeAgentOptions:
         inp = rec.inp
         is_safe = (inp.tools_mode == "safe")
+        is_local = (not is_safe) and (inp.execution_mode == "local")
         cwd = inp.cwd or WORKDIR
         os.makedirs(cwd, exist_ok=True)
         servers: dict[str, Any] = {"xuyu": self._tools(rec)}
@@ -668,10 +692,15 @@ class ClaudeSDKAgent(AgentEngine):
                         skipped_notes.append(f"自定义 MCP「{name}」地址被安全策略拦截（已跳过）：{url_err}")
                         continue
                 servers[name] = cfg
+        disallowed = (
+            SAFE_DISALLOWED_TOOLS
+            if is_safe
+            else (LOCAL_HOST_DISALLOWED_TOOLS if is_local else ["WebSearch", "AskUserQuestion"])
+        )
         kwargs = dict(
             cwd=cwd,
             permission_mode="bypassPermissions",
-            disallowed_tools=SAFE_DISALLOWED_TOOLS if is_safe else ["WebSearch", "AskUserQuestion"],
+            disallowed_tools=disallowed,
             include_partial_messages=False,
             resume=sid,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec, skipped_mcp_notes=skipped_notes)},

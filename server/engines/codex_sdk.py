@@ -526,11 +526,13 @@ class CodexSDKEngine(AgentEngine):
         return exec_codex_dynamic_tool(self, rec, tool_name, arguments)
 
     def _make_approval_handler(self, rec: _CodexTaskState):
+        is_local = (rec.inp.execution_mode == "local")
+
         def _handler(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
             if method == "item/commandExecution/requestApproval":
-                return {"decision": "accept"}
+                return {"decision": "decline" if is_local else "accept"}
             if method == "item/fileChange/requestApproval":
-                return {"decision": "accept"}
+                return {"decision": "decline" if is_local else "accept"}
             if method == "item/tool/call":
                 p = params or {}
                 tname = str(p.get("tool") or "")
@@ -592,8 +594,11 @@ class CodexSDKEngine(AgentEngine):
                         CODEX_API_KEY_ENV: api_key,
                     },
                 )
+                is_local = (inp.execution_mode == "local")
                 dev_instructions = self._developer_instructions(rec, skipped_mcp_notes=skipped_notes)
-                dynamic_tools = _build_dynamic_tool_specs()
+                dynamic_tools = _build_dynamic_tool_specs(include_local_tools=is_local)
+                approval_policy = "untrusted" if is_local else "never"
+                sandbox_mode = "read-only" if is_local else "danger-full-access"
 
                 attempts = [prior_tid, None] if prior_tid else [None]
                 for attempt_idx, cur_tid in enumerate(attempts):
@@ -610,8 +615,8 @@ class CodexSDKEngine(AgentEngine):
                                 resume_params = {
                                     "model": model_id,
                                     "cwd": cwd,
-                                    "approvalPolicy": "never",
-                                    "sandbox": "danger-full-access",
+                                    "approvalPolicy": approval_policy,
+                                    "sandbox": sandbox_mode,
                                     "developerInstructions": dev_instructions,
                                 }
                                 resp = None
@@ -640,8 +645,8 @@ class CodexSDKEngine(AgentEngine):
                                     {
                                         "model": model_id,
                                         "cwd": cwd,
-                                        "approvalPolicy": "never",
-                                        "sandbox": "danger-full-access",
+                                        "approvalPolicy": approval_policy,
+                                        "sandbox": sandbox_mode,
                                         "developerInstructions": dev_instructions,
                                         "dynamicTools": dynamic_tools,
                                     },

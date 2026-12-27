@@ -364,6 +364,7 @@ def build_system_instructions(
 ) -> str:
     """三引擎统一的系统指令构造器（engine_kind: 'claude' | 'codex' | 'openai'）。"""
     is_safe = (inp.tools_mode == "safe")
+    is_local = (not is_safe) and (inp.execution_mode == "local")
     tp = "mcp__xuyu__" if engine_kind == "claude" else ""
     fetch_tool = "WebFetch" if engine_kind == "claude" else "fetch_url"
 
@@ -399,6 +400,26 @@ def build_system_instructions(
             f"读取用户上传的文件请用 {tp}read_workspace_file；生成 HTML/SVG/CSV/MD/代码等交付文件请用 {tp}write_outbox_file，"
             f"再用 {tp}emit_artifact 交付给用户。"
         )
+    elif is_local:
+        cwd_desc = inp.local_cwd.strip() if (inp.local_cwd or "").strip() else "用户主目录（%USERPROFILE%）"
+        lines.append(
+            f"【本地电脑模式（Windows）】用户已将本对话切换为「本地电脑」模式，默认工作目录：{cwd_desc}。\n"
+            "你当前的目标执行环境是用户自己的 Windows 电脑，**严禁**操作或探测云端 Linux 服务器宿主机（云端 shell/文件系统已被屏蔽）。\n"
+            f"所有命令执行、文件读写、目录浏览、搜索和打开本地文件/网址/应用，必须使用以下本机工具：\n"
+            f"  - {tp}local_exec(command, cwd?, shell?, timeout_sec?)：在用户 Windows 电脑执行 PowerShell（默认）或 cmd 命令（已允许全自动执行，无需反复确认）；\n"
+            f"  - {tp}local_read(path, start_line?, end_line?)：读取用户电脑上的文本文件；\n"
+            f"  - {tp}local_write(path, content)：在用户电脑上创建或覆盖文件；\n"
+            f"  - {tp}local_edit(path, old_text, new_text, replace_all?)：精确替换用户电脑文件内容；\n"
+            f"  - {tp}local_list(path?, max_depth?)：列出用户电脑目录结构；\n"
+            f"  - {tp}local_search(pattern, path?, mode?)：按文件名或内容检索（mode: name/content）；\n"
+            f"  - {tp}local_open(target)：用 Windows 默认程序打开本地文件、文件夹、应用或网址。\n"
+            f"若本机工具提示「本地电脑当前未连接」，请如实告知用户打开 Windows 版絮语并保持在线后再重试。"
+        )
+        if engine_kind == "claude":
+            lines.append(
+                f"注：若本轮用户上传了云端附件到 inbox，请用 {tp}read_workspace_file 读取；"
+                f"如需向聊天界面交付 HTML/SVG/文本工件，请用 {tp}write_outbox_file 写入 outbox 后再调用 {tp}emit_artifact。"
+            )
     else:
         lines.append(f"  - 临时脚本可放 {inp.scratch_dir}")
         if engine_kind == "codex":

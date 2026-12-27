@@ -192,6 +192,8 @@ class UserStore(
             ("parent_conv_id", "TEXT NOT NULL DEFAULT ''"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("title_source", "TEXT NOT NULL DEFAULT 'default'"),
+            ("execution_mode", "TEXT NOT NULL DEFAULT 'cloud'"),
+            ("local_cwd", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in conv_cols:
                 self.db.execute(f"ALTER TABLE conversations ADD COLUMN {col} {typ}")
@@ -319,6 +321,8 @@ class UserStore(
         out = dict(conv)
         out["pinned"] = bool(out.get("pinned"))
         out["project_id"] = str(out.get("project_id") or "")
+        out["execution_mode"] = "local" if str(out.get("execution_mode") or "cloud") == "local" else "cloud"
+        out["local_cwd"] = str(out.get("local_cwd") or "")
         if "running" in out:
             out["running"] = bool(out.get("running"))
         return out
@@ -573,6 +577,11 @@ class UserStore(
             return 400, {"error": {"message": "找不到有效的附件文件。"}}
 
         should_gen_title = False
+        profile = REGISTRY.get(self.user_id)
+        can_local = bool(profile and profile.tools_mode == "full")
+        req_exec_mode = str(body.get("execution_mode") or "").strip().lower()
+        new_exec_mode = "local" if (can_local and req_exec_mode == "local") else "cloud"
+        req_local_cwd = str(body.get("local_cwd") or "").strip()[:500]
         with self.lock:
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             title_override = str(body.get("title_override") or "").strip()[:60]
@@ -582,9 +591,10 @@ class UserStore(
                 valid_pid = raw_pid
             if not conv:
                 tsrc = "manual" if title_override else "default"
+                init_local_cwd = req_local_cwd if new_exec_mode == "local" else ""
                 self.db.execute(
-                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id, title_source, project_id) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id, tsrc, valid_pid),
+                    "INSERT INTO conversations(id, title, model, created_at, updated_at, ephemeral, parent_conv_id, title_source, project_id, execution_mode, local_cwd) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (conv_id, title_override or self._conv_title(text, attachments), model, now, now, ephemeral, parent_conv_id, tsrc, valid_pid, new_exec_mode, init_local_cwd),
                 )
                 if valid_pid:
                     self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, valid_pid))
@@ -593,13 +603,19 @@ class UserStore(
             else:
                 cur_pid = str(conv.get("project_id") or "").strip()
                 attach_pid = valid_pid if (valid_pid and not cur_pid) else cur_pid
+                cur_exec_mode = "local" if str(conv.get("execution_mode") or "cloud") == "local" else "cloud"
+                cur_local_cwd = str(conv.get("local_cwd") or "")
+                next_local_cwd = req_local_cwd if (cur_exec_mode == "local" and req_local_cwd) else cur_local_cwd
                 if ephemeral and parent_conv_id and not (conv.get("parent_conv_id") or ""):
                     self.db.execute(
-                        "UPDATE conversations SET model=?, updated_at=?, parent_conv_id=?, project_id=? WHERE id=?",
-                        (model, now, parent_conv_id, attach_pid, conv_id),
+                        "UPDATE conversations SET model=?, updated_at=?, parent_conv_id=?, project_id=?, local_cwd=? WHERE id=?",
+                        (model, now, parent_conv_id, attach_pid, next_local_cwd, conv_id),
                     )
                 else:
-                    self.db.execute("UPDATE conversations SET model=?, updated_at=?, project_id=? WHERE id=?", (model, now, attach_pid, conv_id))
+                    self.db.execute(
+                        "UPDATE conversations SET model=?, updated_at=?, project_id=?, local_cwd=? WHERE id=?",
+                        (model, now, attach_pid, next_local_cwd, conv_id),
+                    )
                 if attach_pid:
                     self.db.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, attach_pid))
             busy = self.q1("SELECT id FROM runs WHERE conv_id=? AND status IN ('running','queued')", (conv_id,))
@@ -833,6 +849,8 @@ class UserStore(
             r["running"] = bool(r["running"])
             r["pinned"] = bool(r.get("pinned"))
             r["project_id"] = str(r.get("project_id") or "")
+            r["execution_mode"] = "local" if str(r.get("execution_mode") or "cloud") == "local" else "cloud"
+            r["local_cwd"] = str(r.get("local_cwd") or "")
             r["preview"] = (r["preview"] or "")[:120]
         return rows
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from backend.local_bridge import LOCAL_BRIDGE
+
 from ._common import (
     build_ask_user_card,
     build_emit_artifact_ref,
@@ -236,6 +238,38 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 ok, msg = delete_user_skill(inp.user_skills_dir, str(args.get("name") or ""))
                 return msg, ok
             return "action 必须是 save、delete 或 list。", False
+
+        if tool_name in (
+            "local_exec",
+            "local_read",
+            "local_write",
+            "local_edit",
+            "local_list",
+            "local_search",
+            "local_open",
+        ):
+            if inp.tools_mode != "full" or inp.execution_mode != "local":
+                return "当前对话不是本地电脑模式，无法调用本机工具。", False
+            timeout = 180.0
+            if tool_name == "local_exec":
+                try:
+                    t = float(args.get("timeout_sec") or 120)
+                    timeout = max(30.0, min(320.0, t + 20.0))
+                except (TypeError, ValueError):
+                    timeout = 180.0
+            elif tool_name == "local_search":
+                timeout = 90.0
+            elif tool_name == "local_open":
+                timeout = 30.0
+            else:
+                timeout = 60.0
+            return LOCAL_BRIDGE.call_tool_sync(
+                inp.user_id,
+                tool_name,
+                args,
+                default_cwd=inp.local_cwd,
+                timeout=timeout,
+            )
 
         return f"未知的动态工具：{tool_name}", False
     except Exception as e:

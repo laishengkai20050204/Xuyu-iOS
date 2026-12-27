@@ -183,6 +183,8 @@ class RunEngineMixin:
             effective_system = "\n\n".join(ephemeral_parts)
 
         mem_ctx, mem_enabled, mem_auto = self.build_memory_prompt(is_ephemeral=is_ephemeral)
+        conv_exec_mode = "local" if (tools_mode == "full" and str((conv or {}).get("execution_mode") or "cloud") == "local") else "cloud"
+        conv_local_cwd = str((conv or {}).get("local_cwd") or "") if conv_exec_mode == "local" else ""
         inp = AgentInput(
             session_key=f"{self.user_id}:{run['conv_id']}",
             title=conv["title"] if conv else "新对话",
@@ -190,6 +192,8 @@ class RunEngineMixin:
             model=run["model"],
             user_id=self.user_id,
             tools_mode=tools_mode,
+            execution_mode=conv_exec_mode,
+            local_cwd=conv_local_cwd,
             cwd=user_cwd,
             files=input_files,
             workspace_dir=ws,

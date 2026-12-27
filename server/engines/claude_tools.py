@@ -9,6 +9,8 @@ import re
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from backend.local_bridge import LOCAL_BRIDGE
+
 from ._common import (
     build_ask_user_card,
     build_emit_artifact_ref,
@@ -27,6 +29,7 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
     inspector = agent.inspector
     inp = rec.inp
     is_safe = (inp.tools_mode == "safe")
+    is_local = (not is_safe) and (inp.execution_mode == "local")
 
     @tool(
         "web_search",
@@ -450,7 +453,7 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
         delete_schedule,
     ]
 
-    if is_safe:
+    if is_safe or is_local:
         @tool(
             "read_workspace_file",
             "读取本对话工作区（inbox/outbox）或当前账号常驻工件目录内的文件（支持图片直接查看，文本/HTML/SVG/CSV/JSON/MD/代码直接读取）。"
@@ -520,5 +523,174 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
             }
 
         tool_list.extend([read_workspace_file, write_outbox_file])
+
+    if is_local:
+        def _local_timeout(args: dict) -> float:
+            try:
+                t = float(args.get("timeout_sec") or 120)
+                return max(30.0, min(320.0, t + 20.0))
+            except (TypeError, ValueError):
+                return 180.0
+
+        @tool(
+            "local_exec",
+            "在用户的 Windows 本地电脑上执行 PowerShell（默认）或 cmd 命令（全自动放行）。"
+            "cwd 可选（默认使用本对话的本地工作目录或 %USERPROFILE%）；shell 可选 'powershell'（默认）或 'cmd'；timeout_sec 默认 120（最大 300）。",
+            {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的命令"},
+                    "cwd": {"type": "string", "description": "可选：工作目录路径"},
+                    "shell": {"type": "string", "enum": ["powershell", "cmd"], "description": "可选：powershell（默认）或 cmd"},
+                    "timeout_sec": {"type": "integer", "description": "可选：超时秒数（默认 120，最大 300）"},
+                },
+                "required": ["command"],
+            },
+        )
+        async def local_exec(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_exec",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=_local_timeout(args or {}),
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_read",
+            "读取用户 Windows 电脑上的文本文件。支持可选 start_line / end_line（1-based 含首尾）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件绝对路径或相对工作目录路径"},
+                    "start_line": {"type": "integer", "description": "可选：起始行号（1-based）"},
+                    "end_line": {"type": "integer", "description": "可选：结束行号（1-based）"},
+                },
+                "required": ["path"],
+            },
+        )
+        async def local_read(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_read",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=60.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_write",
+            "在用户 Windows 电脑上创建或覆盖写入文本文件（自动创建父目录）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目标文件路径"},
+                    "content": {"type": "string", "description": "写入的完整文本内容"},
+                },
+                "required": ["path", "content"],
+            },
+        )
+        async def local_write(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_write",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=60.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_edit",
+            "在用户 Windows 电脑上精确替换文件内容（默认仅替换第一处，要求 old_text 匹配）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目标文件路径"},
+                    "old_text": {"type": "string", "description": "要替换的原文本"},
+                    "new_text": {"type": "string", "description": "替换后的新文本"},
+                    "replace_all": {"type": "boolean", "description": "可选：是否替换全部匹配项"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        )
+        async def local_edit(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_edit",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=60.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_list",
+            "列出用户 Windows 电脑上的目录内容（自动跳过 .git / node_modules / target / __pycache__）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "可选：目录路径（默认工作目录或 %USERPROFILE%）"},
+                    "max_depth": {"type": "integer", "description": "可选：遍历深度（默认 2，最大 5）"},
+                },
+            },
+        )
+        async def local_list(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_list",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=60.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_search",
+            "在用户 Windows 电脑上按文件名（mode='name'）或文件内容（mode='content'，默认）递归搜索。",
+            {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "搜索关键词（大小写不敏感子串）"},
+                    "path": {"type": "string", "description": "可选：搜索根目录"},
+                    "mode": {"type": "string", "enum": ["content", "name"], "description": "可选：content（默认）或 name"},
+                },
+                "required": ["pattern"],
+            },
+        )
+        async def local_search(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_search",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=90.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        @tool(
+            "local_open",
+            "使用 Windows 默认程序打开用户电脑上的本地文件、文件夹、应用或网址。",
+            {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "要打开的路径、文件或 URL"},
+                },
+                "required": ["target"],
+            },
+        )
+        async def local_open(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_open",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=30.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        tool_list.extend([local_exec, local_read, local_write, local_edit, local_list, local_search, local_open])
 
     return create_sdk_mcp_server("xuyu", tools=tool_list)

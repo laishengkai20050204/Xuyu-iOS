@@ -46,6 +46,8 @@ class AgentInput:
     model: str
     user_id: str = "admin"
     tools_mode: str = "full"       # full（完整宿主机能力）| safe（受限模式：仅联网/工作区/产物/表单/独立记忆）
+    execution_mode: str = "cloud"  # cloud（云端服务器执行）| local（用户本地 Windows 电脑执行）
+    local_cwd: str = ""            # 可选的本地电脑默认工作目录
     cwd: str = ""
     files: list[InputFile] = field(default_factory=list)
     workspace_dir: str = ""

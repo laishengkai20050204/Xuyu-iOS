@@ -74,6 +74,13 @@ CODEX_TOOL_LABELS = {
     "agent.interruptagent": "中止子代理",
     "agent.listagents": "查看子代理",
     "subagentactivity": "子代理活动",
+    "local_exec": "本机终端",
+    "local_read": "本机读文件",
+    "local_write": "本机写文件",
+    "local_edit": "本机改文件",
+    "local_list": "本机列目录",
+    "local_search": "本机搜索",
+    "local_open": "本机打开",
 }
 
 CODEX_PRIMARY_ARG = {
@@ -96,6 +103,13 @@ CODEX_PRIMARY_ARG = {
     "delete_memory": "memory_id",
     "create_schedule": "name",
     "delete_schedule": "schedule_id",
+    "local_exec": "command",
+    "local_read": "path",
+    "local_write": "path",
+    "local_edit": "path",
+    "local_list": "path",
+    "local_search": "pattern",
+    "local_open": "target",
 }
 
 _config_locks_guard = threading.Lock()
@@ -270,9 +284,9 @@ def _step_detail(name: str, args: Any) -> str:
     return ""
 
 
-def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
-    """声明注册到 Codex thread/start 的全部 Xuyu 动态工具（full 模式）。"""
-    return [
+def _build_dynamic_tool_specs(include_local_tools: bool = False) -> list[dict[str, Any]]:
+    """声明注册到 Codex thread/start 的全部 Xuyu 动态工具（full 模式；local 模式额外注入 7 个本机工具）。"""
+    specs = [
         {
             "type": "function",
             "name": "web_search",
@@ -564,6 +578,108 @@ def _build_dynamic_tool_specs() -> list[dict[str, Any]]:
             },
         },
     ]
+    if include_local_tools:
+        specs.extend([
+            {
+                "type": "function",
+                "name": "local_exec",
+                "description": (
+                    "在用户的 Windows 本地电脑上执行 PowerShell（默认）或 cmd 命令（全自动放行）。"
+                    "cwd 可选（默认使用本对话的本地工作目录或 %USERPROFILE%）；shell 可选 powershell（默认）或 cmd。"
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "要执行的命令"},
+                        "cwd": {"type": "string", "description": "可选：工作目录路径"},
+                        "shell": {"type": "string", "enum": ["powershell", "cmd"], "description": "可选：powershell（默认）或 cmd"},
+                        "timeout_sec": {"type": "integer", "description": "可选：超时秒数（默认 120，最大 300）"},
+                    },
+                    "required": ["command"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_read",
+                "description": "读取用户 Windows 电脑上的文本文件。支持可选 start_line / end_line（1-based 含首尾）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "文件绝对路径或相对工作目录路径"},
+                        "start_line": {"type": "integer", "description": "可选：起始行号（1-based）"},
+                        "end_line": {"type": "integer", "description": "可选：结束行号（1-based）"},
+                    },
+                    "required": ["path"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_write",
+                "description": "在用户 Windows 电脑上创建或覆盖写入文本文件（自动创建父目录）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "目标文件路径"},
+                        "content": {"type": "string", "description": "写入的完整文本内容"},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_edit",
+                "description": "在用户 Windows 电脑上精确替换文件内容（默认仅替换第一处）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "目标文件路径"},
+                        "old_text": {"type": "string", "description": "要替换的原文本"},
+                        "new_text": {"type": "string", "description": "替换后的新文本"},
+                        "replace_all": {"type": "boolean", "description": "可选：是否替换全部匹配项"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_list",
+                "description": "列出用户 Windows 电脑上的目录内容（自动跳过 .git / node_modules / target / __pycache__）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "可选：目录路径（默认工作目录或 %USERPROFILE%）"},
+                        "max_depth": {"type": "integer", "description": "可选：遍历深度（默认 2，最大 5）"},
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_search",
+                "description": "在用户 Windows 电脑上按文件名（mode='name'）或文件内容（mode='content'，默认）递归搜索。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "搜索关键词（大小写不敏感子串）"},
+                        "path": {"type": "string", "description": "可选：搜索根目录"},
+                        "mode": {"type": "string", "enum": ["content", "name"], "description": "可选：content（默认）或 name"},
+                    },
+                    "required": ["pattern"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "local_open",
+                "description": "使用 Windows 默认程序打开用户电脑上的本地文件、文件夹、应用或网址。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "要打开的路径、文件或 URL"},
+                    },
+                    "required": ["target"],
+                },
+            },
+        ])
+    return specs
 
 
 def _enum_val(v: Any) -> str:
