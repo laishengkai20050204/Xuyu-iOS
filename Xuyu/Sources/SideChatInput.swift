@@ -446,7 +446,7 @@ extension SideChatDrawer {
 
     private func uploadAttachment(_ media: PickedMediaItem) async {
         guard media.data.count <= ClipboardAttachments.maxBytes else {
-            uploadError = "「\(media.filename)」超过 95 MB 上传上限。"
+            uploadError = "「\(media.filename)」超过 500 MB 上传上限。"
             return
         }
         let item = SidePendingAttachment(filename: media.filename, thumbnail: media.isImage ? media.data : nil)

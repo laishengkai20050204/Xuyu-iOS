@@ -858,17 +858,29 @@ struct InputBar: View {
                     .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(item.filename)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
-                    .frame(maxWidth: 100, alignment: .leading)
+                    .frame(maxWidth: 112, alignment: .leading)
                 switch item.state {
                 case .uploading:
-                    Text("上传中…")
-                        .font(.system(size: 10))
+                    let pct = Int((min(max(item.progress, 0), 1) * 100).rounded())
+                    Text(item.progress > 0 ? "上传中 \(pct)%" : "上传中…")
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Theme.accent)
+                    if item.size >= 1024 * 1024 {
+                        let sentMB = Double(item.sentBytes) / 1_048_576.0
+                        let totalMB = Double(item.totalBytes > 0 ? item.totalBytes : Int64(item.size)) / 1_048_576.0
+                        Text(String(format: "%.1f / %.1f MB", sentMB, totalMB))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(Theme.tertiaryInk)
+                    }
+                    ProgressView(value: min(max(item.progress, 0), 1))
+                        .progressViewStyle(.linear)
+                        .tint(Theme.accent)
+                        .frame(maxWidth: 112)
                 case .ready(let att):
                     Text(att.formattedSize)
                         .font(.system(size: 10))
@@ -880,7 +892,7 @@ struct InputBar: View {
                 }
             }
 
-            if case .uploading = item.state {
+            if case .uploading = item.state, item.progress <= 0 {
                 ProgressView().controlSize(.mini).tint(Theme.accent)
             }
 
@@ -921,29 +933,69 @@ struct InputBar: View {
     }
 
     private func enqueueUpload(data: Data, filename: String, mime: String, isImage: Bool) async {
-        if data.count > 95 * 1024 * 1024 {
-            uploadAlert = "「\(filename)」超过 95 MB 上传上限。"
+        if data.count > 500 * 1024 * 1024 {
+            uploadAlert = "「\(filename)」超过 500 MB 上传上限。"
             return
         }
         let thumb: Data? = isImage ? data : nil
-        let pending = PendingUpload(filename: filename, size: data.count, isImage: isImage, thumbnailData: thumb)
+        let pending = PendingUpload(
+            filename: filename,
+            size: data.count,
+            isImage: isImage,
+            thumbnailData: thumb,
+            totalBytes: Int64(data.count)
+        )
+        let pendingID = pending.id
         uploads.append(pending)
+        let lastUpdate = UploadThrottle()
         do {
             let att = try await BackendAPI.uploadFile(
                 data: data,
                 filename: filename,
                 mime: mime,
                 conversationID: store.currentID,
-                config: settings.config
+                config: settings.config,
+                onProgress: { sent, expected in
+                    let total = expected > 0 ? expected : Int64(data.count)
+                    let frac = total > 0 ? min(max(Double(sent) / Double(total), 0), 1) : 0
+                    if !lastUpdate.shouldEmit(progress: frac) { return }
+                    Task { @MainActor in
+                        if let idx = uploads.firstIndex(where: { $0.id == pendingID }) {
+                            uploads[idx].progress = frac
+                            uploads[idx].sentBytes = sent
+                            uploads[idx].totalBytes = total
+                        }
+                    }
+                }
             )
-            if let idx = uploads.firstIndex(where: { $0.id == pending.id }) {
+            if let idx = uploads.firstIndex(where: { $0.id == pendingID }) {
+                uploads[idx].progress = 1
+                uploads[idx].sentBytes = Int64(data.count)
                 uploads[idx].state = .ready(att)
             }
         } catch {
-            if let idx = uploads.firstIndex(where: { $0.id == pending.id }) {
+            if let idx = uploads.firstIndex(where: { $0.id == pendingID }) {
                 uploads[idx].state = .failed(error.localizedDescription)
             }
             uploadAlert = "上传「\(filename)」失败：\(error.localizedDescription)"
         }
+    }
+}
+
+private final class UploadThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastTime: CFAbsoluteTime = 0
+    private var lastProgress: Double = -1
+
+    func shouldEmit(progress: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = CFAbsoluteTimeGetCurrent()
+        if progress >= 1.0 || now - lastTime >= 0.08 || progress - lastProgress >= 0.02 {
+            lastTime = now
+            lastProgress = progress
+            return true
+        }
+        return false
     }
 }

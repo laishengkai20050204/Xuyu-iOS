@@ -471,11 +471,34 @@ enum BackendAPI {
         return (Conversation(d.conversation), d.assistant_message.message)
     }
 
-    static func uploadFile(data: Data, filename: String, mime: String, conversationID: String?, config: APIConfig) async throws -> FileAttachment {
+    private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let onProgress: @Sendable (Int64, Int64) -> Void
+        init(onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+            self.onProgress = onProgress
+        }
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didSendBodyData bytesSent: Int64,
+            totalBytesSent: Int64,
+            totalBytesExpectedToSend: Int64
+        ) {
+            onProgress(totalBytesSent, totalBytesExpectedToSend)
+        }
+    }
+
+    static func uploadFile(
+        data: Data,
+        filename: String,
+        mime: String,
+        conversationID: String?,
+        config: APIConfig,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws -> FileAttachment {
         guard config.hasAccessCode else { throw APIError.notConfigured }
         var req = URLRequest(url: try url("/files", config: config))
         req.httpMethod = "POST"
-        req.timeoutInterval = 180
+        req.timeoutInterval = 600
         req.setValue(mime, forHTTPHeaderField: "Content-Type")
         let encodedName = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
         req.setValue(encodedName, forHTTPHeaderField: "X-Filename")
@@ -484,7 +507,14 @@ enum BackendAPI {
         }
         req.setValue("Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
                      forHTTPHeaderField: "Authorization")
-        let (respData, response) = try await ChatAPI.session.upload(for: req, from: data)
+        let respData: Data
+        let response: URLResponse
+        if let onProgress {
+            let delegate = UploadProgressDelegate(onProgress: onProgress)
+            (respData, response) = try await ChatAPI.session.upload(for: req, from: data, delegate: delegate)
+        } else {
+            (respData, response) = try await ChatAPI.session.upload(for: req, from: data)
+        }
         guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
         guard (200..<300).contains(http.statusCode) else {
             throw APIError.http(http.statusCode, String(decoding: respData, as: UTF8.self))

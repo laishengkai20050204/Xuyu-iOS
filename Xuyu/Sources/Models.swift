@@ -837,6 +837,9 @@ struct PendingUpload: Identifiable, Equatable {
     let size: Int
     let isImage: Bool
     let thumbnailData: Data?
+    var progress: Double = 0
+    var sentBytes: Int64 = 0
+    var totalBytes: Int64 = 0
     var state: State = .uploading
 
     var uploaded: FileAttachment? {

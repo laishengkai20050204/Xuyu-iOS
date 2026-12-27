@@ -4,13 +4,13 @@ import UniformTypeIdentifiers
 
 /// Reads attachments only in response to an explicit user paste or file selection.
 enum ClipboardAttachments {
-    static let maxBytes = 95 * 1024 * 1024
+    static let maxBytes = 500 * 1024 * 1024
 
     enum ReadError: LocalizedError {
         case tooLarge, invalidFile, unreadable
         var errorDescription: String? {
             switch self {
-            case .tooLarge: return "文件超过 95 MB 上传上限。"
+            case .tooLarge: return "文件超过 500 MB 上传上限。"
             case .invalidFile: return "无法读取本地文件，请通过「选择任意文件」导入。"
             case .unreadable: return "剪贴板附件无法读取，请重新复制或通过文件选择器导入。"
             }
