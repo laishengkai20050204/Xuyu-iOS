@@ -169,7 +169,7 @@ enum ClipboardAttachments {
                 _ = provider.loadObject(ofClass: UIImage.self) { image, error in
                     do {
                         if let error { throw error }
-                        guard let data = image?.pngData() else { throw ReadError.unreadable }
+                        guard let uiImage = image as? UIImage, let data = uiImage.pngData() else { throw ReadError.unreadable }
                         continuation.resume(returning: try makeItem(data: data, suggestedName: nil, type: .png))
                     } catch { continuation.resume(throwing: error) }
                 }
