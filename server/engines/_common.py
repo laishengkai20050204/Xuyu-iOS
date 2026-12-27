@@ -412,7 +412,9 @@ def build_system_instructions(
             f"  - {tp}local_edit(path, old_text, new_text, replace_all?)：精确替换用户电脑文件内容；\n"
             f"  - {tp}local_list(path?, max_depth?)：列出用户电脑目录结构；\n"
             f"  - {tp}local_search(pattern, path?, mode?)：按文件名或内容检索（mode: name/content）；\n"
-            f"  - {tp}local_open(target)：用 Windows 默认程序打开本地文件、文件夹、应用或网址。\n"
+            f"  - {tp}local_open(target)：用 Windows 默认程序打开本地文件、文件夹、应用或网址；\n"
+            f"  - {tp}local_browser(action, ...)：控制用户电脑上的真实 Chrome/Edge 浏览器（支持 launch/status/tabs/new_tab/select_tab/close_tab/navigate/back/forward/reload/snapshot/click/fill/press_key/scroll/eval/screenshot/wait；未打开调试浏览器时会自动启动并保留登录态，常用流程：navigate -> snapshot -> click/fill -> snapshot）。\n"
+            f"注：用户消息中若出现 `[已引用本机文件]`，这些文件直接位于用户的 Windows 电脑上（未上传到云端），请直接用 {tp}local_* 工具读取或处理。\n"
             f"若本机工具提示「本地电脑当前未连接」，请如实告知用户打开 Windows 版絮语并保持在线后再重试。"
         )
         if engine_kind == "claude":

@@ -691,6 +691,53 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
             )
             return {"content": [{"type": "text", "text": out}], "is_error": not ok}
 
-        tool_list.extend([local_exec, local_read, local_write, local_edit, local_list, local_search, local_open])
+        @tool(
+            "local_browser",
+            "控制用户 Windows 电脑上的真实 Chrome/Edge 浏览器（CDP）。未启动时会自动打开独立配置目录浏览器并保留登录态。"
+            "action 支持：launch / status / tabs / new_tab / select_tab / close_tab / navigate / back / forward / reload / snapshot / click / fill / press_key / scroll / eval / screenshot / wait。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "launch", "status", "tabs", "new_tab", "select_tab", "close_tab",
+                            "navigate", "back", "forward", "reload", "snapshot", "click",
+                            "fill", "press_key", "scroll", "eval", "screenshot", "wait",
+                        ],
+                        "description": "浏览器操作类型",
+                    },
+                    "url": {"type": "string", "description": "navigate / new_tab 的目标网址"},
+                    "tab_id": {"type": "string", "description": "可选：目标标签页 ID（默认当前活动标签页）"},
+                    "ref": {"type": "integer", "description": "snapshot 返回的元素编号（用于 click / fill）"},
+                    "selector": {"type": "string", "description": "可选：CSS 选择器（用于 click / fill / wait）"},
+                    "text": {"type": "string", "description": "click 按可见文本点击，或 fill 要输入的文本"},
+                    "x": {"type": "number", "description": "可选：click 的页面 X 坐标"},
+                    "y": {"type": "number", "description": "可选：click 的页面 Y 坐标"},
+                    "clear": {"type": "boolean", "description": "fill 前是否清空原值（默认 true）"},
+                    "press_enter": {"type": "boolean", "description": "fill 后是否按回车（默认 false）"},
+                    "key": {"type": "string", "description": "press_key 按键名（如 Enter/Tab/Escape/Backspace/ArrowDown）"},
+                    "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "description": "scroll 方向"},
+                    "amount": {"type": "integer", "description": "scroll 像素距离（默认 600）"},
+                    "script": {"type": "string", "description": "eval 要执行的 JavaScript 表达式"},
+                    "path": {"type": "string", "description": "screenshot 保存路径（可选，默认临时目录 PNG）"},
+                    "full_page": {"type": "boolean", "description": "screenshot 是否截取整页（默认 false）"},
+                    "ms": {"type": "integer", "description": "wait 毫秒数（默认 1000，上限 15000）"},
+                    "timeout_sec": {"type": "integer", "description": "wait 等待选择器超时秒数（默认 10）"},
+                },
+                "required": ["action"],
+            },
+        )
+        async def local_browser(args):
+            out, ok = await LOCAL_BRIDGE.call_tool(
+                inp.user_id,
+                "local_browser",
+                dict(args or {}),
+                default_cwd=inp.local_cwd,
+                timeout=60.0,
+            )
+            return {"content": [{"type": "text", "text": out}], "is_error": not ok}
+
+        tool_list.extend([local_exec, local_read, local_write, local_edit, local_list, local_search, local_open, local_browser])
 
     return create_sdk_mcp_server("xuyu", tools=tool_list)

@@ -103,6 +103,7 @@ PRIMARY = {
     "mcp__xuyu__local_list": "path",
     "mcp__xuyu__local_search": "pattern",
     "mcp__xuyu__local_open": "target",
+    "mcp__xuyu__local_browser": "action",
 }
 
 TOOL_LABELS = {
@@ -139,6 +140,7 @@ TOOL_LABELS = {
     "mcp__xuyu__local_list": "本机列目录",
     "mcp__xuyu__local_search": "本机搜索",
     "mcp__xuyu__local_open": "本机打开",
+    "mcp__xuyu__local_browser": "本机浏览器",
 }
 
 

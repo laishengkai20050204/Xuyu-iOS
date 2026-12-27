@@ -247,6 +247,7 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
             "local_list",
             "local_search",
             "local_open",
+            "local_browser",
         ):
             if inp.tools_mode != "full" or inp.execution_mode != "local":
                 return "当前对话不是本地电脑模式，无法调用本机工具。", False
