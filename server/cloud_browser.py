@@ -65,6 +65,7 @@ class CloudBrowserManager:
         self._frame_w: int = 1280
         self._frame_h: int = 720
         self._frame_event: asyncio.Event | None = None
+        self._mouse_pressed: bool = False
 
     def _get_frame_event(self) -> asyncio.Event:
         if self._frame_event is None:
@@ -114,6 +115,7 @@ class CloudBrowserManager:
         ws = self._ws
         self._ws = None
         self._streaming = False
+        self._mouse_pressed = False
         recv_task = self._recv_task
         self._recv_task = None
         if recv_task and not recv_task.done():
@@ -488,6 +490,7 @@ class CloudBrowserManager:
                 await self._ensure_streaming_unlocked()
 
                 if action == "tap":
+                    self._mouse_pressed = False
                     u = max(0.0, min(1.0, float(payload.get("u", 0.5))))
                     v = max(0.0, min(1.0, float(payload.get("v", 0.5))))
                     x = round(u * max(self._frame_w, 1), 1)
@@ -503,6 +506,83 @@ class CloudBrowserManager:
                     )
                     await asyncio.sleep(0.05)
 
+                elif action == "mouse_down":
+                    u = max(0.0, min(1.0, float(payload.get("u", 0.5))))
+                    v = max(0.0, min(1.0, float(payload.get("v", 0.5))))
+                    x = round(u * max(self._frame_w, 1), 1)
+                    y = round(v * max(self._frame_h, 1), 1)
+                    await self._cdp_unlocked("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+                    )
+                    self._mouse_pressed = True
+                    return {"available": True, **self._meta_dict()}
+
+                elif action == "mouse_move":
+                    u = max(0.0, min(1.0, float(payload.get("u", 0.5))))
+                    v = max(0.0, min(1.0, float(payload.get("v", 0.5))))
+                    x = round(u * max(self._frame_w, 1), 1)
+                    y = round(v * max(self._frame_h, 1), 1)
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "button": "left" if self._mouse_pressed else "none",
+                            "buttons": 1 if self._mouse_pressed else 0,
+                        },
+                    )
+                    return {"available": True, **self._meta_dict()}
+
+                elif action == "mouse_up":
+                    u = max(0.0, min(1.0, float(payload.get("u", 0.5))))
+                    v = max(0.0, min(1.0, float(payload.get("v", 0.5))))
+                    x = round(u * max(self._frame_w, 1), 1)
+                    y = round(v * max(self._frame_h, 1), 1)
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1},
+                    )
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
+                    )
+                    self._mouse_pressed = False
+                    await asyncio.sleep(0.04)
+
+                elif action == "drag":
+                    u0 = max(0.0, min(1.0, float(payload.get("from_u", 0.5))))
+                    v0 = max(0.0, min(1.0, float(payload.get("from_v", 0.5))))
+                    u1 = max(0.0, min(1.0, float(payload.get("to_u", u0))))
+                    v1 = max(0.0, min(1.0, float(payload.get("to_v", v0))))
+                    steps = max(4, min(30, int(payload.get("steps", 12))))
+                    w = max(self._frame_w, 1)
+                    h = max(self._frame_h, 1)
+                    x0, y0 = round(u0 * w, 1), round(v0 * h, 1)
+                    x1, y1 = round(u1 * w, 1), round(v1 * h, 1)
+                    await self._cdp_unlocked("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0, "y": y0})
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mousePressed", "x": x0, "y": y0, "button": "left", "buttons": 1, "clickCount": 1},
+                    )
+                    for i in range(1, steps + 1):
+                        t = i / steps
+                        xi = round(x0 + (x1 - x0) * t, 1)
+                        yi = round(y0 + (y1 - y0) * t, 1)
+                        await self._cdp_unlocked(
+                            "Input.dispatchMouseEvent",
+                            {"type": "mouseMoved", "x": xi, "y": yi, "button": "left", "buttons": 1},
+                        )
+                        await asyncio.sleep(0.015)
+                    await self._cdp_unlocked(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": x1, "y": y1, "button": "left", "buttons": 0, "clickCount": 1},
+                    )
+                    self._mouse_pressed = False
+                    await asyncio.sleep(0.05)
+
                 elif action == "scroll":
                     u = max(0.0, min(1.0, float(payload.get("u", 0.5))))
                     v = max(0.0, min(1.0, float(payload.get("v", 0.5))))
@@ -514,6 +594,7 @@ class CloudBrowserManager:
                         "Input.dispatchMouseEvent",
                         {"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy},
                     )
+                    return {"available": True, **self._meta_dict()}
 
                 elif action == "text":
                     text = str(payload.get("text") or "")

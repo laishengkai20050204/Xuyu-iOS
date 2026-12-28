@@ -962,6 +962,54 @@ def run_tests() -> None:
         assert cleaned_legacy == [{"id": "k1", "kind": "thinking", "text": "Old Title\n\nHalf"}], cleaned_legacy
         print("[PASS] thinking cleanup, live reasoning deltas & commentary preservation")
 
+        # 15) 云浏览器实时拖拽事件（mouse_down / mouse_move / mouse_up / drag）
+        import asyncio
+        from cloud_browser import CloudBrowserManager
+
+        cb = CloudBrowserManager()
+        cb._frame_w = 1000
+        cb._frame_h = 500
+        events: list[tuple[str, dict]] = []
+
+        async def _fake_connect(tab_id=None, force=False):
+            return [{"id": "t1", "title": "test", "url": "https://example.com"}]
+
+        async def _fake_stream():
+            return None
+
+        async def _fake_cdp(method, params=None, timeout=8.0):
+            events.append((method, dict(params or {})))
+            return {}
+
+        async def _fake_list_tabs():
+            return [{"id": "t1", "title": "test", "url": "https://example.com"}]
+
+        cb._ensure_connected_unlocked = _fake_connect
+        cb._ensure_streaming_unlocked = _fake_stream
+        cb._cdp_unlocked = _fake_cdp
+        cb.list_tabs = _fake_list_tabs
+
+        async def _run_cb_tests():
+            r1 = await cb.perform_action({"action": "mouse_down", "u": 0.2, "v": 0.5})
+            assert r1["available"] is True and cb._mouse_pressed is True
+            r2 = await cb.perform_action({"action": "mouse_move", "u": 0.6, "v": 0.5})
+            assert r2["available"] is True
+            r3 = await cb.perform_action({"action": "mouse_up", "u": 0.6, "v": 0.5})
+            assert r3["available"] is True and cb._mouse_pressed is False
+            types_seq = [p["type"] for m, p in events if m == "Input.dispatchMouseEvent"]
+            assert types_seq == ["mouseMoved", "mousePressed", "mouseMoved", "mouseMoved", "mouseReleased"], types_seq
+            assert events[1][1]["x"] == 200.0 and events[2][1]["buttons"] == 1 and events[4][1]["buttons"] == 0
+
+            events.clear()
+            r4 = await cb.perform_action({"action": "drag", "from_u": 0.1, "from_v": 0.2, "to_u": 0.5, "to_v": 0.2, "steps": 5})
+            assert r4["available"] is True and cb._mouse_pressed is False
+            drag_types = [p["type"] for m, p in events if m == "Input.dispatchMouseEvent"]
+            assert drag_types[0] == "mouseMoved" and drag_types[1] == "mousePressed" and drag_types[-1] == "mouseReleased", drag_types
+            assert len(drag_types) == 8, drag_types
+
+        asyncio.run(_run_cb_tests())
+        print("[PASS] cloud browser mouse_down / mouse_move / mouse_up / drag actions")
+
         st.db.close()
         st_safe.db.close()
         print("ALL BACKEND REGRESSION TESTS PASSED.")

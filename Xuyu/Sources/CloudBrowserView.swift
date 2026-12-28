@@ -3,6 +3,47 @@ import UIKit
 
 /// App 内置极简云浏览器（Obsidian & Ivory Monochrome + 原生液态玻璃）。
 /// 直连后端 CDP 桥接，与 Codex / Claude MCP 及桌面版 KasmVNC 共享同一个登录态浏览器实例。
+// MARK: - 串行化远程指针事件队列（确保 mouse_down -> mouse_move -> mouse_up 严格有序并合并多余 move）
+
+@MainActor
+private final class BrowserPointerQueue {
+    private struct Item {
+        let kind: String
+        let payload: [String: JSONValue]
+        let config: APIConfig
+        let onError: (Error) -> Void
+    }
+
+    private var queue: [Item] = []
+    private var draining = false
+
+    func enqueue(
+        kind: String,
+        payload: [String: JSONValue],
+        config: APIConfig,
+        onError: @escaping (Error) -> Void
+    ) {
+        if kind == "mouse_move", let last = queue.last, last.kind == "mouse_move" {
+            queue[queue.count - 1] = Item(kind: kind, payload: payload, config: config, onError: onError)
+        } else {
+            queue.append(Item(kind: kind, payload: payload, config: config, onError: onError))
+        }
+        guard !draining else { return }
+        draining = true
+        Task { @MainActor in
+            while !self.queue.isEmpty {
+                let item = self.queue.removeFirst()
+                do {
+                    _ = try await BackendAPI.browserAction(item.payload, config: item.config)
+                } catch {
+                    item.onError(error)
+                }
+            }
+            self.draining = false
+        }
+    }
+}
+
 struct CloudBrowserView: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(\.dismiss) private var dismiss
@@ -37,6 +78,9 @@ struct CloudBrowserView: View {
     @State private var tapPulse = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var isRemoteScrollMode = false
+    @State private var isDragMode = false
+    @State private var dragCursor: CGPoint?
+    @State private var pointerQueue = BrowserPointerQueue()
     @State private var zoomRequestID = 0
     @State private var requestedZoomScale: CGFloat = 1.0
 
@@ -255,6 +299,7 @@ struct CloudBrowserView: View {
                             frameHeight: frameHeight,
                             isKeyboardActive: isEditingURL || inputFieldFocused,
                             isRemoteScrollMode: isRemoteScrollMode,
+                            isDragMode: isDragMode,
                             zoomRequestID: zoomRequestID,
                             requestedZoomScale: requestedZoomScale,
                             onDismissKeyboard: {
@@ -284,6 +329,36 @@ struct CloudBrowserView: View {
                                     "delta_y": .number(Double(dy))
                                 ])
                             },
+                            onDrag: { phase, u, v in
+                                if phase == .began {
+                                    Haptics.soft()
+                                }
+                                let actionName: String
+                                switch phase {
+                                case .began: actionName = "mouse_down"
+                                case .moved: actionName = "mouse_move"
+                                case .ended: actionName = "mouse_up"
+                                }
+                                var payload: [String: JSONValue] = [
+                                    "action": .string(actionName),
+                                    "u": .number(Double(u)),
+                                    "v": .number(Double(v))
+                                ]
+                                if let tid = activeTabID, !tid.isEmpty {
+                                    payload["tab_id"] = .string(tid)
+                                }
+                                pointerQueue.enqueue(
+                                    kind: actionName,
+                                    payload: payload,
+                                    config: settings.config,
+                                    onError: { err in
+                                        errorMessage = friendlyError(err)
+                                    }
+                                )
+                            },
+                            onDragCursor: { pt in
+                                dragCursor = pt
+                            },
                             onZoomChanged: { scale in
                                 zoomScale = scale
                                 if scale <= 1.02 && isRemoteScrollMode {
@@ -291,6 +366,15 @@ struct CloudBrowserView: View {
                                 }
                             }
                         )
+
+                        if let cursor = dragCursor {
+                            Circle()
+                                .stroke(Theme.accent, lineWidth: 2.0)
+                                .background(Circle().fill(Theme.accent.opacity(0.18)))
+                                .frame(width: 28, height: 28)
+                                .position(cursor)
+                                .allowsHitTesting(false)
+                        }
 
                         if let pt = tapIndicator {
                             Circle()
@@ -306,6 +390,39 @@ struct CloudBrowserView: View {
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(alignment: .top) {
+                        if isDragMode {
+                            HStack(spacing: 8) {
+                                Image(systemName: "hand.draw")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("拖拽模式 · 按住拖动")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Button("完成") {
+                                    Haptics.selection()
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        isDragMode = false
+                                        dragCursor = nil
+                                    }
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.onAccent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.accent, in: Capsule())
+                                .buttonStyle(.plain)
+                            }
+                            .foregroundStyle(Theme.ink)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 5)
+                            .background(Theme.surface.opacity(0.94), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Theme.hairline, lineWidth: 0.7)
+                            }
+                            .padding(.top, 10)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         zoomControlsOverlay
                             .padding(10)
@@ -371,23 +488,33 @@ struct CloudBrowserView: View {
     private var zoomControlsOverlay: some View {
         AdaptiveGlassContainer(spacing: 6) {
             if zoomScale <= 1.05 {
-                Button {
-                    Haptics.selection()
-                    requestedZoomScale = 2.2
-                    zoomRequestID += 1
-                } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .frame(width: 20, height: 20)
+                HStack(spacing: 6) {
+                    dragModeButton
+
+                    Button {
+                        Haptics.selection()
+                        requestedZoomScale = 2.2
+                        zoomRequestID += 1
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .frame(width: 20, height: 20)
+                    }
+                    .liquidGlassButton(circle: true)
+                    .accessibilityLabel("放大画面")
                 }
-                .liquidGlassButton(circle: true)
-                .accessibilityLabel("放大画面")
             } else {
                 HStack(spacing: 6) {
+                    dragModeButton
+
                     Button {
                         Haptics.selection()
                         isRemoteScrollMode.toggle()
+                        if isRemoteScrollMode {
+                            isDragMode = false
+                            dragCursor = nil
+                        }
                     } label: {
                         Image(systemName: "arrow.up.and.down")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -414,6 +541,27 @@ struct CloudBrowserView: View {
                 }
             }
         }
+    }
+
+    private var dragModeButton: some View {
+        Button {
+            Haptics.selection()
+            withAnimation(.snappy(duration: 0.2)) {
+                isDragMode.toggle()
+                if isDragMode {
+                    isRemoteScrollMode = false
+                } else {
+                    dragCursor = nil
+                }
+            }
+        } label: {
+            Image(systemName: "hand.draw")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isDragMode ? Theme.onAccent : Theme.ink)
+                .frame(width: 20, height: 20)
+        }
+        .liquidGlassButton(prominent: isDragMode, circle: true)
+        .accessibilityLabel(isDragMode ? "退出拖拽模式" : "开启拖拽模式")
     }
 
     // MARK: - 底部悬浮输入栏（原生中文输入直通当前页面焦点）
@@ -696,6 +844,8 @@ struct CloudBrowserView: View {
         if resetFrame {
             frameSeq = 0
             isRemoteScrollMode = false
+            isDragMode = false
+            dragCursor = nil
             requestedZoomScale = 1.0
             zoomRequestID += 1
         }

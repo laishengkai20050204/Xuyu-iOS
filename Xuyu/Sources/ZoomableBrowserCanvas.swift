@@ -12,17 +12,26 @@ final class BrowserZoomScrollView: UIScrollView {
     }
 }
 
+enum BrowserDragPhase {
+    case began
+    case moved
+    case ended
+}
+
 struct ZoomableBrowserCanvas: UIViewRepresentable {
     let image: UIImage
     let frameWidth: Int
     let frameHeight: Int
     let isKeyboardActive: Bool
     let isRemoteScrollMode: Bool
+    let isDragMode: Bool
     let zoomRequestID: Int
     let requestedZoomScale: CGFloat
     let onDismissKeyboard: () -> Void
     let onTap: (_ u: CGFloat, _ v: CGFloat, _ localPoint: CGPoint) -> Void
     let onScroll: (_ u: CGFloat, _ v: CGFloat, _ dx: CGFloat, _ dy: CGFloat) -> Void
+    let onDrag: (_ phase: BrowserDragPhase, _ u: CGFloat, _ v: CGFloat) -> Void
+    let onDragCursor: (_ localPoint: CGPoint?) -> Void
     let onZoomChanged: (_ scale: CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -78,7 +87,7 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
             imageView.image = image
         }
         coord.updateImageLayoutIfNeeded(force: false)
-        scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !isRemoteScrollMode
+        scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !isRemoteScrollMode && !isDragMode
 
         if coord.lastZoomRequestID != zoomRequestID {
             coord.lastZoomRequestID = zoomRequestID
@@ -101,6 +110,9 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
         private var pendingDX: CGFloat = 0
         private var pendingDY: CGFloat = 0
         private var lastScrollSentAt: Date = .distantPast
+        private var isDraggingPointer = false
+        private var lastDragSentAt: Date = .distantPast
+        private var lastDragViewportPt: CGPoint = .zero
 
         init(parent: ZoomableBrowserCanvas) {
             self.parent = parent
@@ -112,7 +124,7 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centerImage()
-            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode && !parent.isDragMode
             parent.onZoomChanged(scrollView.zoomScale)
         }
 
@@ -141,7 +153,7 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
                 scrollView.setZoomScale(restored, animated: false)
             }
             centerImage()
-            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.02 && !parent.isRemoteScrollMode && !parent.isDragMode
         }
 
         func centerImage() {
@@ -155,7 +167,7 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard gestureRecognizer === remotePan, let scrollView else { return true }
-            return !parent.isKeyboardActive && (scrollView.zoomScale <= 1.02 || parent.isRemoteScrollMode)
+            return !parent.isKeyboardActive && (parent.isDragMode || scrollView.zoomScale <= 1.02 || parent.isRemoteScrollMode)
         }
 
         @objc func handleTap(_ gr: UITapGestureRecognizer) {
@@ -175,6 +187,43 @@ struct ZoomableBrowserCanvas: UIViewRepresentable {
 
         @objc func handleRemotePan(_ gr: UIPanGestureRecognizer) {
             guard let scrollView, let imageView else { return }
+
+            if parent.isDragMode || isDraggingPointer {
+                let pt = gr.location(in: imageView)
+                let u = max(0, min(1, pt.x / max(imageView.bounds.width, 1)))
+                let v = max(0, min(1, pt.y / max(imageView.bounds.height, 1)))
+                let localPt = gr.location(in: scrollView)
+                let viewportPt = CGPoint(x: localPt.x - scrollView.contentOffset.x, y: localPt.y - scrollView.contentOffset.y)
+
+                switch gr.state {
+                case .began:
+                    isDraggingPointer = true
+                    lastDragSentAt = Date()
+                    lastDragViewportPt = viewportPt
+                    parent.onDragCursor(viewportPt)
+                    parent.onDrag(.began, u, v)
+                case .changed:
+                    guard isDraggingPointer else { return }
+                    parent.onDragCursor(viewportPt)
+                    let now = Date()
+                    let dist = hypot(viewportPt.x - lastDragViewportPt.x, viewportPt.y - lastDragViewportPt.y)
+                    if now.timeIntervalSince(lastDragSentAt) >= 0.045 && dist >= 1.5 {
+                        lastDragSentAt = now
+                        lastDragViewportPt = viewportPt
+                        parent.onDrag(.moved, u, v)
+                    }
+                case .ended, .cancelled, .failed:
+                    if isDraggingPointer {
+                        isDraggingPointer = false
+                        parent.onDrag(.ended, u, v)
+                        parent.onDragCursor(nil)
+                    }
+                default:
+                    break
+                }
+                return
+            }
+
             switch gr.state {
             case .began:
                 pendingDX = 0
