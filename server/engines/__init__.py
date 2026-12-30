@@ -72,6 +72,7 @@ class AgentInput:
     artifacts_state: dict[str, dict] = field(default_factory=dict)
     account_artifacts_catalog: list[dict] = field(default_factory=list)
     custom_mcp_servers: dict[str, dict] = field(default_factory=dict)
+    voice_mode: bool = False
 
 
 @dataclass
@@ -82,6 +83,7 @@ class AgentSnapshot:
     progress: str = ""
     trace: list[dict] = field(default_factory=list)
     content: str = ""
+    stream_text: str = ""
     artifacts: list[ArtifactRef] = field(default_factory=list)
     cards: list[dict] = field(default_factory=list)
     stats: dict = field(default_factory=dict)
@@ -102,6 +104,7 @@ class AgentSnapshot:
             progress=self.progress,
             trace=[dict(item) for item in self.trace],
             content=self.content,
+            stream_text=self.stream_text,
             artifacts=list(self.artifacts),
             cards=[dict(c) for c in self.cards],
             stats=dict(self.stats),

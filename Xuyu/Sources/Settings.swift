@@ -158,6 +158,7 @@ final class SettingsStore {
         static let effort = "settings.effort"
         static let appearance = "settings.appearance"
         static let currentUser = "settings.currentUser"
+        static let voiceID = "settings.voiceID"
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -169,6 +170,7 @@ final class SettingsStore {
     var temperature: Double { didSet { defaults.set(temperature, forKey: Key.temperature) } }
     var effort: String { didSet { defaults.set(effort, forKey: Key.effort) } }
     var appearance: String { didSet { defaults.set(appearance, forKey: Key.appearance) } }
+    var voiceID: String { didSet { defaults.set(voiceID, forKey: Key.voiceID) } }
     var currentUser: UserProfile? {
         didSet {
             if Demo.isOn { return }
@@ -220,6 +222,7 @@ final class SettingsStore {
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.7
         effort = defaults.string(forKey: Key.effort) ?? ThinkingEffort.high.rawValue
         appearance = defaults.string(forKey: Key.appearance) ?? AppearanceMode.system.rawValue
+        voiceID = defaults.string(forKey: Key.voiceID) ?? "longxiaoxia_v3"
         if let data = defaults.data(forKey: Key.currentUser),
            let u = try? JSONDecoder().decode(UserProfile.self, from: data) {
             currentUser = u

@@ -78,6 +78,7 @@ class _CodexTaskState:
     thinking_slots: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
     thinking_key_to_idx: dict[str, int] = field(default_factory=dict)
     streaming_text: bool = False
+    last_stream_item_id: str = ""
     trace_seq: int = 0
     in_tokens: int = 0
     cached_tokens: int = 0
@@ -409,6 +410,8 @@ class CodexSDKEngine(AgentEngine):
             r.thinking_key_to_idx.clear()
             r.step_index.clear()
             r.streaming_text = False
+            r.last_stream_item_id = ""
+            r.snapshot.stream_text = ""
             r.trace_seq = 0
             r.in_tokens = 0
             r.cached_tokens = 0
@@ -433,6 +436,8 @@ class CodexSDKEngine(AgentEngine):
                 r.snapshot.state_update = base
             r.snapshot.status = status
             r.snapshot.content = content
+            if content and not r.snapshot.stream_text.strip():
+                r.snapshot.stream_text = content
             r.snapshot.error = error
             r.snapshot.stats = stats
             r.snapshot.progress = ""
@@ -799,10 +804,24 @@ class CodexSDKEngine(AgentEngine):
                     else:
                         self._mutate(rec, lambda r: setattr(r.snapshot, "progress", "正在思考…"))
                 elif method == "item/agentMessage/delta":
-                    if not rec.streaming_text:
-                        def _mark_stream(r: _CodexTaskState):
-                            r.streaming_text = True
-                            r.snapshot.progress = "正在输出回复…"
+                    delta = str(getattr(payload, "delta", "") or "")
+                    item_id = str(getattr(payload, "item_id", "") or "")
+                    def _mark_stream(r: _CodexTaskState, d: str = delta, iid: str = item_id):
+                        r.streaming_text = True
+                        r.snapshot.progress = "正在输出回复…"
+                        if d:
+                            if (
+                                r.snapshot.stream_text
+                                and iid
+                                and r.last_stream_item_id
+                                and iid != r.last_stream_item_id
+                                and not r.snapshot.stream_text.endswith("\n")
+                            ):
+                                r.snapshot.stream_text += "\n"
+                            if iid:
+                                r.last_stream_item_id = iid
+                            r.snapshot.stream_text += d
+                    if delta or not rec.streaming_text:
                         self._mutate(rec, _mark_stream)
                 elif method == "item/started":
                     it = getattr(payload.item, "root", payload.item)

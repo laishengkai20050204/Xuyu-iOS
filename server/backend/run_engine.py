@@ -218,6 +218,7 @@ class RunEngineMixin:
             artifacts_state=artifacts_state,
             account_artifacts_catalog=account_artifacts_catalog,
             custom_mcp_servers=self.enabled_mcp_configs(tools_mode),
+            voice_mode=bool(run.get("voice_mode")),
         )
 
         now = time.time()

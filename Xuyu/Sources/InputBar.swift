@@ -36,6 +36,7 @@ struct InputBar: View {
     @Binding var editingMessage: EditingMessageTarget?
     var focused: Binding<Bool>
     let openSettings: () -> Void
+    var onOpenVoiceCall: (() -> Void)? = nil
 
     @State private var textBeforeSpeech = ""
     @State private var isHoldRecording = false
@@ -396,21 +397,40 @@ struct InputBar: View {
             .buttonStyle(PressableStyle(scale: 0.92))
             .accessibilityLabel("停止")
         } else {
-            Button {
-                guard !speech.isActive else { return }
-                Haptics.tap()
-                dismissKeyboard()
-                textBeforeSpeech = text
-                speech.start(config: settings.config, hint: text)
-            } label: {
-                Image(systemName: "mic")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(Theme.ink)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
+            HStack(spacing: 2) {
+                Button {
+                    guard !speech.isActive else { return }
+                    Haptics.tap()
+                    dismissKeyboard()
+                    textBeforeSpeech = text
+                    speech.start(config: settings.config, hint: text)
+                } label: {
+                    Image(systemName: "mic")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressableStyle(scale: 0.92))
+                .accessibilityLabel("轻点开始免提语音输入")
+
+                if let onOpenVoiceCall {
+                    Button {
+                        guard !speech.isActive else { return }
+                        Haptics.tap()
+                        dismissKeyboard()
+                        onOpenVoiceCall()
+                    } label: {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Theme.onAccent)
+                            .frame(width: 34, height: 34)
+                            .background(Theme.accent, in: Circle())
+                    }
+                    .buttonStyle(PressableStyle(scale: 0.92))
+                    .accessibilityLabel("开始实时语音对话")
+                }
             }
-            .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel("轻点开始免提语音输入")
         }
     }
 

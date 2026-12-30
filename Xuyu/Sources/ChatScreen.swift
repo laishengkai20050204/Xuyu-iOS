@@ -22,6 +22,7 @@ struct ChatScreen: View {
     @State private var editingMessage: EditingMessageTarget? = nil
     @State private var selectingText: SelectTextPayload? = nil
     @State private var showWorkspaceFiles = false
+    @State private var showVoiceCall = false
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -155,7 +156,8 @@ struct ChatScreen: View {
                     quotedText: $quotedText,
                     editingMessage: $editingMessage,
                     focused: inputFocused,
-                    openSettings: openSettings
+                    openSettings: openSettings,
+                    onOpenVoiceCall: { showVoiceCall = true }
                 )
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
@@ -317,6 +319,13 @@ struct ChatScreen: View {
                         .tint(Theme.accent)
                         .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
+            }
+            .fullScreenCover(isPresented: $showVoiceCall) {
+                VoiceCallView()
+                    .environment(store)
+                    .environment(settings)
+                    .tint(Theme.accent)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
     }

@@ -13,6 +13,10 @@ import unicodedata
 os.environ.pop("AGENT_API_KEY", None)
 LEGACY_ACCESS = (os.environ.pop("XUYU_ACCESS_CODE", "") or "").strip()
 os.environ.pop("ATOMIC_SERVE_KEY", None)
+DASHSCOPE_API_KEY = (os.environ.pop("DASHSCOPE_API_KEY", "") or "").strip()
+DASHSCOPE_WS_URL = (os.getenv("DASHSCOPE_WS_URL") or "wss://dashscope.aliyuncs.com/api-ws/v1/inference/").strip()
+TTS_MODEL = (os.getenv("XUYU_TTS_MODEL") or "cosyvoice-v3-flash").strip()
+TTS_DEFAULT_VOICE = (os.getenv("XUYU_TTS_VOICE") or "longxiaoxia_v3").strip()
 
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
 DATA_ROOT = os.getenv("XUYU_DATA_DIR") or os.path.dirname(os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db"))

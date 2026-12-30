@@ -512,6 +512,14 @@ def build_system_instructions(
             )
     if others_brief:
         lines.append("当前其他后台任务：\n" + others_brief)
+    if inp.voice_mode:
+        lines.append(
+            "【实时语音通话模式】\n"
+            "当前用户正在与你进行实时语音通话，你的回复会通过流式 TTS 实时朗读出来，同时屏幕会照常渲染完整文字与工件。请遵守：\n"
+            "1. 用自然、口语化、简洁的短句回答；日常问答尽量控制在 2–4 句话以内，避免冗长铺垫和大段项目符号列表。\n"
+            "2. 不要在正文里假设自己要逐字朗读代码块、URL、Markdown 表格或 JSON；需要写代码/表格/工件/文档时照常生成到屏幕或工作区，但用一句自然口语概括（如“代码我已经写好放在屏幕上了”）。\n"
+            "3. 需要调用联网搜索、文件读写、命令或 MCP 工具时，先用一句简短自然的话回应（如“好，我帮你查一下”），避免冷场。"
+        )
     if inp.system_prompt:
         lines.append(inp.system_prompt)
     return "\n".join(lines)

@@ -171,6 +171,7 @@ class UserStore(
             ("referenced_artifacts_json", "TEXT DEFAULT '[]'"),
             ("client_device", "TEXT DEFAULT ''"),
             ("is_scheduled", "INTEGER NOT NULL DEFAULT 0"),
+            ("voice_mode", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in run_cols:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
@@ -550,6 +551,9 @@ class UserStore(
         model = str(body.get("model") or "").strip()
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
+        voice_mode = 1 if bool(body.get("voice_mode")) else 0
+        if voice_mode == 1 and not effort:
+            effort = "low"
         client_device = _norm_client_device(body.get("client_device"))
         ephemeral = 1 if bool(body.get("ephemeral")) else 0
         parent_conv_id = str(body.get("parent_conv_id") or "").strip()[:64] if ephemeral else ""
@@ -637,9 +641,9 @@ class UserStore(
             )
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
-                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device, is_scheduled) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device, 1 if body.get("is_scheduled") else 0),
+                "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device, is_scheduled, voice_mode) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?,?,?)",
+                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device, 1 if body.get("is_scheduled") else 0, voice_mode),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             user_m = self.q1("SELECT * FROM messages WHERE id=?", (user_id_msg,))
@@ -667,6 +671,9 @@ class UserStore(
         model = str(body.get("model") or "").strip()
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
+        voice_mode = 1 if bool(body.get("voice_mode")) else 0
+        if voice_mode == 1 and not effort:
+            effort = "low"
         client_device = _norm_client_device(body.get("client_device"))
         if not target_msg_id:
             return 400, {"error": {"message": "缺少要编辑的消息 ID。"}}

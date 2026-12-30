@@ -35,6 +35,10 @@ from claude_agent_sdk import (
     ToolUseBlock,
     UserMessage,
 )
+try:
+    from claude_agent_sdk.types import StreamEvent
+except Exception:
+    StreamEvent = None
 
 from . import AgentEngine, AgentInput, AgentSnapshot, InputFile, is_openai_model
 from backend.pricing import estimate_cost_usd, is_modelflare_upstream
@@ -703,7 +707,7 @@ class ClaudeSDKAgent(AgentEngine):
             cwd=cwd,
             permission_mode="bypassPermissions",
             disallowed_tools=disallowed,
-            include_partial_messages=False,
+            include_partial_messages=bool(inp.voice_mode),
             resume=sid,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._append_prompt(rec, skipped_mcp_notes=skipped_notes)},
             mcp_servers=servers,
@@ -796,6 +800,7 @@ class ClaudeSDKAgent(AgentEngine):
             r.texts.clear()
             r.pending_texts.clear()
             r.step_index.clear()
+            r.snapshot.stream_text = ""
             r.trace_seq = 0
             r.session_id = None
         self._mutate(rec, _op)
@@ -804,6 +809,25 @@ class ClaudeSDKAgent(AgentEngine):
         """返回 True 表示需要自动降级去掉 resume 重试。"""
         result = None
         async for msg in client.receive_response():
+            if StreamEvent is not None and isinstance(msg, StreamEvent):
+                if not getattr(msg, "parent_tool_use_id", None):
+                    ev = getattr(msg, "event", None)
+                    if isinstance(ev, dict):
+                        ev_type = ev.get("type")
+                        if ev_type == "content_block_start" and (ev.get("content_block") or {}).get("type") == "text":
+                            def _sep_stream(r: _TaskState):
+                                if r.snapshot.stream_text and not r.snapshot.stream_text.endswith("\n"):
+                                    r.snapshot.stream_text += "\n"
+                            self._mutate(rec, _sep_stream)
+                        elif ev_type == "content_block_delta":
+                            d = ev.get("delta") or {}
+                            if isinstance(d, dict) and d.get("type") == "text_delta" and d.get("text"):
+                                delta_txt = str(d["text"])
+                                def _append_stream(r: _TaskState, dt: str = delta_txt):
+                                    r.snapshot.stream_text += dt
+                                    r.snapshot.progress = "正在输出回复…"
+                                self._mutate(rec, _append_stream)
+                continue
             if isinstance(msg, SystemMessage):
                 if msg.subtype == "init":
                     sid = msg.data.get("session_id")
@@ -958,6 +982,8 @@ class ClaudeSDKAgent(AgentEngine):
                 r.snapshot.state_update = base
             r.snapshot.status = status
             r.snapshot.content = content
+            if content and not r.snapshot.stream_text.strip():
+                r.snapshot.stream_text = content
             r.snapshot.error = error
             r.snapshot.stats = stats
             r.snapshot.progress = ""

@@ -113,6 +113,95 @@ extension ChatStore {
         }
     }
 
+    /// 实时语音通话专用发送：启用 voice_mode，创建/追加对话并返回后端 runID 供 voice-stream 订阅。
+    func sendForVoice(_ text: String, config: APIConfig) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw APIError.empty }
+        guard config.isComplete else { throw APIError.notConfigured }
+        self.config = config
+
+        let convID: String
+        let sendProjectID: String?
+        if let id = currentID, index(of: id) != nil {
+            convID = id
+            sendProjectID = current?.projectID
+        } else {
+            var conv = Conversation(id: UUID().uuidString.lowercased())
+            conv.projectID = activeProjectID
+            sendProjectID = activeProjectID
+            conv.title = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(24))
+            conv.loaded = true
+            conversations.append(conv)
+            pending.insert(conv.id)
+            convID = conv.id
+            currentID = conv.id
+            activeProjectID = nil
+        }
+        guard let i = index(of: convID) else { throw APIError.server("无法创建对话。") }
+
+        let userClientID = "local-" + UUID().uuidString
+        let replyClientID = "local-" + UUID().uuidString
+        let userTemp = ChatMessage(
+            id: userClientID,
+            clientID: userClientID,
+            role: .user,
+            content: trimmed
+        )
+        let replyTemp = ChatMessage(
+            id: replyClientID,
+            clientID: replyClientID,
+            role: .assistant,
+            content: "",
+            status: "running",
+            model: config.model,
+            progress: RunProgress(label: "正在思考…", stepCount: 0, elapsedMs: 0)
+        )
+        conversations[i].messages.append(userTemp)
+        conversations[i].messages.append(replyTemp)
+        conversations[i].updatedAt = Date()
+        conversations[i].running = true
+        conversations[i].preview = String(trimmed.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+        lastSentUserClientID = userClientID
+        sendPulse &+= 1
+        sendingConvIDs.insert(convID)
+        defer { sendingConvIDs.remove(convID) }
+
+        do {
+            let r = try await BackendAPI.send(
+                trimmed,
+                attachments: [],
+                referencedArtifactIDs: [],
+                conversationID: convID,
+                projectID: sendProjectID,
+                voiceMode: true,
+                config: config
+            )
+            pending.remove(convID)
+            guard let idx = index(of: convID) else { throw APIError.server("对话已关闭。") }
+            var msgs = conversations[idx].messages
+            var serverUser = r.user
+            serverUser.clientID = userClientID
+            var serverReply = r.assistant
+            serverReply.clientID = replyClientID
+            if let a = msgs.firstIndex(where: { $0.id == userTemp.id }) { msgs[a] = serverUser }
+            if let b = msgs.firstIndex(where: { $0.id == replyTemp.id }) { msgs[b] = serverReply }
+            conversations[idx].messages = msgs
+            if !r.conversation.title.isEmpty {
+                conversations[idx].title = r.conversation.title
+            }
+            conversations[idx].model = r.conversation.model
+            guard let runID = r.assistant.runID, !runID.isEmpty else {
+                throw APIError.server("后端未返回任务 ID。")
+            }
+            attach(run: runID, message: r.assistant.id, in: convID)
+            save()
+            return runID
+        } catch {
+            fail(replyTemp.id, in: convID, error.localizedDescription)
+            throw error
+        }
+    }
+
     /// 重新生成某条 AI 回复：沿用其上一条用户消息的文本与附件再发一轮
     func retry(assistantMessageID: String, config: APIConfig) {
         guard !isBusy, let conv = current,

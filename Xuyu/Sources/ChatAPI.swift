@@ -162,6 +162,7 @@ private struct SendBody: Encodable {
     let ephemeral: Bool?
     let parent_conv_id: String?
     let project_id: String?
+    let voice_mode: Bool?
 }
 
 private struct EditResendBody: Encodable {
@@ -357,7 +358,8 @@ enum BackendAPI {
 
     static func send(_ text: String, attachments: [String], referencedArtifactIDs: [String] = [],
                      conversationID: String, ephemeral: Bool = false,
-                     parentConversationID: String? = nil, projectID: String? = nil, config: APIConfig)
+                     parentConversationID: String? = nil, projectID: String? = nil,
+                     voiceMode: Bool = false, config: APIConfig)
         async throws -> (conversation: Conversation, user: ChatMessage, assistant: ChatMessage) {
         let device = await currentClientDevice()
         let parentID = (ephemeral && parentConversationID?.isEmpty == false) ? parentConversationID : nil
@@ -372,7 +374,8 @@ enum BackendAPI {
             client_device: device,
             ephemeral: ephemeral ? true : nil,
             parent_conv_id: parentID,
-            project_id: cleanPID))
+            project_id: cleanPID,
+            voice_mode: voiceMode ? true : nil))
         let d = try await call("POST", "/conversations/\(conversationID)/messages", config: config,
                                body: body, as: SendDTO.self)
         return (Conversation(d.conversation), d.user_message.message, d.assistant_message.message)
