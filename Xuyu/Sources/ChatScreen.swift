@@ -152,36 +152,7 @@ struct ChatScreen: View {
                 editingMessage = nil
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 8) {
-                    if voiceManager.isCallActive && !showVoiceCall {
-                        VoiceCallMiniBar(
-                            manager: voiceManager,
-                            onExpand: { showVoiceCall = true },
-                            onHangUp: { voiceManager.endCall() }
-                        )
-                        .padding(.horizontal, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    InputBar(
-                        text: $draft,
-                        quotedText: $quotedText,
-                        editingMessage: $editingMessage,
-                        focused: inputFocused,
-                        openSettings: openSettings,
-                        onOpenVoiceCall: {
-                            if !voiceManager.isCallActive {
-                                voiceManager.start(store: store, settings: settings)
-                            }
-                            showVoiceCall = true
-                        }
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.top, voiceManager.isCallActive && !showVoiceCall ? 0 : 6)
-                    .padding(.bottom, 8)
-                }
-                .animation(.easeOut(duration: 0.2), value: voiceManager.isCallActive && !showVoiceCall)
-                .paperFadeFallback(.bottom)
+                bottomInputArea
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -354,6 +325,40 @@ struct ChatScreen: View {
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
+    }
+
+    private var bottomInputArea: some View {
+        let showMiniBar = voiceManager.isCallActive && !showVoiceCall
+        return VStack(spacing: 8) {
+            if showMiniBar {
+                VoiceCallMiniBar(
+                    manager: voiceManager,
+                    onExpand: { showVoiceCall = true },
+                    onHangUp: { voiceManager.endCall() }
+                )
+                .padding(.horizontal, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            InputBar(
+                text: $draft,
+                quotedText: $quotedText,
+                editingMessage: $editingMessage,
+                focused: inputFocused,
+                openSettings: openSettings,
+                onOpenVoiceCall: {
+                    if !voiceManager.isCallActive {
+                        voiceManager.start(store: store, settings: settings)
+                    }
+                    showVoiceCall = true
+                }
+            )
+            .padding(.horizontal, 14)
+            .padding(.top, showMiniBar ? 0 : 6)
+            .padding(.bottom, 8)
+        }
+        .animation(.easeOut(duration: 0.2), value: showMiniBar)
+        .paperFadeFallback(.bottom)
     }
 
     private func transcript() -> String {
