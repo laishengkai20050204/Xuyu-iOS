@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Keep macos-15-intel: GitHub arm64 pools (macos-15/macos-26) suffer long queue timeouts
+    runs-on: macos-15-intel
     env:
       APP_NAME: Xuyu
       BUNDLE_ID: app.xuyu.chat
