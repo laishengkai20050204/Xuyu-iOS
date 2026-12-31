@@ -1,0 +1,477 @@
+"""实时语音快慢双脑调度引擎（VoiceFastEngine）。
+
+架构：
+- 快脑（Fast Path）：复用长连接 `aiohttp.ClientSession` 直连 Modelflare `/v1/chat/completions`（默认 `gpt-6-luna`），
+  跳过 Agent CLI 子进程冷启动与海量 MCP 工具装载，日常闲聊/问答 ~1.5–2.2s 首字吐出并直灌 CosyVoice。
+- 慢脑升级（Slow Path Escalation）：当模型判定需要联网搜索、文件读写、命令执行、MCP、云浏览器、
+  生成工件/文档或增删长期记忆时，调用 `delegate_to_xuyu_agent(spoken_ack, task)`：
+    1. 立刻向 `stream_text` 写入一句自然短口播（如“好，我帮你查一下。”）消除冷场；
+    2. 在同一 Run 与同一 CosyVoice 流内无缝提交给完整双引擎（codex-sdk / claude-sdk）；
+    3. 持续转发进度、trace、工件、卡片、流式回复与 `agent_state`（保持会话上下文完全连续）。
+- 自动兜底：快脑网络/HTTP 异常且未产出正文时，无感回退给慢脑执行。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import aiohttp
+
+from backend.config import VOICE_FAST_MODEL, VOICE_SLOW_EFFORT, log
+from backend.pricing import estimate_cost_usd
+from . import AgentEngine, AgentInput, AgentSnapshot
+from ._common import short
+
+_DELEGATE_TOOL_NAME = "delegate_to_xuyu_agent"
+
+_FAST_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": _DELEGATE_TOOL_NAME,
+            "description": (
+                "当用户请求需要联网搜索或实时信息（天气、新闻、股价、日期查询等）、"
+                "读取或写入服务器/本地文件、执行命令、调用 MCP 工具、操作云浏览器、"
+                "生成/修改代码文件/表格/活文档/交互工件、或明确要求保存/删除长期记忆时，"
+                "必须调用此工具，把任务交给完整的絮语智能体执行。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "spoken_ack": {
+                        "type": "string",
+                        "description": "在执行工具前立刻说给用户听的一句简短自然口语（4–12个字，如“好，我帮你查一下。”）。",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "要交给完整智能体执行的任务说明。",
+                    },
+                },
+                "required": ["spoken_ack", "task"],
+            },
+        },
+    }
+]
+
+
+@dataclass
+class _FastTaskState:
+    task_id: str
+    inp: AgentInput
+    slow_engine: AgentEngine | None
+    snapshot: AgentSnapshot
+    runner: asyncio.Task | None = None
+    slow_task_id: str | None = None
+    stop_requested: bool = False
+    http_resp: aiohttp.ClientResponse | None = None
+
+
+class VoiceFastEngine(AgentEngine):
+    id = "voice-fast"
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._tasks: dict[str, _FastTaskState] = {}
+        self._sessions: dict[int, aiohttp.ClientSession] = {}
+
+    def handles(self, model: str, tools_mode: str = "full") -> bool:
+        return False
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        sess = self._sessions.get(key)
+        if sess is None or sess.closed:
+            connector = aiohttp.TCPConnector(limit=16, keepalive_timeout=60, ttl_dns_cache=300)
+            timeout = aiohttp.ClientTimeout(total=45, connect=8, sock_read=30)
+            sess = aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True)
+            self._sessions[key] = sess
+        return sess
+
+    async def submit(self, inp: AgentInput, *, slow_engine: AgentEngine | None = None) -> str:
+        task_id = uuid.uuid4().hex
+        snap = AgentSnapshot(task_id=task_id, status="running", rev=1, progress="正在思考…", started_at=time.time())
+        rec = _FastTaskState(task_id=task_id, inp=inp, slow_engine=slow_engine, snapshot=snap)
+        with self._lock:
+            self._tasks[task_id] = rec
+        rec.runner = asyncio.create_task(self._run(rec))
+        return task_id
+
+    def query(self, task_id: str) -> AgentSnapshot | None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            return rec.snapshot.clone() if rec else None
+
+    async def stop(self, task_id: str) -> None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec:
+                return
+            rec.stop_requested = True
+            slow_engine = rec.slow_engine
+            slow_tid = rec.slow_task_id
+            resp = rec.http_resp
+            runner = rec.runner
+        if resp is not None and not resp.closed:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if slow_engine is not None and slow_tid:
+            try:
+                await slow_engine.stop(slow_tid)
+            except Exception:
+                pass
+        if runner is not None and not runner.done():
+            runner.cancel()
+
+    def release(self, task_id: str) -> None:
+        with self._lock:
+            rec = self._tasks.pop(task_id, None)
+        if rec and rec.slow_engine and rec.slow_task_id:
+            try:
+                rec.slow_engine.release(rec.slow_task_id)
+            except Exception:
+                pass
+
+    def _mutate(self, rec: _FastTaskState, fn) -> None:
+        with self._lock:
+            fn(rec)
+            rec.snapshot.rev += 1
+
+    def _build_messages(self, inp: AgentInput) -> list[dict[str, str]]:
+        now_str = time.strftime("%Y-%m-%d %H:%M (%A)")
+        sys_parts = [
+            f"你是「絮语」，正在与用户进行实时语音通话。当前服务器时间：{now_str}。",
+            "回复规范：\n"
+            "1. 用自然、温暖、简洁的口语短句回答，通常 1–4 句话即可；不要念 Markdown 符号、代码块、表格或 URL。\n"
+            "2. 日常闲聊、解释概念、翻译、写简单口头文案、头脑风暴或基于已知记忆回答时，直接开口回复，不要调用工具。\n"
+            "3. 只有当需要联网搜索/查实时信息、读写服务器或本地文件、跑命令、调用 MCP 工具、操作云浏览器、生成工件/活文档、或明确要求记住/忘掉某条长期记忆时，才调用 delegate_to_xuyu_agent，并填一句 4–12 字的自然口播 spoken_ack（例如“好，我帮你查一下。”）。",
+        ]
+        if inp.memory_enabled and inp.memory_context:
+            sys_parts.append(inp.memory_context[:2400])
+        if inp.system_prompt:
+            sys_parts.append("【用户附加设定】\n" + inp.system_prompt[:1200])
+
+        msgs: list[dict[str, str]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
+        hist = inp.history[-16:] if inp.history else []
+        for h in hist:
+            role = "user" if h.get("role") == "user" else "assistant"
+            content = str(h.get("content") or "").strip()
+            if not content:
+                continue
+            if len(content) > 1200:
+                content = content[:1200] + "…"
+            msgs.append({"role": role, "content": content})
+
+        msgs.append({"role": "user", "content": (inp.text or "").strip()})
+        return msgs
+
+    async def _run_fast_http(self, rec: _FastTaskState) -> tuple[str, dict | None, dict]:
+        """返回 (assistant_text, tool_call_or_none, usage_dict)。"""
+        base_root = (
+            os.getenv("OPENAI_BASE_URL")
+            or os.getenv("ANTHROPIC_BASE_URL")
+            or "https://modelflare.dev"
+        ).rstrip("/")
+        base_url = base_root[:-3] if base_root.endswith("/v1") else base_root
+        token = (
+            os.getenv("OPENAI_API_KEY")
+            or os.getenv("ANTHROPIC_AUTH_TOKEN")
+            or os.getenv("ANTHROPIC_API_KEY")
+            or ""
+        )
+        if not token:
+            raise RuntimeError("未配置 Modelflare API 密钥。")
+
+        payload: dict[str, Any] = {
+            "model": VOICE_FAST_MODEL,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": self._build_messages(rec.inp),
+            "max_tokens": 600,
+            "tools": _FAST_TOOLS,
+            "tool_choice": "auto",
+        }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
+        sess = self._get_session()
+        text_parts: list[str] = []
+        tc_map: dict[int, dict[str, str]] = {}
+        usage: dict[str, int] = {}
+
+        async with sess.post(f"{base_url}/v1/chat/completions", json=payload, headers=headers) as resp:
+            with self._lock:
+                rec.http_resp = resp
+            try:
+                if resp.status >= 400:
+                    err_body = (await resp.text())[:240]
+                    raise RuntimeError(f"HTTP {resp.status}: {err_body}")
+                buf = ""
+                async for chunk in resp.content.iter_any():
+                    if rec.stop_requested:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        ds = line[5:].strip()
+                        if ds == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(ds)
+                        except ValueError:
+                            continue
+                        if isinstance(ev.get("usage"), dict):
+                            u = ev["usage"]
+                            usage = {
+                                "input_tokens": int(u.get("prompt_tokens") or 0),
+                                "output_tokens": int(u.get("completion_tokens") or 0),
+                                "cached_input_tokens": int(((u.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0),
+                            }
+                        for ch in ev.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            d_txt = delta.get("content") or ""
+                            if d_txt:
+                                text_parts.append(d_txt)
+                                self._mutate(rec, lambda r, dt=d_txt: (
+                                    setattr(r.snapshot, "stream_text", r.snapshot.stream_text + dt),
+                                    setattr(r.snapshot, "progress", "正在输出回复…"),
+                                ))
+                            for tc in delta.get("tool_calls") or []:
+                                idx = int(tc.get("index") or 0)
+                                slot = tc_map.setdefault(idx, {"name": "", "arguments": ""})
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["arguments"] += str(fn["arguments"])
+            finally:
+                with self._lock:
+                    rec.http_resp = None
+
+        chosen_tc: dict | None = None
+        if tc_map:
+            first_tc = tc_map[min(tc_map.keys())]
+            chosen_tc = first_tc
+        return "".join(text_parts).strip(), chosen_tc, usage
+
+    def _fast_stats(self, usage: dict[str, int], t0: float) -> dict[str, Any]:
+        in_tok = int(usage.get("input_tokens") or 0)
+        cached_tok = int(usage.get("cached_input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        cost = estimate_cost_usd(
+            VOICE_FAST_MODEL,
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            output_tokens=out_tok,
+            cached_included_in_input=True,
+            context_tokens=in_tok,
+        )
+        return {
+            "model": VOICE_FAST_MODEL,
+            "engine": self.id,
+            "elapsed_ms": max(0, int((time.monotonic() - t0) * 1000)),
+            "input_tokens": in_tok,
+            "cached_input_tokens": cached_tok,
+            "output_tokens": out_tok,
+            "cost_usd": cost,
+            "turns": 1,
+        }
+
+    async def _delegate_to_slow(
+        self,
+        rec: _FastTaskState,
+        spoken_ack: str,
+        task_desc: str,
+        fast_usage: dict[str, int],
+        t0: float,
+    ) -> None:
+        slow_engine = rec.slow_engine
+        if slow_engine is None:
+            raise RuntimeError("没有可用的完整智能体引擎。")
+
+        ack = (spoken_ack or "").strip() or "好，我来处理一下。"
+        if not rec.snapshot.stream_text.strip():
+            self._mutate(rec, lambda r: (
+                setattr(r.snapshot, "stream_text", ack + "\n"),
+                setattr(r.snapshot, "progress", "正在调用完整智能体…"),
+            ))
+        else:
+            self._mutate(rec, lambda r: setattr(r.snapshot, "progress", "正在调用完整智能体…"))
+
+        delegate_step = {
+            "id": "voice_delegate",
+            "kind": "step",
+            "name": "完整智能体",
+            "detail": short(task_desc or rec.inp.text, 160),
+            "input": "",
+            "sub": False,
+            "result": None,
+            "failed": False,
+            "running": True,
+        }
+        self._mutate(rec, lambda r: r.snapshot.trace.append(dict(delegate_step)))
+
+        slow_inp = replace(
+            rec.inp,
+            effort=VOICE_SLOW_EFFORT or "low",
+            voice_mode=True,
+        )
+        slow_tid = await slow_engine.submit(slow_inp)
+        with self._lock:
+            rec.slow_task_id = slow_tid
+
+        slow_stream_pos = 0
+        try:
+            while not rec.stop_requested:
+                snap = slow_engine.query(slow_tid)
+                if snap is None:
+                    break
+
+                def _sync_from_slow(r: _FastTaskState, s: AgentSnapshot = snap):
+                    nonlocal slow_stream_pos
+                    if s.progress:
+                        r.snapshot.progress = s.progress
+                    merged_trace = [dict(delegate_step)]
+                    for item in s.trace:
+                        merged_trace.append(dict(item))
+                    if s.is_terminal:
+                        merged_trace[0]["running"] = False
+                        merged_trace[0]["failed"] = (s.status == "error")
+                    r.snapshot.trace = merged_trace
+                    r.snapshot.artifacts = list(s.artifacts)
+                    r.snapshot.cards = [dict(c) for c in s.cards]
+                    if len(s.stream_text) > slow_stream_pos:
+                        delta = s.stream_text[slow_stream_pos:]
+                        slow_stream_pos = len(s.stream_text)
+                        if r.snapshot.stream_text and not r.snapshot.stream_text.endswith("\n") and not delta.startswith("\n"):
+                            r.snapshot.stream_text += "\n"
+                        r.snapshot.stream_text += delta
+
+                self._mutate(rec, _sync_from_slow)
+
+                if snap.is_terminal:
+                    merged_stats = dict(snap.stats or {})
+                    if fast_usage:
+                        fast_st = self._fast_stats(fast_usage, t0)
+                        merged_stats["fast_brain_model"] = VOICE_FAST_MODEL
+                        merged_stats["cost_usd"] = float(merged_stats.get("cost_usd") or 0.0) + float(fast_st.get("cost_usd") or 0.0)
+                        merged_stats["input_tokens"] = int(merged_stats.get("input_tokens") or 0) + int(fast_st["input_tokens"])
+                        merged_stats["output_tokens"] = int(merged_stats.get("output_tokens") or 0) + int(fast_st["output_tokens"])
+                    merged_stats["elapsed_ms"] = max(0, int((time.monotonic() - t0) * 1000))
+
+                    final_content = (snap.content or "").strip()
+                    if ack and final_content and not final_content.startswith(ack):
+                        combined_content = final_content
+                    else:
+                        combined_content = final_content or ack
+
+                    def _fin(r: _FastTaskState, s: AgentSnapshot = snap):
+                        r.snapshot.status = s.status
+                        r.snapshot.content = combined_content
+                        r.snapshot.error = s.error
+                        r.snapshot.state_update = dict(s.state_update) if s.state_update is not None else None
+                        r.snapshot.stats = merged_stats
+                        r.snapshot.progress = ""
+                        r.snapshot.finished_at = time.time()
+
+                    self._mutate(rec, _fin)
+                    return
+
+                await asyncio.sleep(0.05)
+
+            if rec.stop_requested:
+                try:
+                    await slow_engine.stop(slow_tid)
+                except Exception:
+                    pass
+                self._mutate(rec, lambda r: (
+                    setattr(r.snapshot, "status", "stopped"),
+                    setattr(r.snapshot, "content", r.snapshot.stream_text.strip() or "（已停止）"),
+                    setattr(r.snapshot, "progress", ""),
+                    setattr(r.snapshot, "finished_at", time.time()),
+                ))
+        finally:
+            with self._lock:
+                rec.slow_task_id = None
+            try:
+                slow_engine.release(slow_tid)
+            except Exception:
+                pass
+
+    async def _run(self, rec: _FastTaskState) -> None:
+        t0 = time.monotonic()
+        try:
+            text, tc, usage = await self._run_fast_http(rec)
+            if rec.stop_requested:
+                self._mutate(rec, lambda r: (
+                    setattr(r.snapshot, "status", "stopped"),
+                    setattr(r.snapshot, "content", text or "（已停止）"),
+                    setattr(r.snapshot, "progress", ""),
+                    setattr(r.snapshot, "finished_at", time.time()),
+                ))
+                return
+
+            if tc and tc.get("name") == _DELEGATE_TOOL_NAME:
+                spoken_ack = "好，我来处理一下。"
+                task_desc = rec.inp.text
+                try:
+                    args = json.loads(tc.get("arguments") or "{}")
+                    if isinstance(args, dict):
+                        spoken_ack = str(args.get("spoken_ack") or spoken_ack).strip()
+                        task_desc = str(args.get("task") or task_desc).strip()
+                except ValueError:
+                    pass
+                log(f"[voice-fast] escalate -> slow_engine ({getattr(rec.slow_engine, 'id', '?')}) ack={spoken_ack!r} task={short(task_desc, 80)!r}")
+                await self._delegate_to_slow(rec, spoken_ack, task_desc, usage, t0)
+                return
+
+            if not text and rec.slow_engine is not None:
+                log("[voice-fast] empty fast reply, falling back to slow_engine")
+                await self._delegate_to_slow(rec, "好，我想一下。", rec.inp.text, usage, t0)
+                return
+
+            stats = self._fast_stats(usage, t0)
+            log(f"[voice-fast] direct model={VOICE_FAST_MODEL} elapsed_ms={stats['elapsed_ms']} len={len(text)}")
+            self._mutate(rec, lambda r: (
+                setattr(r.snapshot, "status", "done"),
+                setattr(r.snapshot, "content", text),
+                setattr(r.snapshot, "stats", stats),
+                setattr(r.snapshot, "progress", ""),
+                setattr(r.snapshot, "finished_at", time.time()),
+            ))
+        except asyncio.CancelledError:
+            self._mutate(rec, lambda r: (
+                setattr(r.snapshot, "status", "stopped"),
+                setattr(r.snapshot, "content", r.snapshot.stream_text.strip() or "（已停止）"),
+                setattr(r.snapshot, "progress", ""),
+                setattr(r.snapshot, "finished_at", time.time()),
+            ))
+        except Exception as e:
+            log(f"[voice-fast] error: {type(e).__name__}: {e}")
+            if rec.slow_engine is not None and not rec.snapshot.stream_text.strip() and not rec.stop_requested:
+                try:
+                    await self._delegate_to_slow(rec, "稍等，我帮你看一下。", rec.inp.text, {}, t0)
+                    return
+                except Exception as se:
+                    e = se
+            self._mutate(rec, lambda r, err=str(e): (
+                setattr(r.snapshot, "status", "error"),
+                setattr(r.snapshot, "content", r.snapshot.stream_text.strip()),
+                setattr(r.snapshot, "error", short(err, 400)),
+                setattr(r.snapshot, "progress", ""),
+                setattr(r.snapshot, "finished_at", time.time()),
+            ))

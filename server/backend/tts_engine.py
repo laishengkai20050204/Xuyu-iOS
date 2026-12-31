@@ -189,6 +189,30 @@ def clean_spoken_text(text: str) -> str:
     return (flt.feed(text or "") + flt.finish()).strip()
 
 
+def _missing_terminal_tail(emitted: str, final_text: str) -> str:
+    """计算终态正文相较已推流文本仍缺失的尾部片段，避免提前截断或重复朗读。"""
+    if not final_text:
+        return ""
+    if not emitted:
+        return final_text
+    if final_text.startswith(emitted):
+        return final_text[len(emitted):]
+    if final_text in emitted:
+        return ""
+    if "\n" in emitted:
+        first_sub = emitted.split("\n", 1)[1]
+        if first_sub and final_text.startswith(first_sub):
+            return final_text[len(first_sub):]
+        last_sub = emitted.rsplit("\n", 1)[1]
+        if last_sub and final_text.startswith(last_sub):
+            return final_text[len(last_sub):]
+    max_k = min(len(emitted), len(final_text))
+    for k in range(max_k, 0, -1):
+        if emitted.endswith(final_text[:k]):
+            return final_text[k:]
+    return final_text
+
+
 def _build_run_task_msg(task_id: str, *, voice: str, fmt: str, sample_rate: int, rate: float) -> str:
     return json.dumps({
         "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
@@ -313,6 +337,7 @@ async def stream_run_voice(
     pending_tts = ""
     last_tts_send = time.monotonic()
     sent_raw_len = 0
+    emitted_text = ""
     last_progress_key: tuple[str, int] | None = None
 
     ws = None
@@ -378,6 +403,14 @@ async def stream_run_voice(
                 await audio_q.put(("err", ws_failed_err))
         finally:
             ws_task_done = True
+
+    async def _reset_ws_for_next_segment() -> None:
+        nonlocal ws_started, ws_finished, ws_task_done, ws_failed_err
+        await _close_ws()
+        ws_started = False
+        ws_finished = False
+        ws_task_done = False
+        ws_failed_err = None
 
     async def _ensure_ws_open() -> bool:
         nonlocal ws, ws_tid, ws_started, ws_failed_err, recv_task
@@ -462,7 +495,11 @@ async def stream_run_voice(
                 ws_task_done = True
             elif kind == "err":
                 ws_task_done = True
-                events.append(("error", {"message": str(data)}))
+                if (not run_terminal) and ("timeout" in str(data).lower()):
+                    # 工具执行期间 DashScope 空闲超 ~23s，忽略并在下次有新文本时自动重连新段
+                    log(f"[tts] idle segment closed cleanly: {data}")
+                else:
+                    events.append(("error", {"message": str(data)}))
         # 严格保持偶数 2-byte Int16 对齐
         while len(pcm_buf) >= _PCM_EMIT_BYTES:
             emit_len = _PCM_EMIT_BYTES
@@ -505,6 +542,7 @@ async def stream_run_voice(
                     if len(full_stream) > sent_raw_len:
                         delta = full_stream[sent_raw_len:]
                         sent_raw_len = len(full_stream)
+                        emitted_text += delta
                         yield ("text", {"delta": delta, "full": full_stream})
                         cleaned = text_filter.feed(delta)
                         if cleaned:
@@ -515,10 +553,12 @@ async def stream_run_voice(
                         terminal_status = snap.status
                         terminal_content = (snap.content or "").strip()
                         terminal_error = snap.error
-                        if not full_stream.strip() and terminal_content:
-                            sent_raw_len = len(terminal_content)
-                            yield ("text", {"delta": terminal_content, "full": terminal_content})
-                            cleaned = text_filter.feed(terminal_content)
+                        missing = _missing_terminal_tail(emitted_text, terminal_content)
+                        if missing:
+                            emitted_text += missing
+                            sent_raw_len = len(emitted_text)
+                            yield ("text", {"delta": missing, "full": terminal_content})
+                            cleaned = text_filter.feed(missing)
                             if cleaned:
                                 pending_tts += cleaned
                         tail = text_filter.finish()
@@ -544,10 +584,12 @@ async def stream_run_voice(
                         terminal_error = run_row.get("error")
                         msg_row = store.q1("SELECT content FROM messages WHERE id=?", (run_row.get("asst_msg_id"),))
                         terminal_content = str((msg_row or {}).get("content") or "").strip()
-                        if sent_raw_len == 0 and terminal_content:
-                            sent_raw_len = len(terminal_content)
-                            yield ("text", {"delta": terminal_content, "full": terminal_content})
-                            cleaned = text_filter.feed(terminal_content)
+                        missing = _missing_terminal_tail(emitted_text, terminal_content)
+                        if missing:
+                            emitted_text += missing
+                            sent_raw_len = len(emitted_text)
+                            yield ("text", {"delta": missing, "full": terminal_content})
+                            cleaned = text_filter.feed(missing)
                             if cleaned:
                                 pending_tts += cleaned
                         tail = text_filter.finish()
@@ -557,6 +599,21 @@ async def stream_run_voice(
             _, send_err = await _flush_tts(force=run_terminal)
             if send_err:
                 yield ("error", {"message": send_err})
+
+            # 长工具运行期间（如快脑说完 spoken_ack 后慢脑执行 20s+），主动结束空闲段避免 DashScope 23s 超时
+            if (
+                not run_terminal
+                and ws_started
+                and ws is not None
+                and not ws_finished
+                and not pending_tts.strip()
+                and (time.monotonic() - last_tts_send >= 12.0)
+            ):
+                try:
+                    await ws.send(_build_finish_msg(ws_tid))
+                except Exception:
+                    pass
+                ws_finished = True
 
             if run_terminal and ws_started and ws is not None and not ws_finished:
                 try:
@@ -588,6 +645,9 @@ async def stream_run_voice(
 
             for ev in _drain_audio_events(flush_all=run_terminal):
                 yield ev
+
+            if not run_terminal and ws_started and (ws_task_done or ws_failed_err):
+                await _reset_ws_for_next_segment()
 
             if run_terminal:
                 break

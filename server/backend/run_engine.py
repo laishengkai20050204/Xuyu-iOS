@@ -8,12 +8,15 @@ import time
 import traceback
 
 from engines import AgentInput, InputFile
+from engines.voice_fast import VoiceFastEngine
 
 from .auth import REGISTRY
-from .config import _loads_json, _norm_client_device, log, strip_hidden
+from .config import VOICE_FAST_ENABLED, _loads_json, _norm_client_device, log, strip_hidden
 from .memory_extractor import schedule_extraction, schedule_title_generation
 from .pricing import enrich_stats_with_cost
 from .runtime import LOOP, agent_for, submit_coro
+
+VOICE_FAST_ENGINE = VoiceFastEngine()
 
 
 class RunEngineMixin:
@@ -39,7 +42,7 @@ class RunEngineMixin:
         profile = REGISTRY.get(self.user_id)
         tools_mode = profile.tools_mode if profile else "safe"
         user_cwd = profile.cwd if profile else self.root_dir
-        engine = agent_for(run["model"], tools_mode=tools_mode)
+        slow_engine = agent_for(run["model"], tools_mode=tools_mode)
 
         ws, inbox, outbox, scratch = self.ensure_workspace(run["conv_id"])
         att_ids = _loads_json(run.get("attachments_json"), [])
@@ -57,7 +60,7 @@ class RunEngineMixin:
                         meta=_loads_json(row.get("meta_json"), {}),
                     ))
 
-        st_row = self.q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (run["conv_id"], engine.id))
+        st_row = self.q1("SELECT state FROM agent_state WHERE conv_id=? AND agent=?", (run["conv_id"], slow_engine.id))
         prior_state = _loads_json(st_row["state"], {}) if st_row else {}
 
         ref_ids = set(_loads_json(run.get("referenced_artifacts_json"), []) or [])
@@ -223,11 +226,18 @@ class RunEngineMixin:
 
         now = time.time()
         self.x("UPDATE runs SET started_at=?, progress_text='正在启动…', rev=COALESCE(rev,1)+1 WHERE id=?", (now, run_id))
-        task_id = await engine.submit(inp)
+        use_fast = bool(run.get("voice_mode")) and VOICE_FAST_ENABLED and not input_files and not artifact_updates
+        if use_fast:
+            engine = VOICE_FAST_ENGINE
+            task_id = await VOICE_FAST_ENGINE.submit(inp, slow_engine=slow_engine)
+        else:
+            engine = slow_engine
+            task_id = await engine.submit(inp)
         with self.lock:
             self.live_runs[run_id] = {
                 "task_id": task_id,
                 "engine": engine,
+                "state_agent_id": slow_engine.id,
                 "conv_id": run["conv_id"],
                 "asst_msg_id": run["asst_msg_id"],
                 "last_rev": 0,
@@ -271,7 +281,7 @@ class RunEngineMixin:
                 meta["last_state"] = dict(snap.state_update)
                 self.db.execute(
                     "INSERT OR REPLACE INTO agent_state VALUES(?,?,?)",
-                    (meta["conv_id"], engine.id, json.dumps(st_upd, ensure_ascii=False)),
+                    (meta["conv_id"], meta.get("state_agent_id") or engine.id, json.dumps(st_upd, ensure_ascii=False)),
                 )
 
             ingested = meta["ingested_count"]

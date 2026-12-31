@@ -19,6 +19,10 @@ from .artifacts_store import ArtifactsMixin
 from .auth import REGISTRY
 from .config import (
     USERS_DIR,
+    VOICE_EFFORT,
+    VOICE_FAST_ENABLED,
+    VOICE_MODEL,
+    VOICE_SLOW_EFFORT,
     WATCH_INTERVAL,
     _loads_json,
     _norm_client_device,
@@ -548,12 +552,21 @@ class UserStore(
 
     def create_message(self, conv_id: str, body: dict):
         text = str(body.get("text") or "").strip()
-        model = str(body.get("model") or "").strip()
+        orig_model = str(body.get("model") or "").strip()
+        model = orig_model
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
         voice_mode = 1 if bool(body.get("voice_mode")) else 0
-        if voice_mode == 1 and not effort:
-            effort = "low"
+        run_model = orig_model
+        if voice_mode == 1:
+            if VOICE_FAST_ENABLED:
+                effort = VOICE_SLOW_EFFORT or "low"
+                # 保留用户选择的旗舰模型供慢脑升级调用；快脑内部使用 VOICE_FAST_MODEL
+                run_model = orig_model
+            else:
+                effort = VOICE_EFFORT or "none"
+                if VOICE_MODEL:
+                    run_model = VOICE_MODEL
         client_device = _norm_client_device(body.get("client_device"))
         ephemeral = 1 if bool(body.get("ephemeral")) else 0
         parent_conv_id = str(body.get("parent_conv_id") or "").strip()[:64] if ephemeral else ""
@@ -637,13 +650,13 @@ class UserStore(
             self.db.execute(
                 "INSERT INTO messages(id, conv_id, ord, role, content, status, model, run_id, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                (asst_id, conv_id, n + 2, "assistant", "", status, model, run_id, now),
+                (asst_id, conv_id, n + 2, "assistant", "", status, run_model, run_id, now),
             )
             self.db.execute(
                 "INSERT INTO runs(id, conv_id, asst_msg_id, model, request, status, error, created_at, finished_at, "
                 "user_text, system, attachments_json, progress_text, step_count, rev, effort, referenced_artifacts_json, client_device, is_scheduled, voice_mode) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,?,?,?,?)",
-                (run_id, conv_id, asst_id, model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device, 1 if body.get("is_scheduled") else 0, voice_mode),
+                (run_id, conv_id, asst_id, run_model, None, status, None, now, None, text, system, att_id_json, progress_init, effort, ref_art_json, client_device, 1 if body.get("is_scheduled") else 0, voice_mode),
             )
             conv = self.q1("SELECT * FROM conversations WHERE id=?", (conv_id,))
             user_m = self.q1("SELECT * FROM messages WHERE id=?", (user_id_msg,))
@@ -668,12 +681,21 @@ class UserStore(
         """从指定历史用户消息原地修改并重跑：清理该条及之后的消息/会话产物与底层引擎状态，从该节点重新出发。"""
         target_msg_id = str(body.get("message_id") or "").strip()
         text = str(body.get("text") or "").strip()
-        model = str(body.get("model") or "").strip()
+        orig_model = str(body.get("model") or "").strip()
+        model = orig_model
         system = str(body.get("system") or "").strip()
         effort = str(body.get("effort") or "").strip().lower()
         voice_mode = 1 if bool(body.get("voice_mode")) else 0
-        if voice_mode == 1 and not effort:
-            effort = "low"
+        run_model = orig_model
+        if voice_mode == 1:
+            if VOICE_FAST_ENABLED:
+                effort = VOICE_SLOW_EFFORT or "low"
+                # 保留用户选择的旗舰模型供慢脑升级调用；快脑内部使用 VOICE_FAST_MODEL
+                run_model = orig_model
+            else:
+                effort = VOICE_EFFORT or "none"
+                if VOICE_MODEL:
+                    run_model = VOICE_MODEL
         client_device = _norm_client_device(body.get("client_device"))
         if not target_msg_id:
             return 400, {"error": {"message": "缺少要编辑的消息 ID。"}}
