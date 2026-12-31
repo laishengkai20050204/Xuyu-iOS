@@ -3,9 +3,11 @@ import Foundation
 import UIKit
 
 /// 非 MainActor 的全双工音频管线：
-/// - 共享单个 AVAudioEngine + AVAudioSession(.playAndRecord, mode: .voiceChat) 启用 iOS 硬件回声消除 (AEC)；
+/// - 使用 AVAudioSession(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetoothHFP])，
+///   未接耳机/蓝牙时强制扬声器输出；
+/// - 输入与输出拆分为独立 AVAudioEngine（captureEngine / playEngine），避免 inputNode tap 干扰扬声器路由与采样率；
 /// - 输入侧：硬件麦克风 → 16 kHz Int16 单声道 PCM → 300ms 预卷缓冲 + 静音端点检测 (VAD) + 说话打断 (Barge-in) → WAV；
-/// - 输出侧：AVAudioPlayerNode 接收后端 24 kHz Int16 单声道 PCM 分块，无缝排程播放，支持毫秒级打断。
+/// - 输出侧：AVAudioPlayerNode 匹配硬件输出采样率与声道数（线性重采样并写入全部声道），支持毫秒级打断。
 private final class VoiceDuplexIO: @unchecked Sendable {
     var onUtterance: (@Sendable (Data) -> Void)?
     var onBargeIn: (@Sendable () -> Void)?
@@ -13,17 +15,19 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     var onLevel: (@Sendable (Float) -> Void)?
     var onPlaybackIdle: (@Sendable () -> Void)?
 
-    private let engine = AVAudioEngine()
+    private let captureEngine = AVAudioEngine()
+    private let playEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let queue = DispatchQueue(label: "app.xuyu.voice.duplex", qos: .userInitiated)
     private let lock = NSLock()
 
     private var converter: AVAudioConverter?
     private let captureFormat: AVAudioFormat
-    private let playbackFormat: AVAudioFormat
+    private var playbackFormat: AVAudioFormat
 
     private var isStarted = false
     private var tapInstalled = false
+    private var playerAttached = false
     private var muted = false
     private var autoVAD = true
     private var bargeInMode = false
@@ -46,10 +50,10 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
     private let speechThreshold: Float = 0.022
     private let silenceThreshold: Float = 0.014
-    private let bargeInThreshold: Float = 0.052
+    private let bargeInThreshold: Float = 0.12
     private let speechStartMs: Double = 180
     private let silenceEndMs: Double = 950
-    private let bargeStartMs: Double = 280
+    private let bargeStartMs: Double = 350
     private let maxUtteranceMs: Double = 45_000
     private let preRollMaxBytes = 16_000 * 2 * 300 / 1000 // 300ms @ 16kHz Int16 mono
 
@@ -62,8 +66,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         )!
         self.playbackFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 24_000,
-            channels: 1,
+            sampleRate: 48_000,
+            channels: 2,
             interleaved: false
         )!
     }
@@ -72,12 +76,25 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            mode: .videoChat,
+            options: [.defaultToSpeaker, .allowBluetoothHFP]
         )
         try session.setActive(true, options: [])
 
-        let inputNode = engine.inputNode
+        let hasExternalOutput = session.currentRoute.outputs.contains { port in
+            switch port.portType {
+            case .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio, .carAudio, .airPlay:
+                return true
+            default:
+                return false
+            }
+        }
+        if !hasExternalOutput {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
+
+        // 1. 独立采集引擎
+        let inputNode = captureEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw NSError(
@@ -95,21 +112,41 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             )
         }
 
+        // 2. 独立播放引擎（显式对齐硬件输出采样率与声道数，确保扬声器必出声）
+        let outFormat = playEngine.outputNode.outputFormat(forBus: 0)
+        let targetSR = outFormat.sampleRate > 0 ? outFormat.sampleRate : 48_000
+        let targetCh = outFormat.channelCount > 0 ? outFormat.channelCount : 2
+        let resolvedPlayFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetSR,
+            channels: targetCh,
+            interleaved: false
+        ) ?? playbackFormat
+
+        if !playerAttached {
+            playEngine.attach(playerNode)
+            playerAttached = true
+        }
+        playEngine.connect(playerNode, to: playEngine.mainMixerNode, format: resolvedPlayFormat)
+        playEngine.connect(playEngine.mainMixerNode, to: playEngine.outputNode, format: nil)
+        playEngine.mainMixerNode.outputVolume = 1.0
+        playerNode.volume = 1.0
+
         lock.lock()
         converter = conv
+        playbackFormat = resolvedPlayFormat
         isStarted = true
         lock.unlock()
-
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             self?.handleTapBuffer(buffer)
         }
         tapInstalled = true
 
-        engine.prepare()
-        try engine.start()
+        captureEngine.prepare()
+        playEngine.prepare()
+        try captureEngine.start()
+        try playEngine.start()
         playerNode.play()
     }
 
@@ -169,41 +206,88 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         streamFinished = false
         let started = isStarted
         lock.unlock()
-        if started && !playerNode.isPlaying {
-            playerNode.play()
+        if started {
+            if !playEngine.isRunning {
+                try? playEngine.start()
+            }
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
         }
     }
 
-    func enqueuePCM24kInt16(_ pcmData: Data) {
+    func enqueuePCM(_ pcmData: Data, sampleRate: Int = 24_000) {
         let usable = pcmData.count - (pcmData.count % 2)
         guard usable >= 2 else { return }
-        let frameCount = AVAudioFrameCount(usable / 2)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: frameCount),
-              let floatPtr = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = frameCount
-
-        var sumSq: Float = 0
-        pcmData.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            let int16Ptr = base.assumingMemoryBound(to: Int16.self)
-            for i in 0..<Int(frameCount) {
-                let s = Float(Int16(littleEndian: int16Ptr[i])) / 32768.0
-                floatPtr[i] = s
-                sumSq += s * s
-            }
-        }
-        let rms = sqrt(sumSq / Float(max(1, frameCount)))
-        onLevel?(min(1.0, rms * 4.5))
+        let srcFrames = usable / 2
+        let srcSR = Double(max(8_000, sampleRate))
 
         lock.lock()
         guard isStarted else {
             lock.unlock()
             return
         }
+        let targetFormat = playbackFormat
         let gen = playbackGen
         pendingBuffers += 1
         lock.unlock()
 
+        let dstSR = targetFormat.sampleRate
+        let dstCh = Int(targetFormat.channelCount)
+        let ratio = dstSR / srcSR
+        let dstFrames = max(1, Int((Double(srcFrames) * ratio).rounded()))
+
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(dstFrames)),
+              let channels = buffer.floatChannelData else {
+            lock.lock()
+            if playbackGen == gen { pendingBuffers = max(0, pendingBuffers - 1) }
+            lock.unlock()
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(dstFrames)
+
+        var monoSrc = [Float](repeating: 0, count: srcFrames)
+        var sumSq: Float = 0
+        pcmData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let int16Ptr = base.assumingMemoryBound(to: Int16.self)
+            for i in 0..<srcFrames {
+                let s = Float(Int16(littleEndian: int16Ptr[i])) / 32768.0
+                monoSrc[i] = s
+                sumSq += s * s
+            }
+        }
+        let rms = sqrt(sumSq / Float(max(1, srcFrames)))
+        onLevel?(min(1.0, rms * 4.5))
+
+        // 线性重采样并写入全部输出声道（兼容单声道/双声道硬件路由）
+        let ch0 = channels[0]
+        if abs(dstSR - srcSR) < 1.0 || srcFrames == 1 {
+            let count = min(srcFrames, dstFrames)
+            for i in 0..<count { ch0[i] = monoSrc[i] }
+            if count < dstFrames {
+                for i in count..<dstFrames { ch0[i] = 0 }
+            }
+        } else {
+            let step = Double(srcFrames - 1) / Double(max(1, dstFrames - 1))
+            for i in 0..<dstFrames {
+                let pos = Double(i) * step
+                let idx = Int(pos)
+                let next = min(srcFrames - 1, idx + 1)
+                let frac = Float(pos - Double(idx))
+                ch0[i] = monoSrc[idx] * (1.0 - frac) + monoSrc[next] * frac
+            }
+        }
+        if dstCh > 1 {
+            let byteCount = dstFrames * MemoryLayout<Float>.size
+            for c in 1..<dstCh {
+                memcpy(channels[c], ch0, byteCount)
+            }
+        }
+
+        if !playEngine.isRunning {
+            try? playEngine.start()
+        }
         if !playerNode.isPlaying {
             playerNode.play()
         }
@@ -245,6 +329,9 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
         if started {
             playerNode.stop()
+            if !playEngine.isRunning {
+                try? playEngine.start()
+            }
             playerNode.play()
         }
         onLevel?(0)
@@ -260,14 +347,20 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         lock.unlock()
 
         if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
+            captureEngine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        playerNode.stop()
-        if engine.isRunning {
-            engine.stop()
+        if captureEngine.isRunning {
+            captureEngine.stop()
         }
-        engine.detach(playerNode)
+        playerNode.stop()
+        if playEngine.isRunning {
+            playEngine.stop()
+        }
+        if playerAttached {
+            playEngine.detach(playerNode)
+            playerAttached = false
+        }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -680,12 +773,12 @@ final class VoiceCallManager {
                         }
                     case .text(_, let full):
                         self.assistantSubtitle = full
-                    case .audio(_, _, let pcmData):
+                    case .audio(_, let sr, let pcmData):
                         if !sawAudio {
                             sawAudio = true
                             self.phase = .speaking
                         }
-                        self.io?.enqueuePCM24kInt16(pcmData)
+                        self.io?.enqueuePCM(pcmData, sampleRate: sr)
                     case .done(_, let content, let err):
                         sawDone = true
                         if !content.isEmpty {
