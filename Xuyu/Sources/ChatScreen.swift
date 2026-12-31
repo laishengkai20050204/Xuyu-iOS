@@ -23,6 +23,7 @@ struct ChatScreen: View {
     @State private var selectingText: SelectTextPayload? = nil
     @State private var showWorkspaceFiles = false
     @State private var showVoiceCall = false
+    @State private var voiceManager = VoiceCallManager()
 
     private var messages: [ChatMessage] { store.current?.messages ?? [] }
 
@@ -151,17 +152,35 @@ struct ChatScreen: View {
                 editingMessage = nil
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                InputBar(
-                    text: $draft,
-                    quotedText: $quotedText,
-                    editingMessage: $editingMessage,
-                    focused: inputFocused,
-                    openSettings: openSettings,
-                    onOpenVoiceCall: { showVoiceCall = true }
-                )
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
-                .padding(.bottom, 8)
+                VStack(spacing: 8) {
+                    if voiceManager.isCallActive && !showVoiceCall {
+                        VoiceCallMiniBar(
+                            manager: voiceManager,
+                            onExpand: { showVoiceCall = true },
+                            onHangUp: { voiceManager.endCall() }
+                        )
+                        .padding(.horizontal, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    InputBar(
+                        text: $draft,
+                        quotedText: $quotedText,
+                        editingMessage: $editingMessage,
+                        focused: inputFocused,
+                        openSettings: openSettings,
+                        onOpenVoiceCall: {
+                            if !voiceManager.isCallActive {
+                                voiceManager.start(store: store, settings: settings)
+                            }
+                            showVoiceCall = true
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, voiceManager.isCallActive && !showVoiceCall ? 0 : 6)
+                    .padding(.bottom, 8)
+                }
+                .animation(.easeOut(duration: 0.2), value: voiceManager.isCallActive && !showVoiceCall)
                 .paperFadeFallback(.bottom)
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -321,11 +340,18 @@ struct ChatScreen: View {
                 }
             }
             .fullScreenCover(isPresented: $showVoiceCall) {
-                VoiceCallView()
-                    .environment(store)
-                    .environment(settings)
-                    .tint(Theme.accent)
-                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                VoiceCallView(
+                    manager: voiceManager,
+                    onMinimize: { showVoiceCall = false },
+                    onHangUp: {
+                        voiceManager.endCall()
+                        showVoiceCall = false
+                    }
+                )
+                .environment(store)
+                .environment(settings)
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
         }
     }

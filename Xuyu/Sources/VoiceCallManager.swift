@@ -899,6 +899,8 @@ final class VoiceCallManager {
     var muted = false
     var autoVAD = true
     var hasExternalOutput = false
+    var isCallActive = false
+    var lastTurnRunID: String? = nil
     var audioLevel: Float = 0
     var userSubtitle = ""
     var assistantSubtitle = ""
@@ -910,7 +912,10 @@ final class VoiceCallManager {
     private var activeRunID: String?
     private weak var store: ChatStore?
     private var settings: SettingsStore?
-    private var isActive = false
+    private var isActive: Bool {
+        get { isCallActive }
+        set { isCallActive = newValue }
+    }
 
     func start(store: ChatStore, settings: SettingsStore) {
         guard !isActive else { return }
@@ -921,6 +926,7 @@ final class VoiceCallManager {
         errorMessage = ""
         userSubtitle = ""
         assistantSubtitle = ""
+        lastTurnRunID = nil
         UIApplication.shared.isIdleTimerDisabled = true
 
         Task { [weak self] in
@@ -1035,6 +1041,7 @@ final class VoiceCallManager {
         cancelCurrentTurn(stopBackendRun: true)
         io?.stopAll()
         io = nil
+        lastTurnRunID = nil
         audioLevel = 0
         userSpeaking = false
         hasExternalOutput = false
@@ -1100,6 +1107,7 @@ final class VoiceCallManager {
                 let runID = try await store.sendForVoice(trimmed, config: config)
                 guard !Task.isCancelled, self.isActive else { return }
                 self.activeRunID = runID
+                self.lastTurnRunID = runID
 
                 var sawAudio = false
                 var sawDone = false
