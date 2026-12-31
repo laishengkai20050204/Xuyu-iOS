@@ -420,13 +420,7 @@ final class SpeechRecognizer: ObservableObject {
 
     private func beginRecording(token: Int, enableLivePreview: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        let btOption: AVAudioSession.CategoryOptions
-        if #available(iOS 26.0, *) {
-            btOption = .allowBluetoothHFP
-        } else {
-            btOption = .allowBluetooth
-        }
-        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, btOption])
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
         try session.setActive(true, options: .notifyOthersOnDeactivation)
 
         let url = FileManager.default.temporaryDirectory

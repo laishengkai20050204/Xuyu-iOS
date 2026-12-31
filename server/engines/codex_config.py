@@ -63,6 +63,8 @@ CODEX_TOOL_LABELS = {
     "create_schedule": "创建定时任务",
     "list_schedules": "查看定时任务",
     "delete_schedule": "删除定时任务",
+    "play_music": "播放手机音乐",
+    "control_music": "控制手机播放",
     "agent": "子代理",
     "agent.spawnagent": "创建子代理",
     "agent.wait": "等待子代理",
@@ -104,6 +106,8 @@ CODEX_PRIMARY_ARG = {
     "delete_memory": "memory_id",
     "create_schedule": "name",
     "delete_schedule": "schedule_id",
+    "play_music": "query",
+    "control_music": "action",
     "local_exec": "command",
     "local_read": "path",
     "local_write": "path",
@@ -557,6 +561,32 @@ def _build_dynamic_tool_specs(include_local_tools: bool = False) -> list[dict[st
                     "file": {"type": "string", "description": "可选：加载该技能目录内的附带资源文件相对路径"},
                 },
                 "required": ["name"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "play_music",
+            "description": "在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接（支持后台熄屏与锁屏控制）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "歌名、歌手+歌名、音乐风格关键词，或公开音频 URL"},
+                    "mode": {"type": "string", "description": "play（默认，立即播放）或 enqueue（加入队列）"},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "control_music",
+            "description": "控制用户手机/电脑上的絮语内置播放器（pause / resume / stop / next / prev / volume / seek / status）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "pause / resume / stop / next / prev / volume / seek / status"},
+                    "value": {"type": "number", "description": "可选：volume 传 0~1 或 0~100；seek 传秒数"},
+                },
+                "required": ["action"],
             },
         },
         {

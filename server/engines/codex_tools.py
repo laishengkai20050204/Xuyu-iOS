@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from backend.local_bridge import LOCAL_BRIDGE
+from backend.media_player import PHONE_MEDIA
 
 from ._common import (
     build_ask_user_card,
@@ -238,6 +239,24 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 ok, msg = delete_user_skill(inp.user_skills_dir, str(args.get("name") or ""))
                 return msg, ok
             return "action 必须是 save、delete 或 list。", False
+
+        if tool_name == "play_music":
+            ok, msg, _track = PHONE_MEDIA.play_music(
+                inp.user_id,
+                str(args.get("query") or ""),
+                mode=str(args.get("mode") or "play"),
+            )
+            return msg, ok
+
+        if tool_name == "control_music":
+            raw_val = args.get("value")
+            val = float(raw_val) if isinstance(raw_val, (int, float)) else None
+            ok, msg = PHONE_MEDIA.control_music(
+                inp.user_id,
+                str(args.get("action") or "status"),
+                value=val,
+            )
+            return msg, ok
 
         if tool_name in (
             "local_exec",

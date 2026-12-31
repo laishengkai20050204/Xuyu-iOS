@@ -30,8 +30,6 @@ struct SideChatDrawer: View {
     @State var textBeforeSpeech = ""
     @State var isHoldRecording = false
     @State var slideToCancel = false
-    @State var holdArmTask: Task<Void, Never>?
-    @State var dragStartedAt: Date?
     @State var pendingAttachments: [SidePendingAttachment] = []
     @State var photoPickerItem: PhotosPickerItem? = nil
     @State var showPhotoPicker = false
@@ -119,9 +117,6 @@ struct SideChatDrawer: View {
             clipboardJob = nil
             pendingAttachments.removeAll()
             speech.cancel()
-            holdArmTask?.cancel()
-            holdArmTask = nil
-            dragStartedAt = nil
             isHoldRecording = false
             slideToCancel = false
         }

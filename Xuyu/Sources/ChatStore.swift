@@ -39,6 +39,7 @@ final class ChatStore {
     @ObservationIgnored var artifactSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var refreshListTask: Task<Void, Never>?
     @ObservationIgnored private var lastListRefreshAt: Date = .distantPast
+    @ObservationIgnored private var conversationsETag: String? = nil
     @ObservationIgnored var refreshArtifactsTask: Task<Void, Never>?
     @ObservationIgnored var lastArtifactsRefreshAt: Date = .distantPast
     @ObservationIgnored var deletingIDs: Set<String> = []
@@ -214,7 +215,17 @@ final class ChatStore {
                 if !self.deletingIDs.isEmpty {
                     await self.flushPendingDeletes()
                 }
-                let list = try await BackendAPI.listConversations(config: config)
+                let res = try await BackendAPI.listConversationsIfModified(
+                    etag: force ? nil : self.conversationsETag,
+                    config: config
+                )
+                if let newEtag = res.etag {
+                    self.conversationsETag = newEtag
+                }
+                guard let list = res.conversations else {
+                    self.syncError = nil
+                    return
+                }
                 var merged: [Conversation] = []
                 for var s in list {
                     if self.deletingIDs.contains(s.id) { continue }

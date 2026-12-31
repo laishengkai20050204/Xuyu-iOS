@@ -25,11 +25,51 @@ struct VoicesResponse: Decodable, Sendable {
     let voices: [VoiceOption]
 }
 
+struct MediaTrackDTO: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let artist: String
+    let duration: Int
+    let cover_url: String
+    let source: String
+    let mime: String
+    let stream_path: String
+}
+
+struct MediaCommandDTO: Decodable, Sendable, Equatable {
+    let seq: Int
+    let action: String
+    let track: MediaTrackDTO?
+    let volume: Double?
+    let position: Double?
+}
+
+struct MediaCommandsResponse: Decodable, Sendable {
+    let seq: Int
+    let commands: [MediaCommandDTO]
+}
+
+struct MediaStateBody: Encodable, Sendable {
+    let playing: Bool
+    let title: String
+    let artist: String
+    let track_id: String
+    let position: Double
+    let duration: Double
+    let volume: Double
+    let device: String
+}
+
+private struct MediaStateResp: Decodable {
+    let ok: Bool?
+}
+
 enum VoiceStreamEvent: Sendable {
     case meta(sampleRate: Int, voice: String, ttsEnabled: Bool)
     case progress(label: String, stepCount: Int)
     case text(delta: String, full: String)
     case audio(seq: Int, sampleRate: Int, pcmData: Data)
+    case media([MediaCommandDTO])
     case done(status: String, content: String, error: String?)
     case error(String)
 }
@@ -37,6 +77,15 @@ enum VoiceStreamEvent: Sendable {
 extension BackendAPI {
     static func listVoices(config: APIConfig) async throws -> VoicesResponse {
         try await call("GET", "/audio/voices", config: config, as: VoicesResponse.self)
+    }
+
+    static func pollMediaCommands(after seq: Int, config: APIConfig) async throws -> MediaCommandsResponse {
+        try await call("GET", "/media/commands?after=\(max(0, seq))", config: config, as: MediaCommandsResponse.self)
+    }
+
+    static func reportMediaState(_ body: MediaStateBody, config: APIConfig) async {
+        guard config.hasAccessCode, let data = try? JSONEncoder().encode(body) else { return }
+        _ = try? await call("POST", "/media/state", config: config, body: data, as: MediaStateResp.self)
     }
 
     static func streamRunVoice(
@@ -123,6 +172,13 @@ extension BackendAPI {
                                     let usable = raw.count - (raw.count % 2)
                                     let aligned = usable == raw.count ? raw : raw.prefix(usable)
                                     continuation.yield(.audio(seq: seq, sampleRate: sr, pcmData: Data(aligned)))
+                                }
+                            case "media":
+                                if let cmdsObj = obj["commands"],
+                                   let cmdsData = try? JSONSerialization.data(withJSONObject: cmdsObj),
+                                   let cmds = try? JSONDecoder().decode([MediaCommandDTO].self, from: cmdsData),
+                                   !cmds.isEmpty {
+                                    continuation.yield(.media(cmds))
                                 }
                             case "done":
                                 let status = (obj["status"] as? String) ?? "done"

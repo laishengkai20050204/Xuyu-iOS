@@ -57,6 +57,7 @@ from backend.config import (
     safe_filename,
 )
 from backend.local_bridge import LOCAL_BRIDGE
+from backend.media_player import PHONE_MEDIA
 from backend.mcp_store import normalize_mcp_payload, probe_mcp_server
 from backend.runtime import AGENTS, LOOP, agent_for, submit_coro
 from backend.store import (
@@ -81,6 +82,7 @@ PUBLIC_ROUTES = [
     ("POST", re.compile(r"^/v2/auth/login$"), "auth_login"),
     ("POST", re.compile(r"^/v2/auth/register$"), "auth_register"),
     ("GET", re.compile(r"^/v2/mcp/oauth/callback$"), "mcp_oauth_callback"),
+    ("GET", re.compile(rf"^/v2/media/stream/{ID_RE}$"), "media_stream"),
 ]
 ROUTES = [
     ("GET", re.compile(r"^/v2/me$"), "me"),
@@ -164,6 +166,9 @@ ROUTES = [
     ("GET", re.compile(r"^/v2/audio/voices$"), "audio_voices"),
     ("POST", re.compile(r"^/v2/audio/tts$"), "audio_tts"),
     ("GET", re.compile(rf"^/v2/runs/{ID_RE}/voice-stream$"), "run_voice_stream"),
+    ("GET", re.compile(r"^/v2/media/commands$"), "media_commands"),
+    ("POST", re.compile(r"^/v2/media/state$"), "media_state"),
+    ("POST", re.compile(r"^/v2/media/control$"), "media_control"),
 ]
 
 
@@ -1104,8 +1109,98 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     left -= len(chunk)
 
+    def r_media_stream(self, track_id, query):
+        exp_raw = (query.get("exp") or [""])[0].strip()
+        sig = (query.get("sig") or [""])[0].strip()
+        if not PHONE_MEDIA.verify_stream_sig(track_id, exp_raw, sig):
+            return self._err(403, "音频签名无效或已过期。")
+        abs_path, mime = PHONE_MEDIA.get_track_file(track_id)
+        if not abs_path or not os.path.isfile(abs_path):
+            return self._err(404, "音频缓存已过期。")
+
+        total = os.path.getsize(abs_path)
+        start, end = 0, max(0, total - 1)
+        status = 200
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes=") and total > 0:
+            spec = rng[6:].split(",")[0].strip()
+            a, _, b = spec.partition("-")
+            try:
+                if a == "":
+                    start = max(0, total - int(b))
+                else:
+                    start = int(a)
+                    if b:
+                        end = min(total - 1, int(b))
+                if 0 <= start <= end < total:
+                    status = 206
+                else:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.end_headers()
+                    return
+            except ValueError:
+                start, end = 0, total - 1
+
+        length = max(0, end - start + 1) if total > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", mime or "audio/mpeg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.end_headers()
+        if length <= 0:
+            return
+        try:
+            with open(abs_path, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def r_media_commands(self, query):
+        try:
+            after = int((query.get("after") or ["0"])[0] or 0)
+        except (TypeError, ValueError):
+            after = 0
+        seq, cmds = PHONE_MEDIA.get_commands_after(self.user.id, after)
+        self._send(200, {"seq": seq, "commands": cmds})
+
+    def r_media_state(self, query):
+        body = self._body()
+        st = PHONE_MEDIA.update_client_state(self.user.id, body if isinstance(body, dict) else {})
+        self._send(200, {"ok": True, "state": st})
+
+    def r_media_control(self, query):
+        body = self._body()
+        action = str((body or {}).get("action") or "").strip().lower()
+        if action in ("play", "enqueue"):
+            q = str((body or {}).get("query") or "").strip()
+            ok, msg, track = PHONE_MEDIA.play_music(self.user.id, q, mode=action)
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg, "track": track})
+        raw_val = (body or {}).get("value")
+        val = float(raw_val) if isinstance(raw_val, (int, float)) else None
+        ok, msg = PHONE_MEDIA.control_music(self.user.id, action, value=val)
+        self._send(200 if ok else 400, {"ok": ok, "message": msg})
+
     def r_list(self, query):
-        self._send(200, {"data": self.store.list_conversations()})
+        etag = self.store.conversations_etag()
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if etag and inm == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        self._send(200, {"data": self.store.list_conversations()}, extra_headers={"ETag": etag})
 
     def r_search_conversations(self, query):
         q = (query.get("q") or [""])[0].strip()
@@ -1428,6 +1523,12 @@ if __name__ == "__main__":
         async def _graceful_loop_shutdown():
             try:
                 await asyncio.wait_for(CLOUD_BROWSER.close(), timeout=3.0)
+            except BaseException:
+                pass
+            try:
+                from backend.run_engine import VOICE_FAST_ENGINE
+                if VOICE_FAST_ENGINE is not None:
+                    await asyncio.wait_for(VOICE_FAST_ENGINE.close(), timeout=2.0)
             except BaseException:
                 pass
             me = asyncio.current_task()

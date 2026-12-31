@@ -341,6 +341,9 @@ async def stream_run_voice(
     emitted_text = ""
     last_progress_key: tuple[str, int] | None = None
 
+    from .media_player import PHONE_MEDIA
+    media_seq = PHONE_MEDIA.current_seq(store.user_id)
+
     ws = None
     ws_tid = ""
     ws_started = False
@@ -348,6 +351,7 @@ async def stream_run_voice(
     ws_failed_err: str | None = None
     ws_task_done = False
     recv_task: asyncio.Task | None = None
+    prewarm_task: asyncio.Task | None = None
     audio_q: asyncio.Queue = asyncio.Queue(maxsize=256)
     pcm_buf = bytearray()
     audio_seq = 0
@@ -476,6 +480,11 @@ async def stream_run_voice(
             return False, None
         chunk = pending_tts
         pending_tts = ""
+        if prewarm_task is not None and not prewarm_task.done():
+            try:
+                await prewarm_task
+            except BaseException:
+                pass
         if not await _ensure_ws_open():
             err = ws_failed_err
             return False, err
@@ -533,6 +542,12 @@ async def stream_run_voice(
         return events
 
     try:
+        # 并行预热 CosyVoice WebSocket 握手（TLS + run-task），消除首句合成冷启动 ~300–400ms
+        if tts_enabled:
+            init_row = store.q1("SELECT status FROM runs WHERE id=?", (run_id,))
+            if init_row and str(init_row.get("status") or "") in ("running", "queued"):
+                prewarm_task = asyncio.create_task(_ensure_ws_open())
+
         while not _is_cancelled():
             if not run_terminal:
                 snap, _ = store.sync_run(run_id)
@@ -653,6 +668,10 @@ async def stream_run_voice(
             for ev in _drain_audio_events(flush_all=run_terminal):
                 yield ev
 
+            media_seq, new_media_cmds = PHONE_MEDIA.get_commands_after(store.user_id, media_seq)
+            if new_media_cmds:
+                yield ("media", {"commands": new_media_cmds})
+
             if not run_terminal and ws_started and (ws_task_done or ws_failed_err):
                 await _reset_ws_for_next_segment()
 
@@ -662,6 +681,9 @@ async def stream_run_voice(
             await asyncio.sleep(0.05)
 
         if not _is_cancelled():
+            media_seq, tail_media_cmds = PHONE_MEDIA.get_commands_after(store.user_id, media_seq)
+            if tail_media_cmds:
+                yield ("media", {"commands": tail_media_cmds})
             yield ("done", {
                 "run_id": run_id,
                 "status": terminal_status,
@@ -669,4 +691,10 @@ async def stream_run_voice(
                 "error": terminal_error,
             })
     finally:
+        if prewarm_task is not None and not prewarm_task.done():
+            prewarm_task.cancel()
+            try:
+                await asyncio.wait_for(prewarm_task, timeout=1.0)
+            except BaseException:
+                pass
         await _close_ws()

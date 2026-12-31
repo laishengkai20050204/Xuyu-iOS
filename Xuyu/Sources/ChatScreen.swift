@@ -151,6 +151,16 @@ struct ChatScreen: View {
             .onChange(of: store.currentID) { _, _ in
                 editingMessage = nil
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if PhoneMediaPlayer.shared.currentTrack != nil {
+                    PhoneMediaMiniBar()
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: PhoneMediaPlayer.shared.currentTrack != nil)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomInputArea
             }
@@ -323,6 +333,15 @@ struct ChatScreen: View {
                 .environment(settings)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
+            }
+            .sheet(isPresented: Binding(
+                get: { PhoneMediaPlayer.shared.showSheet },
+                set: { PhoneMediaPlayer.shared.showSheet = $0 }
+            )) {
+                NowPlayingSheet()
+                    .tint(Theme.accent)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                    .presentationDetents([.medium, .large])
             }
         }
     }

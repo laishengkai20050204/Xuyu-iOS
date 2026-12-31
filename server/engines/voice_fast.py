@@ -24,13 +24,71 @@ from typing import Any
 import aiohttp
 
 from backend.config import VOICE_FAST_MODEL, VOICE_SLOW_EFFORT, log
+from backend.media_player import PHONE_MEDIA
 from backend.pricing import estimate_cost_usd
 from . import AgentEngine, AgentInput, AgentSnapshot
 from ._common import short
 
 _DELEGATE_TOOL_NAME = "delegate_to_xuyu_agent"
+_PLAY_MUSIC_TOOL_NAME = "play_music"
+_CONTROL_MUSIC_TOOL_NAME = "control_music"
 
 _FAST_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": _PLAY_MUSIC_TOOL_NAME,
+            "description": (
+                "直接在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接。"
+                "用户说“放一首歌/播放周杰伦的晴天/来点轻音乐/把这首加入队列”时直接调用此工具。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "歌曲名、歌手+歌名、音乐风格关键词，或公开音频 URL。",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["play", "enqueue"],
+                        "description": "play 立即播放（默认），enqueue 加入播放队列。",
+                    },
+                    "spoken_ack": {
+                        "type": "string",
+                        "description": "立刻说给用户听的一句简短自然口语（如“好呀，我这就给你放晴天。”）。",
+                    },
+                },
+                "required": ["query", "spoken_ack"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": _CONTROL_MUSIC_TOOL_NAME,
+            "description": "控制用户手机/电脑上的絮语内置播放器（暂停、继续、停止、上一首、下一首、调音量、查当前歌曲）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["pause", "resume", "stop", "next", "prev", "volume", "seek", "status"],
+                        "description": "播放控制动作。",
+                    },
+                    "value": {
+                        "type": "number",
+                        "description": "可选：volume 时传 0~1 或 0~100；seek 时传秒数。",
+                    },
+                    "spoken_ack": {
+                        "type": "string",
+                        "description": "立刻说给用户听的一句简短确认（如“好，已暂停。”）。",
+                    },
+                },
+                "required": ["action", "spoken_ack"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -137,6 +195,17 @@ class VoiceFastEngine(AgentEngine):
         if rec and rec.slow_engine and rec.slow_task_id:
             try:
                 rec.slow_engine.release(rec.slow_task_id)
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                if not sess.closed:
+                    await sess.close()
             except Exception:
                 pass
 
@@ -420,6 +489,71 @@ class VoiceFastEngine(AgentEngine):
                 self._mutate(rec, lambda r: (
                     setattr(r.snapshot, "status", "stopped"),
                     setattr(r.snapshot, "content", text or "（已停止）"),
+                    setattr(r.snapshot, "progress", ""),
+                    setattr(r.snapshot, "finished_at", time.time()),
+                ))
+                return
+
+            if tc and tc.get("name") in (_PLAY_MUSIC_TOOL_NAME, _CONTROL_MUSIC_TOOL_NAME):
+                tname = str(tc.get("name"))
+                args: dict[str, Any] = {}
+                try:
+                    parsed = json.loads(tc.get("arguments") or "{}")
+                    if isinstance(parsed, dict):
+                        args = parsed
+                except ValueError:
+                    pass
+                spoken_ack = str(args.get("spoken_ack") or "").strip() or (
+                    "好呀，我马上帮你找这首歌。" if tname == _PLAY_MUSIC_TOOL_NAME else "好的。"
+                )
+                self._mutate(rec, lambda r, ack=spoken_ack: (
+                    setattr(r.snapshot, "stream_text", ack),
+                    setattr(r.snapshot, "progress", "播放手机音乐" if tname == _PLAY_MUSIC_TOOL_NAME else "控制手机播放"),
+                ))
+                step_item = {
+                    "id": "voice_media",
+                    "kind": "step",
+                    "name": "播放手机音乐" if tname == _PLAY_MUSIC_TOOL_NAME else "控制手机播放",
+                    "detail": short(str(args.get("query") or args.get("action") or ""), 80),
+                    "input": "",
+                    "sub": False,
+                    "result": None,
+                    "failed": False,
+                    "running": True,
+                }
+                self._mutate(rec, lambda r, it=step_item: r.snapshot.trace.append(dict(it)))
+
+                if tname == _PLAY_MUSIC_TOOL_NAME:
+                    ok, msg, _track = await asyncio.to_thread(
+                        PHONE_MEDIA.play_music,
+                        rec.inp.user_id,
+                        str(args.get("query") or ""),
+                        mode=str(args.get("mode") or "play"),
+                    )
+                    final_text = f"{spoken_ack}" if ok else msg
+                else:
+                    raw_val = args.get("value")
+                    val = float(raw_val) if isinstance(raw_val, (int, float)) else None
+                    ok, msg = await asyncio.to_thread(
+                        PHONE_MEDIA.control_music,
+                        rec.inp.user_id,
+                        str(args.get("action") or "pause"),
+                        value=val,
+                    )
+                    final_text = msg if str(args.get("action") or "").lower() == "status" else (spoken_ack if ok else msg)
+
+                step_done = dict(step_item)
+                step_done["running"] = False
+                step_done["failed"] = not ok
+                step_done["result"] = msg
+                stats = self._fast_stats(usage, t0)
+                log(f"[voice-fast] media tool={tname} ok={ok} elapsed_ms={stats['elapsed_ms']} msg={msg!r}")
+                self._mutate(rec, lambda r, ft=final_text, sd=step_done: (
+                    setattr(r.snapshot, "trace", [sd]),
+                    setattr(r.snapshot, "stream_text", ft),
+                    setattr(r.snapshot, "status", "done"),
+                    setattr(r.snapshot, "content", ft),
+                    setattr(r.snapshot, "stats", stats),
                     setattr(r.snapshot, "progress", ""),
                     setattr(r.snapshot, "finished_at", time.time()),
                 ))

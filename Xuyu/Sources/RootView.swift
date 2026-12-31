@@ -235,6 +235,7 @@ struct RootView: View {
         }
         .onChange(of: settings.isSignedIn) { _, signedIn in
             if !signedIn {
+                PhoneMediaPlayer.shared.setSyncActive(false, config: nil)
                 leftRefreshTask?.cancel()
                 leftRefreshTask = nil
                 panel = .none
@@ -250,8 +251,15 @@ struct RootView: View {
             guard !Demo.isOn, settings.isSignedIn else { return }
             if phase == .active {
                 store.setActive(true)
+                PhoneMediaPlayer.shared.setSyncActive(true, config: settings.config)
             } else if phase == .background {
                 store.setActive(false)
+                PhoneMediaPlayer.shared.setSyncActive(false, config: settings.config)
+            }
+        }
+        .onAppear {
+            if !Demo.isOn && settings.isSignedIn {
+                PhoneMediaPlayer.shared.setSyncActive(true, config: settings.config)
             }
         }
         .onOpenURL { url in

@@ -947,7 +947,12 @@ final class VoiceCallManager {
         case error(String)
     }
 
-    var phase: Phase = .connecting
+    var phase: Phase = .connecting {
+        didSet {
+            let speakingNow = (phase == .speaking)
+            PhoneMediaPlayer.shared.setVoiceAISpeaking(speakingNow)
+        }
+    }
     var userSpeaking = false
     var muted = false
     var autoVAD = true
@@ -981,6 +986,7 @@ final class VoiceCallManager {
         assistantSubtitle = ""
         lastTurnRunID = nil
         UIApplication.shared.isIdleTimerDisabled = true
+        PhoneMediaPlayer.shared.setVoiceCallActive(true)
 
         Task { [weak self] in
             guard let self else { return }
@@ -1082,6 +1088,7 @@ final class VoiceCallManager {
         guard isActive else { return }
         isActive = false
         UIApplication.shared.isIdleTimerDisabled = false
+        PhoneMediaPlayer.shared.setVoiceCallActive(false)
         cancelCurrentTurn(stopBackendRun: true)
         io?.stopAll()
         io = nil
@@ -1182,6 +1189,8 @@ final class VoiceCallManager {
                             self.phase = .speaking
                         }
                         self.io?.enqueuePCM(pcmData, sampleRate: sr)
+                    case .media(let cmds):
+                        PhoneMediaPlayer.shared.applyCommands(cmds, baseURL: config.baseURL)
                     case .done(_, let content, let err):
                         sawDone = true
                         self.activeRunID = nil

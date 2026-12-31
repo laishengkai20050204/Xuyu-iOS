@@ -867,6 +867,26 @@ class UserStore(
             "run_id": run_id,
         }
 
+    def conversations_etag(self) -> str:
+        """基于会话列表元数据与运行状态生成轻量 ETag，避免前台 13s 轮询反复回传全量 JSON。"""
+        rows = self.q(
+            """SELECT c.id, c.title, c.updated_at, COALESCE(c.pinned, 0) AS pinned,
+                      COALESCE(c.project_id, '') AS project_id,
+                      COALESCE(c.execution_mode, 'cloud') AS execution_mode,
+                      (SELECT COUNT(*) FROM runs r WHERE r.conv_id=c.id AND r.status IN ('running','queued')) AS running
+               FROM conversations c
+               WHERE COALESCE(c.ephemeral, 0) = 0
+               ORDER BY COALESCE(c.pinned, 0) DESC, updated_at DESC
+               LIMIT 500"""
+        )
+        parts = [
+            f"{r['id']}|{r['title']}|{r['updated_at']}|{r['pinned']}|{r['project_id']}|{r['execution_mode']}|{int(bool(r['running']))}"
+            for r in rows
+        ]
+        import hashlib
+        digest = hashlib.sha1("\n".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:20]
+        return f'"cv-{len(rows)}-{digest}"'
+
     def list_conversations(self):
         rows = self.q(
             """SELECT c.*,

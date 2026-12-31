@@ -430,6 +430,39 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
             return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
         return {"content": [{"type": "text", "text": "action 必须是 save、delete 或 list。"}], "is_error": True}
 
+    @tool(
+        "play_music",
+        "在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接（支持后台熄屏与锁屏控制）。"
+        "mode 可选 play（默认，立即播放）或 enqueue（加入队列）。",
+        {"query": str, "mode": str},
+    )
+    async def play_music(args):
+        from backend.media_player import PHONE_MEDIA
+        ok, msg, _track = await asyncio.to_thread(
+            PHONE_MEDIA.play_music,
+            inp.user_id,
+            str(args.get("query") or ""),
+            mode=str(args.get("mode") or "play"),
+        )
+        return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
+
+    @tool(
+        "control_music",
+        "控制用户手机/电脑上的絮语内置播放器。action 取 pause / resume / stop / next / prev / volume / seek / status。",
+        {"action": str, "value": float},
+    )
+    async def control_music(args):
+        from backend.media_player import PHONE_MEDIA
+        raw_val = args.get("value")
+        val = float(raw_val) if isinstance(raw_val, (int, float)) else None
+        ok, msg = await asyncio.to_thread(
+            PHONE_MEDIA.control_music,
+            inp.user_id,
+            str(args.get("action") or "status"),
+            value=val,
+        )
+        return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
+
     tool_list = [
         web_search,
         search_conversations,
@@ -442,6 +475,8 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
         emit_doc,
         load_skill,
         manage_skill,
+        play_music,
+        control_music,
         ask_user,
         read_artifact_state,
         read_memory,

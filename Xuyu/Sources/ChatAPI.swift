@@ -338,6 +338,31 @@ enum BackendAPI {
         try await call("GET", "/conversations", config: config, as: ListDTO.self).data.map { Conversation($0) }
     }
 
+    static func listConversationsIfModified(
+        etag: String?,
+        config: APIConfig
+    ) async throws -> (conversations: [Conversation]?, etag: String?) {
+        var req = try request("GET", "/conversations", config: config)
+        req.timeoutInterval = 20
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag, !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await ChatAPI.session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        if http.statusCode == 304 {
+            return (nil, http.value(forHTTPHeaderField: "ETag") ?? etag)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.http(http.statusCode, String(decoding: data, as: UTF8.self))
+        }
+        let nextEtag = http.value(forHTTPHeaderField: "ETag")
+        guard let dto = try? JSONDecoder().decode(ListDTO.self, from: data) else {
+            throw APIError.badResponse
+        }
+        return (dto.data.map { Conversation($0) }, nextEtag)
+    }
+
     static func conversation(_ id: String, config: APIConfig) async throws -> Conversation {
         let d = try await call("GET", "/conversations/\(id)", config: config, as: DetailDTO.self)
         var c = Conversation(d.conversation)

@@ -144,43 +144,26 @@ extension SideChatDrawer {
                     .padding(.bottom, 4)
                     .overlay {
                         if (!inputFocused.wrappedValue && !speech.isActive) || isHoldRecording {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .gesture(sideInputHoldGesture)
-                                .accessibilityLabel("临时对话框（轻点打字，长按说话）")
+                            HoldToTalkOverlay(
+                                onTap: {
+                                    guard !speech.isActive else { return }
+                                    inputFocused.wrappedValue = true
+                                },
+                                onHoldBegan: {
+                                    beginSideHoldRecording()
+                                },
+                                onSlideCancelChanged: { shouldCancel in
+                                    updateSideHoldSlideCancel(shouldCancel)
+                                },
+                                onHoldEnded: { cancelled in
+                                    endSideHoldRecording(cancelled: cancelled)
+                                }
+                            )
+                            .accessibilityLabel("临时对话框（轻点打字，长按说话）")
                         }
                     }
 
-                    if isHoldRecording {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(Theme.destructive)
-                                .frame(width: 6.5, height: 6.5)
-                                .shimmer(true)
-                                .padding(.leading, 12)
-                            HStack(alignment: .center, spacing: 2) {
-                                ForEach(Array(speech.levels.suffix(18).enumerated()), id: \.offset) { _, lvl in
-                                    Capsule()
-                                        .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
-                                        .frame(width: 2.5, height: max(4, lvl * 20))
-                                }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
-                            .animation(.easeOut(duration: 0.08), value: speech.levels)
-                            Text(String(format: "%d:%02d", speech.elapsedSeconds / 60, speech.elapsedSeconds % 60))
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
-                            Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4.5)
-                                .background(slideToCancel ? Theme.destructive : Theme.surfaceSubtle, in: Capsule())
-                                .padding(.trailing, 9)
-                        }
-                        .frame(height: 36)
-                        .padding(.bottom, 6)
-                    } else {
+                    ZStack {
                         HStack(alignment: .center, spacing: 6) {
                             Menu {
                                 Button {
@@ -265,6 +248,39 @@ extension SideChatDrawer {
                         }
                         .frame(height: 36)
                         .padding(.bottom, 6)
+                        .opacity(isHoldRecording ? 0 : 1)
+                        .allowsHitTesting(!isHoldRecording)
+
+                        if isHoldRecording {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Theme.destructive)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .shimmer(true)
+                                    .padding(.leading, 12)
+                                HStack(alignment: .center, spacing: 2) {
+                                    ForEach(Array(speech.levels.suffix(18).enumerated()), id: \.offset) { _, lvl in
+                                        Capsule()
+                                            .fill(slideToCancel ? Theme.destructive.opacity(0.65) : Theme.ink.opacity(0.35 + Double(lvl) * 0.65))
+                                            .frame(width: 2.5, height: max(4, lvl * 20))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
+                                .animation(.easeOut(duration: 0.08), value: speech.levels)
+                                Text(String(format: "%d:%02d", speech.elapsedSeconds / 60, speech.elapsedSeconds % 60))
+                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
+                                Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4.5)
+                                    .background(slideToCancel ? Theme.destructive : Theme.surfaceSubtle, in: Capsule())
+                                    .padding(.trailing, 9)
+                            }
+                            .frame(height: 36)
+                            .padding(.bottom, 6)
+                        }
                     }
                 }
             }
@@ -280,73 +296,65 @@ extension SideChatDrawer {
     }
 
     private var sideMicButton: some View {
-        Button {
-            guard !speech.isActive else { return }
-            Haptics.tap()
-            inputFocused.wrappedValue = false
-            textBeforeSpeech = draftBinding.wrappedValue
-            speech.start(config: settings.config, hint: textBeforeSpeech)
-        } label: {
-            Image(systemName: "mic")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Theme.ink)
-                .frame(width: 32, height: 32)
-                .contentShape(Circle())
-        }
-        .buttonStyle(PressableStyle(scale: 0.92))
-        .accessibilityLabel("轻点开始免提语音输入")
-    }
-
-    private var sideInputHoldGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                if dragStartedAt == nil {
-                    dragStartedAt = Date()
-                    slideToCancel = false
-                    holdArmTask?.cancel()
-                    holdArmTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 220_000_000)
-                        guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
-                        isHoldRecording = true
+        Image(systemName: "mic")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(Theme.ink)
+            .frame(width: 32, height: 32)
+            .contentShape(Circle())
+            .overlay {
+                HoldToTalkOverlay(
+                    onTap: {
+                        guard !speech.isActive else { return }
                         Haptics.tap()
+                        inputFocused.wrappedValue = false
                         textBeforeSpeech = draftBinding.wrappedValue
                         speech.start(config: settings.config, hint: textBeforeSpeech)
+                    },
+                    onHoldBegan: {
+                        inputFocused.wrappedValue = false
+                        beginSideHoldRecording()
+                    },
+                    onSlideCancelChanged: { shouldCancel in
+                        updateSideHoldSlideCancel(shouldCancel)
+                    },
+                    onHoldEnded: { cancelled in
+                        endSideHoldRecording(cancelled: cancelled)
                     }
-                }
-                if !isHoldRecording {
-                    if abs(value.translation.width) > 18 || abs(value.translation.height) > 18 {
-                        holdArmTask?.cancel()
-                        holdArmTask = nil
-                    }
-                } else {
-                    let shouldCancel = value.translation.height < -48
-                    if shouldCancel != slideToCancel {
-                        slideToCancel = shouldCancel
-                        Haptics.selection()
-                    }
-                }
+                )
             }
-            .onEnded { value in
-                let wasHold = isHoldRecording
-                let shouldCancel = slideToCancel
-                holdArmTask?.cancel()
-                holdArmTask = nil
-                dragStartedAt = nil
-                isHoldRecording = false
-                slideToCancel = false
-                if wasHold {
-                    if shouldCancel {
-                        Haptics.soft()
-                        speech.cancel()
-                        draftBinding.wrappedValue = textBeforeSpeech
-                    } else {
-                        Haptics.tap()
-                        speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
-                    }
-                } else if !speech.isActive && abs(value.translation.width) < 16 && abs(value.translation.height) < 16 {
-                    inputFocused.wrappedValue = true
-                }
-            }
+            .accessibilityLabel("轻点免提语音，按住说话")
+    }
+
+    private func beginSideHoldRecording() {
+        guard !speech.isActive && !isHoldRecording else { return }
+        slideToCancel = false
+        isHoldRecording = true
+        Haptics.tap()
+        textBeforeSpeech = draftBinding.wrappedValue
+        speech.start(config: settings.config, hint: textBeforeSpeech)
+    }
+
+    private func updateSideHoldSlideCancel(_ shouldCancel: Bool) {
+        guard isHoldRecording else { return }
+        if shouldCancel != slideToCancel {
+            slideToCancel = shouldCancel
+            Haptics.selection()
+        }
+    }
+
+    private func endSideHoldRecording(cancelled: Bool) {
+        guard isHoldRecording else { return }
+        let shouldCancel = cancelled || slideToCancel
+        isHoldRecording = false
+        slideToCancel = false
+        if shouldCancel {
+            Haptics.soft()
+            speech.cancel()
+            draftBinding.wrappedValue = textBeforeSpeech
+        } else {
+            Haptics.tap()
+            speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
+        }
     }
 
     static func composeSpeechText(base: String, incoming: String) -> String {
