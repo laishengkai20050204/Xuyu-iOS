@@ -30,6 +30,7 @@ from .config import (
 # 均已在 cosyvoice-v3-flash 上实测通过（TTFA 193–284ms）
 COSYVOICE_VOICES: list[dict[str, str]] = [
     {"id": "longxiaoxia_v3", "name": "晓夏", "description": "温润亲切 · 女声"},
+    {"id": "longanwen_v3", "name": "安温", "description": "自然对话 · 女声"},
     {"id": "longxiaochun_v3", "name": "晓淳", "description": "知性柔和 · 女声"},
     {"id": "longyue_v3", "name": "龙悦", "description": "轻快自然 · 女声"},
     {"id": "longwan_v3", "name": "龙婉", "description": "温柔舒缓 · 女声"},
@@ -226,7 +227,7 @@ def _build_run_task_msg(task_id: str, *, voice: str, fmt: str, sample_rate: int,
                 "voice": voice,
                 "format": fmt,
                 "sample_rate": sample_rate,
-                "volume": 50,
+                "volume": 70,
                 "rate": rate,
                 "pitch": 1.0,
             },
@@ -463,8 +464,14 @@ async def stream_run_voice(
                 pending_tts = ""
             return False, None
         now = time.monotonic()
+        stripped_len = len(pending_tts.strip())
         has_punct = any(ch in _FLUSH_PUNCT for ch in pending_tts)
-        should_send = force or len(pending_tts) >= 4 or has_punct or (now - last_tts_send >= 0.12)
+        should_send = (
+            force
+            or (has_punct and stripped_len >= 4)
+            or stripped_len >= 22
+            or (stripped_len >= 6 and (now - last_tts_send >= 0.38))
+        )
         if not should_send:
             return False, None
         chunk = pending_tts

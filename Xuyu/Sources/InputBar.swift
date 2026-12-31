@@ -41,8 +41,6 @@ struct InputBar: View {
     @State private var textBeforeSpeech = ""
     @State private var isHoldRecording = false
     @State private var slideToCancel = false
-    @State private var holdArmTask: Task<Void, Never>?
-    @State private var dragStartedAt: Date?
     @State private var uploads: [PendingUpload] = []
     @State private var pastedTexts: [PastedTextSnippet] = []
     @State private var previewingSnippet: PastedTextSnippet? = nil
@@ -131,10 +129,22 @@ struct InputBar: View {
             .padding(.bottom, 6)
             .overlay {
                 if (!focused.wrappedValue && !speech.isActive) || isHoldRecording {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .gesture(inputBoxHoldGesture)
-                        .accessibilityLabel("输入框（轻点打字，长按说话）")
+                    HoldToTalkOverlay(
+                        onTap: {
+                            guard !speech.isActive else { return }
+                            focused.wrappedValue = true
+                        },
+                        onHoldBegan: {
+                            beginHoldRecording()
+                        },
+                        onSlideCancelChanged: { shouldCancel in
+                            updateHoldSlideCancel(shouldCancel)
+                        },
+                        onHoldEnded: { cancelled in
+                            endHoldRecording(cancelled: cancelled)
+                        }
+                    )
+                    .accessibilityLabel("输入框（轻点打字，长按说话）")
                 }
             }
 
@@ -144,14 +154,20 @@ struct InputBar: View {
                     recordingToolbar
                 } else if speech.isTranscribing {
                     transcribingToolbar
-                } else if isHoldRecording {
-                    holdRecordingToolbar
                 } else {
-                    HStack(spacing: 8) {
-                        plusMenuButton
-                        modelEffortCapsule
-                        Spacer(minLength: 4)
-                        rightActionButton
+                    ZStack {
+                        HStack(spacing: 8) {
+                            plusMenuButton
+                            modelEffortCapsule
+                            Spacer(minLength: 4)
+                            rightActionButton
+                        }
+                        .opacity(isHoldRecording ? 0 : 1)
+                        .allowsHitTesting(!isHoldRecording)
+
+                        if isHoldRecording {
+                            holdRecordingToolbar
+                        }
                     }
                 }
             }
@@ -398,21 +414,33 @@ struct InputBar: View {
             .accessibilityLabel("停止")
         } else {
             HStack(spacing: 2) {
-                Button {
-                    guard !speech.isActive else { return }
-                    Haptics.tap()
-                    dismissKeyboard()
-                    textBeforeSpeech = text
-                    speech.start(config: settings.config, hint: text)
-                } label: {
-                    Image(systemName: "mic")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressableStyle(scale: 0.92))
-                .accessibilityLabel("轻点开始免提语音输入")
+                Image(systemName: "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+                    .overlay {
+                        HoldToTalkOverlay(
+                            onTap: {
+                                guard !speech.isActive else { return }
+                                Haptics.tap()
+                                dismissKeyboard()
+                                textBeforeSpeech = text
+                                speech.start(config: settings.config, hint: text)
+                            },
+                            onHoldBegan: {
+                                dismissKeyboard()
+                                beginHoldRecording()
+                            },
+                            onSlideCancelChanged: { shouldCancel in
+                                updateHoldSlideCancel(shouldCancel)
+                            },
+                            onHoldEnded: { cancelled in
+                                endHoldRecording(cancelled: cancelled)
+                            }
+                        )
+                    }
+                    .accessibilityLabel("轻点免提语音，按住说话")
 
                 if let onOpenVoiceCall {
                     Button {
@@ -447,57 +475,36 @@ struct InputBar: View {
         return "给絮语发消息，长按说话…"
     }
 
-    private var inputBoxHoldGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                if dragStartedAt == nil {
-                    dragStartedAt = Date()
-                    slideToCancel = false
-                    holdArmTask?.cancel()
-                    holdArmTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 220_000_000)
-                        guard !Task.isCancelled, dragStartedAt != nil, !speech.isActive else { return }
-                        isHoldRecording = true
-                        Haptics.tap()
-                        textBeforeSpeech = text
-                        speech.start(config: settings.config, hint: textBeforeSpeech)
-                    }
-                }
-                if !isHoldRecording {
-                    if abs(value.translation.width) > 18 || abs(value.translation.height) > 18 {
-                        holdArmTask?.cancel()
-                        holdArmTask = nil
-                    }
-                } else {
-                    let shouldCancel = value.translation.height < -48
-                    if shouldCancel != slideToCancel {
-                        slideToCancel = shouldCancel
-                        Haptics.selection()
-                    }
-                }
-            }
-            .onEnded { value in
-                let wasHold = isHoldRecording
-                let shouldCancel = slideToCancel
-                holdArmTask?.cancel()
-                holdArmTask = nil
-                dragStartedAt = nil
-                isHoldRecording = false
-                slideToCancel = false
+    private func beginHoldRecording() {
+        guard !speech.isActive && !isHoldRecording else { return }
+        slideToCancel = false
+        isHoldRecording = true
+        Haptics.tap()
+        textBeforeSpeech = text
+        speech.start(config: settings.config, hint: textBeforeSpeech)
+    }
 
-                if wasHold {
-                    if shouldCancel {
-                        Haptics.soft()
-                        speech.cancel()
-                        text = textBeforeSpeech
-                    } else {
-                        Haptics.tap()
-                        speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
-                    }
-                } else if !speech.isActive && abs(value.translation.width) < 16 && abs(value.translation.height) < 16 {
-                    focused.wrappedValue = true
-                }
-            }
+    private func updateHoldSlideCancel(_ shouldCancel: Bool) {
+        guard isHoldRecording else { return }
+        if shouldCancel != slideToCancel {
+            slideToCancel = shouldCancel
+            Haptics.selection()
+        }
+    }
+
+    private func endHoldRecording(cancelled: Bool) {
+        guard isHoldRecording else { return }
+        let shouldCancel = cancelled || slideToCancel
+        isHoldRecording = false
+        slideToCancel = false
+        if shouldCancel {
+            Haptics.soft()
+            speech.cancel()
+            text = textBeforeSpeech
+        } else {
+            Haptics.tap()
+            speech.finishAndTranscribe(config: settings.config, hint: textBeforeSpeech)
+        }
     }
 
     private static func composeSpeechText(base: String, incoming: String) -> String {
@@ -1017,5 +1024,102 @@ private final class UploadThrottle: @unchecked Sendable {
             return true
         }
         return false
+    }
+}
+
+/// 原生 UIKit 长按说话/轻点识别层：避开 SwiftUI DragGesture 与 UITextView 手势竞争，
+/// 140ms 即可稳定触发按住说话，并支持上滑 44pt 取消。
+private struct HoldToTalkOverlay: UIViewRepresentable {
+    var onTap: () -> Void
+    var onHoldBegan: () -> Void
+    var onSlideCancelChanged: (Bool) -> Void
+    var onHoldEnded: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = 0.14
+        longPress.allowableMovement = 32
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+
+        context.coordinator.longPress = longPress
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: HoldToTalkOverlay
+        weak var longPress: UILongPressGestureRecognizer?
+        private var startY: CGFloat = 0
+        private var lastCancel = false
+
+        init(parent: HoldToTalkOverlay) {
+            self.parent = parent
+        }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended else { return }
+            if let lp = longPress, lp.state == .began || lp.state == .changed {
+                return
+            }
+            parent.onTap()
+        }
+
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            guard let view = gr.view else { return }
+            let y = gr.location(in: view).y
+            switch gr.state {
+            case .began:
+                startY = y
+                lastCancel = false
+                parent.onHoldBegan()
+            case .changed:
+                let shouldCancel = (y - startY) < -44
+                if shouldCancel != lastCancel {
+                    lastCancel = shouldCancel
+                    parent.onSlideCancelChanged(shouldCancel)
+                }
+            case .ended:
+                let shouldCancel = (y - startY) < -44 || lastCancel
+                lastCancel = false
+                parent.onHoldEnded(shouldCancel)
+            case .cancelled, .failed:
+                lastCancel = false
+                parent.onHoldEnded(true)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
     }
 }

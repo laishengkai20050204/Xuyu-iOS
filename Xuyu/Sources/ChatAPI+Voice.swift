@@ -7,6 +7,7 @@ struct VoiceOption: Identifiable, Codable, Sendable, Equatable {
 
     static let defaults: [VoiceOption] = [
         VoiceOption(id: "longxiaoxia_v3", name: "晓夏", description: "温润亲切 · 女声"),
+        VoiceOption(id: "longanwen_v3", name: "安温", description: "自然对话 · 女声"),
         VoiceOption(id: "longxiaochun_v3", name: "晓淳", description: "知性柔和 · 女声"),
         VoiceOption(id: "longyue_v3", name: "龙悦", description: "轻快自然 · 女声"),
         VoiceOption(id: "longwan_v3", name: "龙婉", description: "温柔舒缓 · 女声"),

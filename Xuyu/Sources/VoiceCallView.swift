@@ -27,7 +27,7 @@ struct VoiceCallView: View {
         case .thinking(let label):
             return label.isEmpty ? "正在思考…" : label
         case .speaking:
-            return manager.hasExternalOutput ? "絮语正在说话 · 开口或轻点打断" : "絮语正在说话 · 轻点打断"
+            return "絮语正在说话 · 随时开口或轻点打断"
         case .error:
             return "麦克风不可用"
         }

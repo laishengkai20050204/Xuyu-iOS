@@ -230,8 +230,8 @@ final class SpeechRecognizer: ObservableObject {
 
     static let barCount = 28
     private static let maxDurationSeconds = 120
-    private static let minDurationSeconds: TimeInterval = 0.35
-    private static let silencePeakDB: Float = -54.0
+    private static let minDurationSeconds: TimeInterval = 0.18
+    private static let silencePeakDB: Float = -60.0
 
     @Published private(set) var state: State = .idle
     @Published private(set) var liveTranscript = ""
@@ -256,9 +256,11 @@ final class SpeechRecognizer: ObservableObject {
     private var lastAudioData: Data?
     private var lastConfig: APIConfig?
     private var lastHint: String = ""
+    private var isStarting = false
+    private var pendingFinish: (config: APIConfig, hint: String)?
 
     func start(config: APIConfig? = nil, hint: String = "") {
-        guard state == .idle else { return }
+        guard state == .idle && !isStarting else { return }
         sessionToken &+= 1
         let token = sessionToken
 
@@ -268,24 +270,57 @@ final class SpeechRecognizer: ObservableObject {
         liveTranscript = ""
         lastAudioData = nil
         canRetryLastAudio = false
+        pendingFinish = nil
         levels = Array(repeating: 0.08, count: Self.barCount)
         elapsedSeconds = 0
 
+        // 快速同步路径：已授麦克风权限且语音权限非未决定时，零延迟立刻启动录音
+        let micPermission = AVAudioApplication.shared.recordPermission
+        let speechStatus = SFSpeechRecognizer.authorizationStatus()
+        if micPermission == .granted && speechStatus != .notDetermined {
+            do {
+                try beginRecording(token: token, enableLivePreview: speechStatus == .authorized)
+            } catch {
+                cleanupCapture(removeFile: true)
+                state = .idle
+                errorMessage = "无法启动录音：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        isStarting = true
         Task { @MainActor [weak self] in
             guard let self, self.sessionToken == token, self.state == .idle else { return }
             let granted = await Self.requestMicPermission()
-            guard self.sessionToken == token, self.state == .idle else { return }
+            guard self.sessionToken == token, self.state == .idle else {
+                if self.sessionToken == token { self.isStarting = false }
+                return
+            }
             guard granted else {
+                self.isStarting = false
+                self.pendingFinish = nil
                 self.errorMessage = "请在 设置 → 絮语 中开启「麦克风」权限。"
                 return
             }
 
             let speechAllowed = await Self.requestSpeechPermissionIfNeeded()
-            guard self.sessionToken == token, self.state == .idle else { return }
+            guard self.sessionToken == token, self.state == .idle else {
+                if self.sessionToken == token { self.isStarting = false }
+                return
+            }
 
             do {
                 try self.beginRecording(token: token, enableLivePreview: speechAllowed)
+                self.isStarting = false
+                if let pf = self.pendingFinish {
+                    self.pendingFinish = nil
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard self.sessionToken == token, self.state == .recording else { return }
+                    self.finishAndTranscribe(config: pf.config, hint: pf.hint)
+                }
             } catch {
+                self.isStarting = false
+                self.pendingFinish = nil
                 self.cleanupCapture(removeFile: true)
                 self.state = .idle
                 self.errorMessage = "无法启动录音：\(error.localizedDescription)"
@@ -295,6 +330,10 @@ final class SpeechRecognizer: ObservableObject {
 
     func finishAndTranscribe(config: APIConfig, hint: String = "") {
         guard state == .recording else {
+            if isStarting {
+                pendingFinish = (config, hint)
+                return
+            }
             cancel()
             return
         }
@@ -355,6 +394,8 @@ final class SpeechRecognizer: ObservableObject {
 
     func cancel() {
         sessionToken &+= 1
+        isStarting = false
+        pendingFinish = nil
         meterTask?.cancel()
         meterTask = nil
         transcribeTask?.cancel()
