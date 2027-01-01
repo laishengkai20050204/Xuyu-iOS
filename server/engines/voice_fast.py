@@ -424,11 +424,14 @@ class VoiceFastEngine(AgentEngine):
                     r.snapshot.artifacts = list(s.artifacts)
                     r.snapshot.cards = [dict(c) for c in s.cards]
                     if len(s.stream_text) > slow_stream_pos:
+                        was_first_slow = (slow_stream_pos == 0)
                         delta = s.stream_text[slow_stream_pos:]
                         slow_stream_pos = len(s.stream_text)
-                        if r.snapshot.stream_text and not r.snapshot.stream_text.endswith("\n") and not delta.startswith("\n"):
+                        if was_first_slow and r.snapshot.stream_text and not r.snapshot.stream_text.endswith("\n") and not delta.startswith("\n"):
                             r.snapshot.stream_text += "\n"
                         r.snapshot.stream_text += delta
+                    elif len(s.stream_text) < slow_stream_pos:
+                        slow_stream_pos = len(s.stream_text)
 
                 self._mutate(rec, _sync_from_slow)
 

@@ -200,6 +200,10 @@ def _missing_terminal_tail(emitted: str, final_text: str) -> str:
         return final_text[len(emitted):]
     if final_text in emitted:
         return ""
+    norm_emitted = "".join(emitted.split())
+    norm_final = "".join(final_text.split())
+    if norm_final and norm_final in norm_emitted:
+        return ""
     if "\n" in emitted:
         first_sub = emitted.split("\n", 1)[1]
         if first_sub and final_text.startswith(first_sub):
