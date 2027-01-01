@@ -323,7 +323,7 @@ final class SpeechRecognizer: ObservableObject {
                     let sec = self.recordingStartedAt.map { Int(Date().timeIntervalSince($0)) } ?? 0
                     self.elapsedSeconds = sec
                     if sec >= Self.maxDurationSeconds, let cfg = self.lastConfig {
-                        self.finish(config: cfg, hint: self.lastHint)
+                        self.finishAndTranscribe(config: cfg, hint: self.lastHint)
                         break
                     }
                 }
@@ -331,7 +331,7 @@ final class SpeechRecognizer: ObservableObject {
 
             if let pending = pendingFinish {
                 pendingFinish = nil
-                finish(config: pending.config, hint: pending.hint)
+                finishAndTranscribe(config: pending.config, hint: pending.hint)
             }
         } catch {
             ws.disconnect()
@@ -341,7 +341,7 @@ final class SpeechRecognizer: ObservableObject {
         }
     }
 
-    func finish(config: APIConfig, hint: String = "") {
+    func finishAndTranscribe(config: APIConfig, hint: String = "") {
         if isStarting {
             pendingFinish = (config, hint)
             return

@@ -227,6 +227,14 @@ final class VoiceWSClient: @unchecked Sendable {
         task.send(.string(text)) { _ in }
     }
 
+    private func markClosedIfOpen() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isClosed { return false }
+        isClosed = true
+        return true
+    }
+
     private func receiveLoop(task: URLSessionWebSocketTask) async {
         do {
             while !Task.isCancelled {
@@ -241,11 +249,7 @@ final class VoiceWSClient: @unchecked Sendable {
                 }
             }
         } catch {
-            lock.lock()
-            let alreadyClosed = isClosed
-            isClosed = true
-            lock.unlock()
-            if !alreadyClosed {
+            if markClosedIfOpen() {
                 onEvent?(.closed(error.localizedDescription))
             }
         }
