@@ -225,16 +225,7 @@ struct InputBar: View {
         }
         .alert("语音识别提示", isPresented: Binding(get: { speech.errorMessage != nil },
                                                 set: { if !$0 { speech.errorMessage = nil } })) {
-            if speech.canRetryLastAudio {
-                Button("重试转写") {
-                    speech.retryLastTranscription(config: settings.config, hint: text)
-                }
-                Button("取消", role: .cancel) {
-                    speech.cancel()
-                }
-            } else {
-                Button("好", role: .cancel) {}
-            }
+            Button("好", role: .cancel) {}
         } message: {
             Text(speech.errorMessage ?? "")
         }

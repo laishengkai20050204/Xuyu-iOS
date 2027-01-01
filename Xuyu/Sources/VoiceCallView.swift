@@ -22,8 +22,6 @@ struct VoiceCallView: View {
         case .listening:
             if manager.userSpeaking { return "正在聆听你说的话…" }
             return manager.autoVAD ? "全双工聆听中 · 随时开口" : "聆听中 · 点中间发送"
-        case .transcribing:
-            return "正在识别语音…"
         case .thinking(let label):
             return label.isEmpty ? "正在思考 · 可随时补充" : "\(label) · 可随时补充"
         case .speaking:
@@ -440,7 +438,7 @@ struct VoiceCallView: View {
 
     @ViewBuilder
     private var bottomControls: some View {
-        let disabledCenter = (manager.phase == .connecting || manager.phase == .transcribing)
+        let disabledCenter = (manager.phase == .connecting)
         HStack(spacing: 26) {
             Button {
                 manager.toggleMute()
@@ -513,8 +511,6 @@ struct VoiceCallMiniBar: View {
             return "正在连接…"
         case .listening:
             return manager.userSpeaking ? "正在聆听你说的话…" : "语音通话中 · 聆听中"
-        case .transcribing:
-            return "正在识别…"
         case .thinking(let label):
             return label.isEmpty ? "正在思考…" : label
         case .speaking:
@@ -532,7 +528,7 @@ struct VoiceCallMiniBar: View {
     }
 
     private var disabledCenter: Bool {
-        manager.phase == .connecting || manager.phase == .transcribing
+        manager.phase == .connecting
     }
 
     var body: some View {

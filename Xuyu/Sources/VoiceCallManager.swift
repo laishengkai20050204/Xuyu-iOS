@@ -16,10 +16,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     // 仅在 audioControlQueue 上读写，确保旧实例异步收尾不会误关新实例的 AVAudioSession
     private static var activeSessionCounter: UInt64 = 0
 
-    var onUtterance: (@Sendable (Data) -> Void)?
     var onPCMFrame: (@Sendable (Data) -> Void)?
-    var onBargeIn: (@Sendable () -> Void)?
-    var onSpeechState: (@Sendable (Bool) -> Void)?
     var onLevel: (@Sendable (Float) -> Void)?
     var onPlaybackIdle: (@Sendable () -> Void)?
     var onRouteChange: (@Sendable (Bool) -> Void)?
@@ -53,34 +50,12 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private var scheduledEndUptime: TimeInterval = 0
     private var idleWatchdog: DispatchWorkItem?
 
-    // VAD state (ONLY touched on `vadQueue`)
+    // Capture state (ONLY touched on `vadQueue`)
     private var muted = false
-    private var autoVAD = true
-    private var bargeInMode = false
-    private var capturingEnabled = true
-    private var musicPlaying = false
-    private var streamAllPCM = false
     private var pcmOutBuf = Data()
-    private var inSpeech = false
-    private var speechAccumMs: Double = 0
-    private var silenceAccumMs: Double = 0
-    private var utteranceMs: Double = 0
-    private var bargeAccumMs: Double = 0
-    private var cooldownRemainingMs: Double = 0
-    private var noiseFloor: Float = 0.008
-    private var peakUtteranceRMS: Float = 0
-    private var preRoll: [Data] = []
-    private var preRollBytes = 0
-    private var utterancePCM = Data()
 
     private let targetCaptureSR: Double = 16_000
-    private let speechStartMs: Double = 200
-    private let silenceEndMs: Double = 850
-    private let maxUtteranceMs: Double = 30_000
-    private let cooldownMs: Double = 450
-    private let aecGraceSeconds: TimeInterval = 0.45
     private let levelEmitInterval: TimeInterval = 0.05
-    private let preRollMaxBytes = 16_000 * 2 * 300 / 1000 // 300ms @ 16kHz Int16 mono
 
     private var isPlayerAttachedAndReady: Bool {
         playerAttached && playerNode.engine === engine && engine.isRunning
@@ -206,78 +181,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             guard let self else { return }
             self.muted = value
             if value {
-                self.resetUtteranceOnQueue()
+                self.pcmOutBuf.removeAll(keepingCapacity: false)
                 self.emitLevel(0, force: true)
-            }
-        }
-    }
-
-    func setAutoVAD(_ value: Bool) {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.autoVAD = value
-            if !value { self.silenceAccumMs = 0 }
-        }
-    }
-
-    func setCapturing(_ value: Bool) {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.capturingEnabled = value
-            if !value { self.resetUtteranceOnQueue() }
-        }
-    }
-
-    func setBargeInMode(_ value: Bool) {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.bargeInMode = value
-            self.bargeAccumMs = 0
-            if value { self.resetUtteranceOnQueue() }
-        }
-    }
-
-    func setMusicPlaying(_ value: Bool) {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.musicPlaying = value
-        }
-    }
-
-    func setFullDuplexStreaming(_ value: Bool) {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.streamAllPCM = value
-            self.pcmOutBuf.removeAll(keepingCapacity: false)
-        }
-    }
-
-    func resumeListeningWithCooldown() {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            self.bargeInMode = false
-            self.bargeAccumMs = 0
-            self.capturingEnabled = true
-            self.cooldownRemainingMs = self.cooldownMs
-            self.resetUtteranceOnQueue()
-            self.preRoll.removeAll(keepingCapacity: false)
-            self.preRollBytes = 0
-        }
-        Self.audioControlQueue.async { [weak self] in
-            self?.ensureEngineRunningOnAudioQueue()
-        }
-    }
-
-    func forceCommit() {
-        vadQueue.async { [weak self] in
-            guard let self else { return }
-            if self.inSpeech && !self.utterancePCM.isEmpty {
-                self.commitUtteranceOnQueue()
-            } else if self.preRollBytes > 0 && !self.muted && self.capturingEnabled {
-                var merged = Data()
-                for chunk in self.preRoll { merged.append(chunk) }
-                self.utterancePCM = merged
-                self.commitUtteranceOnQueue()
             }
         }
     }
@@ -960,192 +865,16 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
     private func processOnQueue(pcm chunk: Data, rms: Float, blockMs: Double) {
         if muted { return }
-
         // 全双工 WebSocket 模式：100% 永不停麦，持续按 40ms (1280B) 帧推流至服务器 Silero VAD + 流式 ASR
-        if streamAllPCM {
-            let normalizedLevel = min(1.0, max(0, (rms - 0.004) * 10.0))
-            emitLevel(normalizedLevel, force: false)
-            pcmOutBuf.append(chunk)
-            let frameBytes = 1280
-            while pcmOutBuf.count >= frameBytes {
-                let frame = pcmOutBuf.prefix(frameBytes)
-                onPCMFrame?(Data(frame))
-                pcmOutBuf.removeFirst(frameBytes)
-            }
-            return
-        }
-
-        if bargeInMode {
-            lock.lock()
-            let hasExt = hasExternalOutput
-            let aec = aecEnabled
-            let pbStart = playbackStartUptime
-            lock.unlock()
-
-            let now = ProcessInfo.processInfo.systemUptime
-            // 播放刚起音的 450ms 内让硬件 AEC 完成回声收敛，避免自激误打断
-            if pbStart > 0 && (now - pbStart) < aecGraceSeconds {
-                pushPreRollOnQueue(chunk)
-                bargeAccumMs = 0
-                return
-            }
-
-            let threshold: Float
-            let requiredMs: Double
-            if hasExt {
-                threshold = max(0.032, noiseFloor * 2.6 + 0.012)
-                requiredMs = 220
-            } else if aec {
-                threshold = max(0.052, noiseFloor * 3.0 + 0.018)
-                requiredMs = 260
-            } else {
-                threshold = 0.11
-                requiredMs = 320
-            }
-
-            pushPreRollOnQueue(chunk)
-            if rms >= threshold {
-                bargeAccumMs += blockMs
-                if bargeAccumMs >= requiredMs {
-                    bargeAccumMs = 0
-                    bargeInMode = false
-                    capturingEnabled = true
-                    inSpeech = true
-                    peakUtteranceRMS = max(rms, threshold)
-                    utterancePCM = Data()
-                    for c in preRoll { utterancePCM.append(c) }
-                    utteranceMs = Double(utterancePCM.count / 2) / 16.0
-                    silenceAccumMs = 0
-                    onBargeIn?()
-                    onSpeechState?(true)
-                }
-            } else {
-                bargeAccumMs = max(0, bargeAccumMs - blockMs * 0.5)
-            }
-            return
-        }
-
-        if !capturingEnabled { return }
-
-        // 播放结束后冷却 300ms：丢弃扬声器余音并重新估计环境底噪
-        if cooldownRemainingMs > 0 {
-            cooldownRemainingMs = max(0, cooldownRemainingMs - blockMs)
-            if rms < 0.06 {
-                let alpha: Float = rms < noiseFloor ? 0.20 : 0.05
-                noiseFloor = min(0.055, max(0.002, noiseFloor * (1 - alpha) + rms * alpha))
-            }
-            emitLevel(0, force: true)
-            return
-        }
-
-        lock.lock()
-        let hasExt = hasExternalOutput
-        lock.unlock()
-        let speechStartThreshold: Float = (musicPlaying && !hasExt)
-            ? max(0.036, min(0.11, noiseFloor * 2.8 + 0.016))
-            : max(0.015, min(0.085, noiseFloor * 2.4 + 0.008))
-        let silenceFloorThreshold = max(0.009, min(0.065, noiseFloor * 1.45 + 0.004))
-        let normalizedLevel = min(1.0, max(0, (rms - noiseFloor * 0.8) * 10.0))
+        let normalizedLevel = min(1.0, max(0, (rms - 0.004) * 10.0))
         emitLevel(normalizedLevel, force: false)
-
-        if !inSpeech {
-            if rms < speechStartThreshold {
-                let alpha: Float = rms < noiseFloor ? 0.14 : 0.03
-                noiseFloor = min(0.055, max(0.002, noiseFloor * (1 - alpha) + rms * alpha))
-            }
-            pushPreRollOnQueue(chunk)
-            guard autoVAD else { return }
-            if rms >= speechStartThreshold {
-                speechAccumMs += blockMs
-                if speechAccumMs >= speechStartMs {
-                    inSpeech = true
-                    speechAccumMs = 0
-                    silenceAccumMs = 0
-                    peakUtteranceRMS = max(rms, speechStartThreshold)
-                    utterancePCM = Data()
-                    for c in preRoll { utterancePCM.append(c) }
-                    utteranceMs = Double(utterancePCM.count / 2) / 16.0
-                    onSpeechState?(true)
-                }
-            } else {
-                speechAccumMs = max(0, speechAccumMs - blockMs * 0.5)
-            }
-            return
+        pcmOutBuf.append(chunk)
+        let frameBytes = 1280
+        while pcmOutBuf.count >= frameBytes {
+            let frame = pcmOutBuf.prefix(frameBytes)
+            onPCMFrame?(Data(frame))
+            pcmOutBuf.removeFirst(frameBytes)
         }
-
-        utterancePCM.append(chunk)
-        utteranceMs += blockMs
-        peakUtteranceRMS = max(peakUtteranceRMS * 0.995, rms)
-        if utteranceMs >= maxUtteranceMs {
-            commitUtteranceOnQueue()
-            return
-        }
-        guard autoVAD else { return }
-
-        let dynamicSilenceThreshold = max(silenceFloorThreshold, min(0.055, peakUtteranceRMS * 0.30))
-        if rms < dynamicSilenceThreshold {
-            silenceAccumMs += blockMs
-            if silenceAccumMs >= silenceEndMs {
-                commitUtteranceOnQueue()
-            }
-        } else {
-            silenceAccumMs = 0
-        }
-    }
-
-    private func pushPreRollOnQueue(_ chunk: Data) {
-        preRoll.append(chunk)
-        preRollBytes += chunk.count
-        while preRollBytes > preRollMaxBytes && preRoll.count > 1 {
-            preRollBytes -= preRoll.removeFirst().count
-        }
-    }
-
-    private func resetUtteranceOnQueue() {
-        inSpeech = false
-        speechAccumMs = 0
-        silenceAccumMs = 0
-        utteranceMs = 0
-        peakUtteranceRMS = 0
-        utterancePCM.removeAll(keepingCapacity: false)
-        onSpeechState?(false)
-    }
-
-    private func commitUtteranceOnQueue() {
-        let pcm = utterancePCM
-        resetUtteranceOnQueue()
-        preRoll.removeAll(keepingCapacity: false)
-        preRollBytes = 0
-        // 过滤极短杂音 (< 400ms @ 16kHz Int16 mono = 12800 bytes)
-        guard pcm.count >= 12_800 else { return }
-        let wav = Self.wrapWAV(pcm: pcm, sampleRate: 16_000)
-        onUtterance?(wav)
-    }
-
-    private static func wrapWAV(pcm: Data, sampleRate: UInt32) -> Data {
-        var data = Data(capacity: 44 + pcm.count)
-        let dataSize = UInt32(pcm.count)
-        let fileSize = UInt32(36 + pcm.count)
-        let byteRate = sampleRate * 2
-        func appendLE<T: FixedWidthInteger>(_ v: T) {
-            var le = v.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-        data.append(contentsOf: "RIFF".utf8)
-        appendLE(fileSize)
-        data.append(contentsOf: "WAVE".utf8)
-        data.append(contentsOf: "fmt ".utf8)
-        appendLE(UInt32(16))
-        appendLE(UInt16(1))       // PCM
-        appendLE(UInt16(1))       // Mono
-        appendLE(sampleRate)
-        appendLE(byteRate)
-        appendLE(UInt16(2))       // BlockAlign
-        appendLE(UInt16(16))      // BitsPerSample
-        data.append(contentsOf: "data".utf8)
-        appendLE(dataSize)
-        data.append(pcm)
-        return data
     }
 }
 
@@ -1155,7 +884,6 @@ final class VoiceCallManager {
     enum Phase: Equatable {
         case connecting
         case listening
-        case transcribing
         case thinking(String)
         case speaking
         case error(String)
@@ -1183,7 +911,6 @@ final class VoiceCallManager {
     private var wsClient: VoiceWSClient?
     private var activeTurnID: Int = 0
     private var playbackTurnID: Int = 0
-    private var streamTask: Task<Void, Never>?
     private var activeRunID: String?
     private weak var store: ChatStore?
     private var settings: SettingsStore?
@@ -1237,7 +964,6 @@ final class VoiceCallManager {
             }
 
             let duplex = VoiceDuplexIO()
-            duplex.setFullDuplexStreaming(true)
             duplex.onPCMFrame = { [weak ws] pcm in
                 ws?.sendPCM(pcm)
             }
@@ -1289,9 +1015,7 @@ final class VoiceCallManager {
                     ws.disconnect()
                     return
                 }
-                duplex.setMusicPlaying(PhoneMediaPlayer.shared.isPlaying)
                 PhoneMediaPlayer.shared.onPlayingStateChanged = { [weak self] playing in
-                    self?.io?.setMusicPlaying(playing)
                     self?.wsClient?.sendConfig(musicPlaying: playing)
                 }
                 self.hasExternalOutput = hasExt
@@ -1322,7 +1046,6 @@ final class VoiceCallManager {
 
     func toggleAutoVAD() {
         autoVAD.toggle()
-        io?.setAutoVAD(autoVAD)
         wsClient?.sendConfig(autoVAD: autoVAD)
         Haptics.selection()
     }
@@ -1349,8 +1072,6 @@ final class VoiceCallManager {
         let keepMusic = PhoneMediaPlayer.shared.isPlaying
         wsClient?.disconnect()
         wsClient = nil
-        streamTask?.cancel()
-        streamTask = nil
         io?.stopAll(keepAudioSessionActive: keepMusic)
         io = nil
         PhoneMediaPlayer.shared.setVoiceCallActive(false)

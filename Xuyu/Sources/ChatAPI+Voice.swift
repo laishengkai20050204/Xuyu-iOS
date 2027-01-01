@@ -64,14 +64,20 @@ private struct MediaStateResp: Decodable {
     let ok: Bool?
 }
 
-enum VoiceStreamEvent: Sendable {
-    case meta(sampleRate: Int, voice: String, ttsEnabled: Bool)
-    case progress(label: String, stepCount: Int)
-    case text(delta: String, full: String)
-    case audio(seq: Int, sampleRate: Int, pcmData: Data)
+enum VoiceWSEvent: Sendable {
+    case ready(convID: String, ttsEnabled: Bool, streamingASR: Bool, vadEnabled: Bool)
+    case vad(speaking: Bool)
+    case userPartial(text: String)
+    case dictateFinal(text: String)
+    case userFinal(turnID: Int, convID: String, runID: String, text: String, merged: Bool)
+    case bargeIn(turnID: Int)
+    case progress(turnID: Int, label: String, stepCount: Int)
+    case assistantText(turnID: Int, delta: String, full: String)
+    case audio(turnID: Int, sampleRate: Int, pcmData: Data)
     case media([MediaCommandDTO])
-    case done(status: String, content: String, error: String?)
+    case assistantDone(turnID: Int, runID: String, convID: String, status: String, content: String, error: String?)
     case error(String)
+    case closed(String?)
 }
 
 extension BackendAPI {
@@ -87,142 +93,9 @@ extension BackendAPI {
         guard config.hasAccessCode, let data = try? JSONEncoder().encode(body) else { return }
         _ = try? await call("POST", "/media/state", config: config, body: data, as: MediaStateResp.self)
     }
-
-    static func streamRunVoice(
-        runID: String,
-        voice: String,
-        rate: Double = 1.0,
-        config: APIConfig
-    ) -> AsyncThrowingStream<VoiceStreamEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    guard config.hasAccessCode else { throw APIError.notConfigured }
-                    guard var comps = URLComponents(url: try url("/runs/\(runID)/voice-stream", config: config), resolvingAgainstBaseURL: false) else {
-                        throw APIError.notConfigured
-                    }
-                    var items: [URLQueryItem] = [
-                        URLQueryItem(name: "rate", value: String(format: "%.2f", rate))
-                    ]
-                    let cleanVoice = voice.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cleanVoice.isEmpty {
-                        items.append(URLQueryItem(name: "voice", value: cleanVoice))
-                    }
-                    comps.queryItems = items
-                    guard let streamURL = comps.url else { throw APIError.notConfigured }
-
-                    var req = URLRequest(url: streamURL)
-                    req.httpMethod = "GET"
-                    req.timeoutInterval = 300
-                    req.cachePolicy = .reloadIgnoringLocalCacheData
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    req.setValue(
-                        "Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
-                        forHTTPHeaderField: "Authorization"
-                    )
-
-                    let (bytes, response) = try await ChatAPI.session.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw APIError.badResponse
-                    }
-                    guard (200..<300).contains(http.statusCode) else {
-                        var errBytes = Data()
-                        for try await b in bytes {
-                            errBytes.append(b)
-                            if errBytes.count >= 4096 { break }
-                        }
-                        throw APIError.http(http.statusCode, String(decoding: errBytes, as: UTF8.self))
-                    }
-
-                    var currentEvent = ""
-                    for try await rawLine in bytes.lines {
-                        if Task.isCancelled { break }
-                        let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-                        if line.isEmpty || line.hasPrefix(":") { continue }
-                        if line.hasPrefix("event:") {
-                            currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-                        } else if line.hasPrefix("data:") {
-                            let dataStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                            let evName = currentEvent
-                            currentEvent = ""
-                            guard let data = dataStr.data(using: .utf8),
-                                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                                continue
-                            }
-                            switch evName {
-                            case "meta":
-                                let sr = (obj["sample_rate"] as? Int) ?? 24000
-                                let v = (obj["voice"] as? String) ?? ""
-                                let enabled = (obj["tts_enabled"] as? Bool) ?? true
-                                continuation.yield(.meta(sampleRate: sr, voice: v, ttsEnabled: enabled))
-                            case "progress":
-                                let label = (obj["label"] as? String) ?? ""
-                                let count = (obj["step_count"] as? Int) ?? 0
-                                continuation.yield(.progress(label: label, stepCount: count))
-                            case "text":
-                                let delta = (obj["delta"] as? String) ?? ""
-                                let full = (obj["full"] as? String) ?? ""
-                                continuation.yield(.text(delta: delta, full: full))
-                            case "audio":
-                                let seq = (obj["seq"] as? Int) ?? 0
-                                let sr = (obj["sample_rate"] as? Int) ?? 24000
-                                if let b64 = obj["b64"] as? String,
-                                   let raw = Data(base64Encoded: b64),
-                                   raw.count >= 2 {
-                                    let usable = raw.count - (raw.count % 2)
-                                    let aligned = usable == raw.count ? raw : raw.prefix(usable)
-                                    continuation.yield(.audio(seq: seq, sampleRate: sr, pcmData: Data(aligned)))
-                                }
-                            case "media":
-                                if let cmdsObj = obj["commands"],
-                                   let cmdsData = try? JSONSerialization.data(withJSONObject: cmdsObj),
-                                   let cmds = try? JSONDecoder().decode([MediaCommandDTO].self, from: cmdsData),
-                                   !cmds.isEmpty {
-                                    continuation.yield(.media(cmds))
-                                }
-                            case "done":
-                                let status = (obj["status"] as? String) ?? "done"
-                                let content = (obj["content"] as? String) ?? ""
-                                let err = obj["error"] as? String
-                                continuation.yield(.done(status: status, content: content, error: err))
-                            case "error":
-                                let msg = (obj["message"] as? String) ?? "语音流异常"
-                                continuation.yield(.error(msg))
-                            default:
-                                break
-                            }
-                        }
-                    }
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
-        }
-    }
 }
 
-enum VoiceWSEvent: Sendable {
-    case ready(convID: String, ttsEnabled: Bool, streamingASR: Bool, vadEnabled: Bool)
-    case vad(speaking: Bool)
-    case userPartial(text: String)
-    case userFinal(turnID: Int, convID: String, runID: String, text: String, merged: Bool)
-    case bargeIn(turnID: Int)
-    case progress(turnID: Int, label: String, stepCount: Int)
-    case assistantText(turnID: Int, delta: String, full: String)
-    case audio(turnID: Int, sampleRate: Int, pcmData: Data)
-    case media([MediaCommandDTO])
-    case assistantDone(turnID: Int, runID: String, convID: String, status: String, content: String, error: String?)
-    case error(String)
-    case closed(String?)
-}
-
-/// 全双工实时语音 WebSocket 客户端（单长连双向流：16kHz PCM 上行 + 二进制 PCM/JSON 事件下行）。
+/// 全双工实时语音 WebSocket 客户端（统一承载实时通话 mode="call" 与输入框听写 mode="dictate"）。
 final class VoiceWSClient: @unchecked Sendable {
     var onEvent: (@Sendable (VoiceWSEvent) -> Void)?
 
@@ -282,6 +155,7 @@ final class VoiceWSClient: @unchecked Sendable {
     }
 
     func sendConfig(
+        mode: String? = nil,
         convID: String? = nil,
         model: String? = nil,
         voice: String? = nil,
@@ -291,6 +165,7 @@ final class VoiceWSClient: @unchecked Sendable {
         clientDevice: String? = nil
     ) {
         var obj: [String: Any] = ["type": "config"]
+        if let mode, !mode.isEmpty { obj["mode"] = mode }
         if let convID { obj["conv_id"] = convID }
         if let model, !model.isEmpty { obj["model"] = model }
         if let voice, !voice.isEmpty { obj["voice"] = voice }
@@ -311,6 +186,10 @@ final class VoiceWSClient: @unchecked Sendable {
 
     func sendInterrupt() {
         sendJSON(["type": "interrupt"])
+    }
+
+    func sendCancel() {
+        sendJSON(["type": "cancel"])
     }
 
     func sendPlaybackDone(turnID: Int) {
@@ -412,6 +291,8 @@ final class VoiceWSClient: @unchecked Sendable {
             onEvent?(.vad(speaking: (obj["speaking"] as? Bool) ?? false))
         case "user_partial":
             onEvent?(.userPartial(text: (obj["text"] as? String) ?? ""))
+        case "dictate_final":
+            onEvent?(.dictateFinal(text: (obj["text"] as? String) ?? ""))
         case "user_final":
             onEvent?(.userFinal(
                 turnID: (obj["turn_id"] as? Int) ?? 0,

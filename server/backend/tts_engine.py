@@ -258,59 +258,6 @@ def _build_finish_msg(task_id: str) -> str:
     }, ensure_ascii=False)
 
 
-async def synthesize_once(
-    text: str,
-    *,
-    voice: str = "",
-    rate: float = 1.0,
-    fmt: str = "mp3",
-    sample_rate: int = 24000,
-) -> bytes:
-    if not DASHSCOPE_API_KEY:
-        raise RuntimeError("后端未配置阿里云百炼 DASHSCOPE_API_KEY。")
-    cleaned = clean_spoken_text(text)[:_MAX_TTS_TEXT]
-    if not cleaned:
-        raise ValueError("待合成的文本为空。")
-    voice_id = resolve_voice(voice)
-    out_fmt = fmt.lower().strip() if fmt else "mp3"
-    if out_fmt not in ("mp3", "pcm", "wav"):
-        out_fmt = "mp3"
-    sr = 24000 if int(sample_rate or 24000) not in (8000, 16000, 22050, 24000, 48000) else int(sample_rate or 24000)
-    spd = _clamp_rate(rate)
-    tid = uuid.uuid4().hex
-    headers = {"Authorization": f"Bearer {DASHSCOPE_API_KEY}"}
-
-    audio = bytearray()
-    async with websockets.connect(
-        DASHSCOPE_WS_URL,
-        additional_headers=headers,
-        open_timeout=8,
-        close_timeout=3,
-        max_size=8 * 1024 * 1024,
-    ) as ws:
-        await ws.send(_build_run_task_msg(tid, voice=voice_id, fmt=out_fmt, sample_rate=sr, rate=spd))
-        while True:
-            msg = await asyncio.wait_for(ws.recv(), timeout=20)
-            if isinstance(msg, bytes):
-                audio.extend(msg)
-                continue
-            ev = json.loads(msg)
-            hdr = ev.get("header") or {}
-            event = hdr.get("event")
-            if event == "task-started":
-                await ws.send(_build_continue_msg(tid, cleaned))
-                await ws.send(_build_finish_msg(tid))
-            elif event == "task-finished":
-                break
-            elif event == "task-failed":
-                code = hdr.get("error_code") or "ERR"
-                emsg = hdr.get("error_message") or "语音合成失败"
-                raise RuntimeError(f"CosyVoice 合成失败（{code}）：{emsg}")
-    if not audio:
-        raise RuntimeError("CosyVoice 未返回音频数据。")
-    return bytes(audio)
-
-
 async def stream_run_voice(
     store,
     run_id: str,

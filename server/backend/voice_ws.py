@@ -197,6 +197,7 @@ class VoiceWSSession:
         self._closed = False
 
         # Dynamic config (updated via JSON `config` message)
+        self.mode: str = "call"  # "call" | "dictate"
         self.conv_id: str = ""
         self.model: str = ""
         self.voice: str = TTS_DEFAULT_VOICE
@@ -300,6 +301,11 @@ class VoiceWSSession:
         if mtype == "ping":
             await self.send_json({"type": "pong", "ts": obj.get("ts")})
         elif mtype == "config":
+            if "mode" in obj:
+                req_mode = str(obj.get("mode") or "").strip().lower()
+                if req_mode in ("call", "dictate") and req_mode != self.mode:
+                    self._reset_capture_state(clear_merge=True)
+                    self.mode = req_mode
             if "conv_id" in obj:
                 cid = str(obj.get("conv_id") or "").strip()
                 if cid:
@@ -330,11 +336,23 @@ class VoiceWSSession:
                 self._reset_capture_state(clear_merge=False)
             self.muted = new_muted
         elif mtype == "commit":
-            if self.in_speech and self.utterance_pcm:
+            if self.mode == "dictate":
+                await self._commit_dictation()
+            elif self.in_speech and self.utterance_pcm:
                 await self._commit_utterance(forced=True)
             elif self.pre_roll and not self.muted:
                 self.utterance_pcm.extend(self.pre_roll)
                 await self._commit_utterance(forced=True)
+        elif mtype == "cancel":
+            if self.mode == "dictate":
+                self._reset_capture_state(clear_merge=True)
+            else:
+                old_tid = self.active_turn_id
+                await self._cancel_active_turn(stop_backend=True, abort_db=False)
+                self.ai_speaking = False
+                self.ai_emitted_audio = False
+                self._reset_capture_state(clear_merge=True)
+                await self.send_json({"type": "barge_in", "turn_id": old_tid})
         elif mtype == "interrupt":
             old_tid = self.active_turn_id
             await self._cancel_active_turn(stop_backend=True, abort_db=False)
@@ -417,11 +435,44 @@ class VoiceWSSession:
         usable = len(data) - (len(data) % 2)
         if usable <= 0:
             return
+        if self.mode == "dictate":
+            chunk = data[:usable]
+            max_dictate_bytes = _SAMPLE_RATE * 120 * _BYTES_PER_SAMPLE  # 120s cap
+            if len(self.utterance_pcm) < max_dictate_bytes:
+                room = max_dictate_bytes - len(self.utterance_pcm)
+                slice_bytes = chunk[:room]
+                self.utterance_pcm.extend(slice_bytes)
+                samples = _pcm_to_float32(slice_bytes)
+                if samples.size > 0:
+                    new_partial = self._feed_online_decode(samples, flush_decode=False)
+                    if new_partial and new_partial != self.last_partial:
+                        self.last_partial = new_partial
+                        await self.send_json({"type": "user_partial", "text": new_partial})
+            return
         self.vad_pcm_buf.extend(data[:usable])
         while len(self.vad_pcm_buf) >= _VAD_WINDOW_BYTES:
             chunk_bytes = bytes(self.vad_pcm_buf[:_VAD_WINDOW_BYTES])
             del self.vad_pcm_buf[:_VAD_WINDOW_BYTES]
             await self._process_window(chunk_bytes)
+
+    async def _commit_dictation(self) -> None:
+        pcm_bytes = bytes(self.utterance_pcm)
+        stream_text = self._feed_online_decode(np.zeros(0, dtype=np.float32), flush_decode=True)
+        self._reset_capture_state(clear_merge=True)
+        if len(pcm_bytes) < int(_SAMPLE_RATE * 0.15) * _BYTES_PER_SAMPLE:
+            await self.send_json({"type": "dictate_final", "text": stream_text.strip()})
+            return
+        wav_bytes = _wrap_wav(pcm_bytes, _SAMPLE_RATE)
+        refined = ""
+        try:
+            refined, _ = await asyncio.to_thread(call_local_sense_voice, wav_bytes)
+        except Exception as e:
+            log(f"[voice-ws] dictate SenseVoice fallback: {type(e).__name__}: {e}")
+            refined = stream_text.strip()
+        if not refined and stream_text.strip():
+            # 听写场景：若用户确实说了话但被短暂过滤，保留流式稿由用户决定
+            refined = stream_text.strip()
+        await self.send_json({"type": "dictate_final", "text": refined.strip()})
 
     async def _process_window(self, chunk_bytes: bytes) -> None:
         samples = _pcm_to_float32(chunk_bytes)
