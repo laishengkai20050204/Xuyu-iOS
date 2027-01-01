@@ -1498,6 +1498,11 @@ if __name__ == "__main__":
     log(f"智能体引擎 v2.7（会话/账号工件解耦 + 多账号隔离）：{'、'.join(a.id for a in AGENTS)} | 已注册账号：{len(users)} 个")
     threading.Thread(target=LOOP.run_forever, daemon=True, name="agents").start()
     submit_coro(watch_active_runs())
+    try:
+        from backend.voice_ws import start_voice_ws_server
+        submit_coro(start_voice_ws_server(get_store))
+    except Exception as e:
+        log(f"[voice-ws] 启动失败：{type(e).__name__}: {e}")
     for u in users:
         st = get_store(u.id)
         st.maintenance()
@@ -1523,6 +1528,11 @@ if __name__ == "__main__":
         async def _graceful_loop_shutdown():
             try:
                 await asyncio.wait_for(CLOUD_BROWSER.close(), timeout=3.0)
+            except BaseException:
+                pass
+            try:
+                from backend.voice_ws import stop_voice_ws_server
+                await asyncio.wait_for(stop_voice_ws_server(), timeout=3.0)
             except BaseException:
                 pass
             try:

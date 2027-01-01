@@ -24,6 +24,7 @@ VOICE_FAST_MODEL = (os.getenv("XUYU_VOICE_FAST_MODEL") or "gpt-6-luna").strip()
 VOICE_SLOW_EFFORT = (os.getenv("XUYU_VOICE_SLOW_EFFORT") or "low").strip().lower()
 
 LISTEN = ("127.0.0.1", int(os.getenv("XUYU_PORT", "8095")))
+VOICE_WS_LISTEN = ("127.0.0.1", int(os.getenv("XUYU_VOICE_WS_PORT", "8096")))
 DATA_ROOT = os.getenv("XUYU_DATA_DIR") or os.path.dirname(os.getenv("XUYU_DB", "/var/lib/xuyu/xuyu.db"))
 USERS_FILE = os.getenv("XUYU_USERS_FILE", os.path.join(DATA_ROOT, "users.json"))
 USERS_DIR = os.path.join(DATA_ROOT, "users")

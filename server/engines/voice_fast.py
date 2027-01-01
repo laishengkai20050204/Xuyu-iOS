@@ -509,10 +509,6 @@ class VoiceFastEngine(AgentEngine):
                 spoken_ack = str(args.get("spoken_ack") or "").strip() or (
                     "好呀，我马上帮你找这首歌。" if tname == _PLAY_MUSIC_TOOL_NAME else "好的。"
                 )
-                self._mutate(rec, lambda r, ack=spoken_ack: (
-                    setattr(r.snapshot, "stream_text", ack),
-                    setattr(r.snapshot, "progress", "播放手机音乐" if tname == _PLAY_MUSIC_TOOL_NAME else "控制手机播放"),
-                ))
                 step_item = {
                     "id": "voice_media",
                     "kind": "step",
@@ -524,7 +520,13 @@ class VoiceFastEngine(AgentEngine):
                     "failed": False,
                     "running": True,
                 }
-                self._mutate(rec, lambda r, it=step_item: r.snapshot.trace.append(dict(it)))
+                def _start_media(r: _FastTaskState, ack=spoken_ack, it=step_item):
+                    # 绝不覆写已流式输出的 stream_text，避免 TTS 把同一句念两遍
+                    if not (r.snapshot.stream_text or "").strip():
+                        r.snapshot.stream_text = ack
+                    r.snapshot.trace.append(dict(it))
+                    r.snapshot.progress = "播放手机音乐" if tname == _PLAY_MUSIC_TOOL_NAME else "控制手机播放"
+                self._mutate(rec, _start_media)
 
                 if tname == _PLAY_MUSIC_TOOL_NAME:
                     ok, msg, _track = await asyncio.to_thread(
@@ -533,7 +535,7 @@ class VoiceFastEngine(AgentEngine):
                         str(args.get("query") or ""),
                         mode=str(args.get("mode") or "play"),
                     )
-                    final_text = f"{spoken_ack}" if ok else msg
+                    extra_text = "" if ok else msg
                 else:
                     raw_val = args.get("value")
                     val = float(raw_val) if isinstance(raw_val, (int, float)) else None
@@ -543,7 +545,7 @@ class VoiceFastEngine(AgentEngine):
                         str(args.get("action") or "pause"),
                         value=val,
                     )
-                    final_text = msg if str(args.get("action") or "").lower() == "status" else (spoken_ack if ok else msg)
+                    extra_text = msg if (str(args.get("action") or "").lower() == "status" or not ok) else ""
 
                 step_done = dict(step_item)
                 step_done["running"] = False
@@ -551,15 +553,23 @@ class VoiceFastEngine(AgentEngine):
                 step_done["result"] = msg
                 stats = self._fast_stats(usage, t0)
                 log(f"[voice-fast] media tool={tname} ok={ok} elapsed_ms={stats['elapsed_ms']} msg={msg!r}")
-                self._mutate(rec, lambda r, ft=final_text, sd=step_done: (
-                    setattr(r.snapshot, "trace", [sd]),
-                    setattr(r.snapshot, "stream_text", ft),
-                    setattr(r.snapshot, "status", "done"),
-                    setattr(r.snapshot, "content", ft),
-                    setattr(r.snapshot, "stats", stats),
-                    setattr(r.snapshot, "progress", ""),
-                    setattr(r.snapshot, "finished_at", time.time()),
-                ))
+
+                def _finish_media(r: _FastTaskState, extra=extra_text, sd=step_done):
+                    existing = (r.snapshot.stream_text or "").strip()
+                    if extra:
+                        if existing and extra not in existing:
+                            r.snapshot.stream_text = existing + "\n" + extra
+                        elif not existing:
+                            r.snapshot.stream_text = extra
+                    final_content = (r.snapshot.stream_text or "").strip()
+                    r.snapshot.trace = [sd]
+                    r.snapshot.status = "done"
+                    r.snapshot.content = final_content
+                    r.snapshot.stats = stats
+                    r.snapshot.progress = ""
+                    r.snapshot.finished_at = time.time()
+
+                self._mutate(rec, _finish_media)
                 return
 
             if tc and tc.get("name") == _DELEGATE_TOOL_NAME:

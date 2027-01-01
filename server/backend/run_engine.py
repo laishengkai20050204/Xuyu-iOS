@@ -654,6 +654,40 @@ class RunEngineMixin:
         if meta:
             await meta["engine"].stop(meta["task_id"])
 
+    async def abort_unspoken_voice_turn(self, run_id: str) -> bool:
+        """在 AI 尚未开口播报前，中止并撤回半截语音轮次（供全双工续句合并使用），保持聊天记录整洁。"""
+        with self.lock:
+            run = self.q1("SELECT * FROM runs WHERE id=?", (run_id,))
+            if not run:
+                return False
+            conv_id = run["conv_id"]
+            asst_msg_id = run["asst_msg_id"]
+            asst_msg = self.q1("SELECT id, ord FROM messages WHERE id=?", (asst_msg_id,))
+            meta = self.live_runs.pop(run_id, None)
+
+        if meta:
+            try:
+                await meta["engine"].stop(meta["task_id"])
+            except Exception:
+                pass
+            try:
+                meta["engine"].release(meta["task_id"])
+            except Exception:
+                pass
+
+        with self.lock:
+            if asst_msg:
+                asst_ord = int(asst_msg["ord"] or 0)
+                user_msg = self.q1(
+                    "SELECT id FROM messages WHERE conv_id=? AND role='user' AND ord<? ORDER BY ord DESC LIMIT 1",
+                    (conv_id, asst_ord),
+                )
+                self.db.execute("DELETE FROM messages WHERE id=?", (asst_msg_id,))
+                if user_msg:
+                    self.db.execute("DELETE FROM messages WHERE id=?", (user_msg["id"],))
+            self.db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+        return True
+
     def recover_after_restart(self):
         now = time.time()
         interrupted = self.q("SELECT id, asst_msg_id, conv_id FROM runs WHERE status='running'")

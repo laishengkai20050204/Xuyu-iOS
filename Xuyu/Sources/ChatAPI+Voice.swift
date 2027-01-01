@@ -206,3 +206,254 @@ extension BackendAPI {
         }
     }
 }
+
+enum VoiceWSEvent: Sendable {
+    case ready(convID: String, ttsEnabled: Bool, streamingASR: Bool, vadEnabled: Bool)
+    case vad(speaking: Bool)
+    case userPartial(text: String)
+    case userFinal(turnID: Int, convID: String, runID: String, text: String, merged: Bool)
+    case bargeIn(turnID: Int)
+    case progress(turnID: Int, label: String, stepCount: Int)
+    case assistantText(turnID: Int, delta: String, full: String)
+    case audio(turnID: Int, sampleRate: Int, pcmData: Data)
+    case media([MediaCommandDTO])
+    case assistantDone(turnID: Int, runID: String, convID: String, status: String, content: String, error: String?)
+    case error(String)
+    case closed(String?)
+}
+
+/// 全双工实时语音 WebSocket 客户端（单长连双向流：16kHz PCM 上行 + 二进制 PCM/JSON 事件下行）。
+final class VoiceWSClient: @unchecked Sendable {
+    var onEvent: (@Sendable (VoiceWSEvent) -> Void)?
+
+    private let config: APIConfig
+    private var session: URLSession?
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private let lock = NSLock()
+    private var isClosed = false
+
+    init(config: APIConfig) {
+        self.config = config
+    }
+
+    func connect() throws {
+        guard config.hasAccessCode else { throw APIError.notConfigured }
+        let httpURL = try BackendAPI.url("/voice/ws", config: config)
+        guard var comps = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.notConfigured
+        }
+        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
+        guard let wsURL = comps.url else { throw APIError.notConfigured }
+
+        var req = URLRequest(url: wsURL)
+        req.timeoutInterval = 30
+        req.setValue(
+            "Bearer \(config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+            forHTTPHeaderField: "Authorization"
+        )
+
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 0
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let sess = URLSession(configuration: cfg)
+        let task = sess.webSocketTask(with: req)
+
+        lock.lock()
+        isClosed = false
+        session = sess
+        wsTask = task
+        lock.unlock()
+
+        task.resume()
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop(task: task)
+        }
+    }
+
+    func sendPCM(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        let task = isClosed ? nil : wsTask
+        lock.unlock()
+        guard let task else { return }
+        task.send(.data(data)) { _ in }
+    }
+
+    func sendConfig(
+        convID: String? = nil,
+        model: String? = nil,
+        voice: String? = nil,
+        autoVAD: Bool? = nil,
+        muted: Bool? = nil,
+        musicPlaying: Bool? = nil,
+        clientDevice: String? = nil
+    ) {
+        var obj: [String: Any] = ["type": "config"]
+        if let convID { obj["conv_id"] = convID }
+        if let model, !model.isEmpty { obj["model"] = model }
+        if let voice, !voice.isEmpty { obj["voice"] = voice }
+        if let autoVAD { obj["auto_vad"] = autoVAD }
+        if let muted { obj["muted"] = muted }
+        if let musicPlaying { obj["music_playing"] = musicPlaying }
+        if let clientDevice, !clientDevice.isEmpty { obj["client_device"] = clientDevice }
+        sendJSON(obj)
+    }
+
+    func sendMute(_ muted: Bool) {
+        sendJSON(["type": "mute", "muted": muted])
+    }
+
+    func sendCommit() {
+        sendJSON(["type": "commit"])
+    }
+
+    func sendInterrupt() {
+        sendJSON(["type": "interrupt"])
+    }
+
+    func sendPlaybackDone(turnID: Int) {
+        sendJSON(["type": "playback_done", "turn_id": turnID])
+    }
+
+    func disconnect() {
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        isClosed = true
+        let task = wsTask
+        let sess = session
+        wsTask = nil
+        session = nil
+        lock.unlock()
+
+        receiveTask?.cancel()
+        receiveTask = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+        sess?.invalidateAndCancel()
+    }
+
+    private func sendJSON(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        lock.lock()
+        let task = isClosed ? nil : wsTask
+        lock.unlock()
+        guard let task else { return }
+        task.send(.string(text)) { _ in }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        do {
+            while !Task.isCancelled {
+                let message = try await task.receive()
+                switch message {
+                case .data(let data):
+                    handleBinary(data)
+                case .string(let text):
+                    handleText(text)
+                @unknown default:
+                    break
+                }
+            }
+        } catch {
+            lock.lock()
+            let alreadyClosed = isClosed
+            isClosed = true
+            lock.unlock()
+            if !alreadyClosed {
+                onEvent?(.closed(error.localizedDescription))
+            }
+        }
+    }
+
+    private func handleBinary(_ data: Data) {
+        guard data.count > 8 else { return }
+        let s = data.startIndex
+        let turnID = Int(
+            (UInt32(data[s]) << 24) |
+            (UInt32(data[s + 1]) << 16) |
+            (UInt32(data[s + 2]) << 8) |
+            UInt32(data[s + 3])
+        )
+        let sr = Int(
+            (UInt32(data[s + 4]) << 24) |
+            (UInt32(data[s + 5]) << 16) |
+            (UInt32(data[s + 6]) << 8) |
+            UInt32(data[s + 7])
+        )
+        let pcm = data.subdata(in: (s + 8)..<data.endIndex)
+        let usable = pcm.count - (pcm.count % 2)
+        guard usable >= 2 else { return }
+        let aligned = usable == pcm.count ? pcm : pcm.prefix(usable)
+        onEvent?(.audio(turnID: turnID, sampleRate: max(8000, sr), pcmData: Data(aligned)))
+    }
+
+    private func handleText(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = obj["type"] as? String else {
+            return
+        }
+        switch type {
+        case "ready":
+            onEvent?(.ready(
+                convID: (obj["conv_id"] as? String) ?? "",
+                ttsEnabled: (obj["tts_enabled"] as? Bool) ?? true,
+                streamingASR: (obj["streaming_asr"] as? Bool) ?? false,
+                vadEnabled: (obj["vad_enabled"] as? Bool) ?? false
+            ))
+        case "vad":
+            onEvent?(.vad(speaking: (obj["speaking"] as? Bool) ?? false))
+        case "user_partial":
+            onEvent?(.userPartial(text: (obj["text"] as? String) ?? ""))
+        case "user_final":
+            onEvent?(.userFinal(
+                turnID: (obj["turn_id"] as? Int) ?? 0,
+                convID: (obj["conv_id"] as? String) ?? "",
+                runID: (obj["run_id"] as? String) ?? "",
+                text: (obj["text"] as? String) ?? "",
+                merged: (obj["merged"] as? Bool) ?? false
+            ))
+        case "barge_in":
+            onEvent?(.bargeIn(turnID: (obj["turn_id"] as? Int) ?? 0))
+        case "progress":
+            onEvent?(.progress(
+                turnID: (obj["turn_id"] as? Int) ?? 0,
+                label: (obj["label"] as? String) ?? "",
+                stepCount: (obj["step_count"] as? Int) ?? 0
+            ))
+        case "assistant_text":
+            onEvent?(.assistantText(
+                turnID: (obj["turn_id"] as? Int) ?? 0,
+                delta: (obj["delta"] as? String) ?? "",
+                full: (obj["full"] as? String) ?? ""
+            ))
+        case "media":
+            if let cmdsObj = obj["commands"],
+               let cmdsData = try? JSONSerialization.data(withJSONObject: cmdsObj),
+               let cmds = try? JSONDecoder().decode([MediaCommandDTO].self, from: cmdsData),
+               !cmds.isEmpty {
+                onEvent?(.media(cmds))
+            }
+        case "assistant_done":
+            onEvent?(.assistantDone(
+                turnID: (obj["turn_id"] as? Int) ?? 0,
+                runID: (obj["run_id"] as? String) ?? "",
+                convID: (obj["conv_id"] as? String) ?? "",
+                status: (obj["status"] as? String) ?? "done",
+                content: (obj["content"] as? String) ?? "",
+                error: obj["error"] as? String
+            ))
+        case "error":
+            onEvent?(.error((obj["message"] as? String) ?? "全双工语音通道异常"))
+        default:
+            break
+        }
+    }
+}

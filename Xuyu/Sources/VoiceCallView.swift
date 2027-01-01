@@ -21,11 +21,11 @@ struct VoiceCallView: View {
             return "正在连接麦克风…"
         case .listening:
             if manager.userSpeaking { return "正在聆听你说的话…" }
-            return manager.autoVAD ? "聆听中 · 说完自动发送" : "聆听中 · 点中间发送"
+            return manager.autoVAD ? "全双工聆听中 · 随时开口" : "聆听中 · 点中间发送"
         case .transcribing:
             return "正在识别语音…"
         case .thinking(let label):
-            return label.isEmpty ? "正在思考…" : label
+            return label.isEmpty ? "正在思考 · 可随时补充" : "\(label) · 可随时补充"
         case .speaking:
             return "絮语正在说话 · 随时开口或轻点打断"
         case .error:
@@ -142,6 +142,7 @@ struct VoiceCallView: View {
                     Button {
                         Haptics.selection()
                         settings.voiceID = v.id
+                        manager.updateVoice(v.id)
                     } label: {
                         if v.id == settings.voiceID {
                             Label("\(v.name) · \(v.description)", systemImage: "checkmark")

@@ -17,6 +17,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private static var activeSessionCounter: UInt64 = 0
 
     var onUtterance: (@Sendable (Data) -> Void)?
+    var onPCMFrame: (@Sendable (Data) -> Void)?
     var onBargeIn: (@Sendable () -> Void)?
     var onSpeechState: (@Sendable (Bool) -> Void)?
     var onLevel: (@Sendable (Float) -> Void)?
@@ -58,6 +59,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private var bargeInMode = false
     private var capturingEnabled = true
     private var musicPlaying = false
+    private var streamAllPCM = false
+    private var pcmOutBuf = Data()
     private var inSpeech = false
     private var speechAccumMs: Double = 0
     private var silenceAccumMs: Double = 0
@@ -238,6 +241,14 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         vadQueue.async { [weak self] in
             guard let self else { return }
             self.musicPlaying = value
+        }
+    }
+
+    func setFullDuplexStreaming(_ value: Bool) {
+        vadQueue.async { [weak self] in
+            guard let self else { return }
+            self.streamAllPCM = value
+            self.pcmOutBuf.removeAll(keepingCapacity: false)
         }
     }
 
@@ -950,6 +961,20 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private func processOnQueue(pcm chunk: Data, rms: Float, blockMs: Double) {
         if muted { return }
 
+        // 全双工 WebSocket 模式：100% 永不停麦，持续按 40ms (1280B) 帧推流至服务器 Silero VAD + 流式 ASR
+        if streamAllPCM {
+            let normalizedLevel = min(1.0, max(0, (rms - 0.004) * 10.0))
+            emitLevel(normalizedLevel, force: false)
+            pcmOutBuf.append(chunk)
+            let frameBytes = 1280
+            while pcmOutBuf.count >= frameBytes {
+                let frame = pcmOutBuf.prefix(frameBytes)
+                onPCMFrame?(Data(frame))
+                pcmOutBuf.removeFirst(frameBytes)
+            }
+            return
+        }
+
         if bargeInMode {
             lock.lock()
             let hasExt = hasExternalOutput
@@ -1155,6 +1180,9 @@ final class VoiceCallManager {
     var voices: [VoiceOption] = VoiceOption.defaults
 
     private var io: VoiceDuplexIO?
+    private var wsClient: VoiceWSClient?
+    private var activeTurnID: Int = 0
+    private var playbackTurnID: Int = 0
     private var streamTask: Task<Void, Never>?
     private var activeRunID: String?
     private weak var store: ChatStore?
@@ -1174,12 +1202,23 @@ final class VoiceCallManager {
         userSubtitle = ""
         assistantSubtitle = ""
         lastTurnRunID = nil
+        activeTurnID = 0
+        playbackTurnID = 0
         UIApplication.shared.isIdleTimerDisabled = true
         PhoneMediaPlayer.shared.setVoiceCallActive(true)
 
+        let config = settings.config
+        let ws = VoiceWSClient(config: config)
+        ws.onEvent = { [weak self] event in
+            Task { @MainActor in
+                self?.handleWSEvent(event)
+            }
+        }
+        self.wsClient = ws
+
         Task { [weak self] in
             guard let self else { return }
-            if let resp = try? await BackendAPI.listVoices(config: settings.config), !resp.voices.isEmpty {
+            if let resp = try? await BackendAPI.listVoices(config: config), !resp.voices.isEmpty {
                 self.voices = resp.voices
                 if !resp.enabled {
                     self.errorMessage = "后端暂未启用阿里云百炼语音合成，将仅显示实时字幕。"
@@ -1198,36 +1237,25 @@ final class VoiceCallManager {
             }
 
             let duplex = VoiceDuplexIO()
-            duplex.onUtterance = { [weak self] wav in
-                Task { @MainActor in
-                    self?.handleUtterance(wav)
-                }
-            }
-            duplex.onBargeIn = { [weak self] in
-                Task { @MainActor in
-                    self?.handleBargeIn()
-                }
-            }
-            duplex.onSpeechState = { [weak self] speaking in
-                Task { @MainActor in
-                    self?.userSpeaking = speaking
-                }
+            duplex.setFullDuplexStreaming(true)
+            duplex.onPCMFrame = { [weak ws] pcm in
+                ws?.sendPCM(pcm)
             }
             duplex.onLevel = { [weak self] lv in
                 Task { @MainActor in
                     guard let self else { return }
-                    if self.phase == .listening || self.phase == .speaking {
+                    if self.phase == .listening || self.phase == .speaking || self.userSpeaking {
                         self.audioLevel = lv
                     }
                 }
             }
             duplex.onPlaybackIdle = { [weak self] in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.isActive else { return }
+                    let doneTurn = self.playbackTurnID
+                    self.wsClient?.sendPlaybackDone(turnID: doneTurn)
                     if case .speaking = self.phase {
-                        self.resumeListening()
-                    } else if case .thinking = self.phase {
-                        self.resumeListening()
+                        self.phase = .listening
                     }
                 }
             }
@@ -1238,14 +1266,33 @@ final class VoiceCallManager {
             }
 
             do {
+                try ws.connect()
+                ws.sendConfig(
+                    convID: store.currentID ?? "",
+                    model: settings.model,
+                    voice: settings.voiceID,
+                    autoVAD: self.autoVAD,
+                    muted: self.muted,
+                    musicPlaying: PhoneMediaPlayer.shared.isPlaying,
+                    clientDevice: "iOS"
+                )
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.phase = .error(error.localizedDescription)
+                return
+            }
+
+            do {
                 let hasExt = try await duplex.start()
                 guard self.isActive else {
                     duplex.stopAll()
+                    ws.disconnect()
                     return
                 }
                 duplex.setMusicPlaying(PhoneMediaPlayer.shared.isPlaying)
                 PhoneMediaPlayer.shared.onPlayingStateChanged = { [weak self] playing in
                     self?.io?.setMusicPlaying(playing)
+                    self?.wsClient?.sendConfig(musicPlaying: playing)
                 }
                 self.hasExternalOutput = hasExt
                 self.io = duplex
@@ -1253,15 +1300,22 @@ final class VoiceCallManager {
                 Haptics.soft()
             } catch {
                 guard self.isActive else { return }
+                ws.disconnect()
+                self.wsClient = nil
                 self.errorMessage = error.localizedDescription
                 self.phase = .error(error.localizedDescription)
             }
         }
     }
 
+    func updateVoice(_ voiceID: String) {
+        wsClient?.sendConfig(voice: voiceID)
+    }
+
     func toggleMute() {
         muted.toggle()
         io?.setMuted(muted)
+        wsClient?.sendMute(muted)
         if muted { audioLevel = 0 }
         Haptics.selection()
     }
@@ -1269,16 +1323,21 @@ final class VoiceCallManager {
     func toggleAutoVAD() {
         autoVAD.toggle()
         io?.setAutoVAD(autoVAD)
+        wsClient?.sendConfig(autoVAD: autoVAD)
         Haptics.selection()
     }
 
     func commitCurrentSpeech() {
-        io?.forceCommit()
+        wsClient?.sendCommit()
     }
 
     func interrupt() {
-        cancelCurrentTurn(stopBackendRun: true)
-        resumeListening()
+        wsClient?.sendInterrupt()
+        io?.stopPlayback()
+        activeRunID = nil
+        if isActive {
+            phase = .listening
+        }
         Haptics.tap()
     }
 
@@ -1288,142 +1347,106 @@ final class VoiceCallManager {
         UIApplication.shared.isIdleTimerDisabled = false
         PhoneMediaPlayer.shared.onPlayingStateChanged = nil
         let keepMusic = PhoneMediaPlayer.shared.isPlaying
-        cancelCurrentTurn(stopBackendRun: true)
+        wsClient?.disconnect()
+        wsClient = nil
+        streamTask?.cancel()
+        streamTask = nil
         io?.stopAll(keepAudioSessionActive: keepMusic)
         io = nil
         PhoneMediaPlayer.shared.setVoiceCallActive(false)
+        activeRunID = nil
         lastTurnRunID = nil
+        activeTurnID = 0
+        playbackTurnID = 0
         audioLevel = 0
         userSpeaking = false
         hasExternalOutput = false
         phase = .connecting
     }
 
-    private func handleBargeIn() {
+    private func handleWSEvent(_ event: VoiceWSEvent) {
         guard isActive else { return }
-        cancelCurrentTurn(stopBackendRun: true)
-        phase = .listening
-        Haptics.selection()
-    }
-
-    private func resumeListening() {
-        guard isActive else { return }
-        activeRunID = nil
-        io?.resumeListeningWithCooldown()
-        phase = .listening
-    }
-
-    private func cancelCurrentTurn(stopBackendRun: Bool) {
-        streamTask?.cancel()
-        streamTask = nil
-        io?.stopPlayback()
-        if stopBackendRun, let rid = activeRunID, let cfg = settings?.config {
+        let baseURL = settings?.config.baseURL ?? SettingsStore.defaultServer
+        switch event {
+        case .ready(_, let ttsEnabled, _, _):
+            if !ttsEnabled {
+                errorMessage = "后端暂未启用阿里云百炼语音合成，将仅显示实时字幕。"
+            }
+        case .vad(let speaking):
+            userSpeaking = speaking
+        case .userPartial(let text):
+            if !text.isEmpty {
+                userSubtitle = text
+            }
+        case .userFinal(let turnID, let convID, let runID, let text, _):
+            errorMessage = ""
+            userSubtitle = text
+            assistantSubtitle = ""
+            activeTurnID = turnID
+            playbackTurnID = turnID
+            activeRunID = runID
+            lastTurnRunID = runID
+            phase = .thinking("正在思考…")
+            io?.beginPlaybackStream()
+            if let store, !convID.isEmpty {
+                if store.currentID != convID {
+                    store.select(convID)
+                }
+                Task { await store.reload(convID) }
+            }
+        case .bargeIn(let turnID):
+            if turnID == 0 || turnID == activeTurnID {
+                io?.stopPlayback()
+                activeRunID = nil
+                phase = .listening
+                Haptics.selection()
+            }
+        case .progress(let turnID, let label, _):
+            guard turnID == activeTurnID else { return }
+            if case .thinking = phase, !label.isEmpty {
+                phase = .thinking(label)
+            }
+        case .assistantText(let turnID, _, let full):
+            guard turnID == activeTurnID else { return }
+            assistantSubtitle = full
+        case .audio(let turnID, let sr, let pcmData):
+            guard turnID == activeTurnID else { return }
+            if phase != .speaking {
+                phase = .speaking
+                playbackTurnID = turnID
+            }
+            io?.enqueuePCM(pcmData, sampleRate: sr)
+        case .media(let cmds):
+            PhoneMediaPlayer.shared.applyCommands(cmds, baseURL: baseURL)
+        case .assistantDone(let turnID, _, let convID, _, let content, let err):
+            guard turnID == activeTurnID else { return }
             activeRunID = nil
-            Task { try? await BackendAPI.stop(runID: rid, config: cfg) }
-        } else {
-            activeRunID = nil
-        }
-    }
-
-    private func handleUtterance(_ wavData: Data) {
-        guard isActive, let store, let settings else { return }
-        cancelCurrentTurn(stopBackendRun: false)
-        io?.setCapturing(false)
-        io?.setBargeInMode(false)
-        errorMessage = ""
-        assistantSubtitle = ""
-        phase = .transcribing
-
-        let config = settings.config
-        let voiceID = settings.voiceID
-
-        streamTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let text = try await BackendAPI.transcribeAudio(
-                    data: wavData,
-                    mime: "audio/wav",
-                    config: config
-                )
-                guard !Task.isCancelled, self.isActive else { return }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    self.resumeListening()
-                    return
+            if !content.isEmpty {
+                assistantSubtitle = content
+            }
+            if let err, !err.isEmpty {
+                errorMessage = err
+            }
+            if case .speaking = phase {
+                io?.markPlaybackStreamFinished()
+            } else {
+                wsClient?.sendPlaybackDone(turnID: turnID)
+                phase = .listening
+            }
+            if let store, !convID.isEmpty {
+                Task {
+                    await store.reload(convID)
+                    await store.refreshList()
                 }
-
-                self.userSubtitle = trimmed
-                self.phase = .thinking("正在思考…")
-
-                let runID = try await store.sendForVoice(trimmed, config: config)
-                guard !Task.isCancelled, self.isActive else { return }
-                self.activeRunID = runID
-                self.lastTurnRunID = runID
-
-                var sawAudio = false
-                var sawDone = false
-                self.io?.beginPlaybackStream()
-                // 硬件 VPIO AEC 已在共享 AVAudioEngine 上启用，外放与耳机均允许随时开口打断
-                self.io?.setBargeInMode(true)
-
-                let stream = BackendAPI.streamRunVoice(
-                    runID: runID,
-                    voice: voiceID,
-                    rate: 1.0,
-                    config: config
-                )
-                for try await ev in stream {
-                    guard !Task.isCancelled, self.isActive else { break }
-                    switch ev {
-                    case .meta:
-                        break
-                    case .progress(let label, _):
-                        if case .thinking = self.phase, !label.isEmpty {
-                            self.phase = .thinking(label)
-                        }
-                    case .text(_, let full):
-                        self.assistantSubtitle = full
-                    case .audio(_, let sr, let pcmData):
-                        if !sawAudio {
-                            sawAudio = true
-                            self.phase = .speaking
-                        }
-                        self.io?.enqueuePCM(pcmData, sampleRate: sr)
-                    case .media(let cmds):
-                        PhoneMediaPlayer.shared.applyCommands(cmds, baseURL: config.baseURL)
-                    case .done(_, let content, let err):
-                        sawDone = true
-                        self.activeRunID = nil
-                        if !content.isEmpty {
-                            self.assistantSubtitle = content
-                        }
-                        if let err, !err.isEmpty {
-                            self.errorMessage = err
-                        }
-                        if sawAudio {
-                            self.io?.markPlaybackStreamFinished()
-                        } else {
-                            self.resumeListening()
-                        }
-                    case .error(let msg):
-                        self.errorMessage = msg
-                    }
-                }
-                if !sawDone && !Task.isCancelled && self.isActive {
-                    self.activeRunID = nil
-                    if sawAudio {
-                        self.io?.markPlaybackStreamFinished()
-                    } else {
-                        self.resumeListening()
-                    }
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, self.isActive else { return }
-                self.errorMessage = error.localizedDescription
-                self.io?.stopPlayback()
-                self.resumeListening()
+            }
+        case .error(let msg):
+            if !msg.isEmpty {
+                errorMessage = msg
+            }
+        case .closed(let reason):
+            if isActive {
+                errorMessage = reason.map { "全双工连接已断开：\($0)" } ?? "全双工连接已断开，请挂断重拨。"
+                phase = .error(errorMessage)
             }
         }
     }

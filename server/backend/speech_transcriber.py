@@ -19,7 +19,7 @@ MAX_AUDIO_BYTES = 12 * 1024 * 1024  # 12 MB（约 6 分钟以上 16kHz 单声道
 
 SENSE_VOICE_DIR = os.getenv("XUYU_SENSE_VOICE_DIR", "/opt/xuyu-backend/models/sense-voice")
 STT_ENGINE = os.getenv("XUYU_STT_ENGINE", "local").strip().lower()
-_IDLE_UNLOAD_SEC = max(60, int(os.getenv("XUYU_STT_IDLE_SEC", "600")))
+_IDLE_UNLOAD_SEC = max(0, int(os.getenv("XUYU_STT_IDLE_SEC", "0")))
 _LOCAL_MODEL_NAME = "local/sense-voice-int8"
 _SILENCE_RMS_THRESHOLD = 0.0025
 
@@ -184,6 +184,10 @@ def _schedule_idle_unload() -> None:
             _unload_timer.cancel()
         except Exception:
             pass
+        _unload_timer = None
+    # 0 表示常驻内存不卸载，彻底消除全双工通话中 2.4s 冷重载卡顿
+    if _IDLE_UNLOAD_SEC <= 0:
+        return
     timer = threading.Timer(_IDLE_UNLOAD_SEC, _maybe_unload_local_recognizer)
     timer.daemon = True
     timer.name = "stt-idle-unload"
