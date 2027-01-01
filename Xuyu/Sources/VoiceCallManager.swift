@@ -1160,6 +1160,8 @@ final class VoiceCallManager {
                     await store.refreshList()
                 }
             }
+        case .dictateFinal:
+            break
         case .error(let msg):
             if !msg.isEmpty {
                 errorMessage = msg

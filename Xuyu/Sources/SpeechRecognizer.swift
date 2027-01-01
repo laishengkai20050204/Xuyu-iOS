@@ -252,7 +252,7 @@ final class SpeechRecognizer: ObservableObject {
         levels = Array(repeating: 0.08, count: Self.barCount)
 
         // 麦克风权限已授权时同步零延迟起录，彻底消除按住说话首字吞字
-        if AVAudioApplication.sharedInstance().recordPermission == .granted {
+        if AVAudioApplication.shared.recordPermission == .granted {
             beginStreamingSync(token: token, config: cfg)
             return
         }
