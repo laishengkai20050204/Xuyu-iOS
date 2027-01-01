@@ -3,13 +3,19 @@ import Foundation
 import UIKit
 
 /// 非 MainActor 的全双工音频管线（单引擎 + 硬件级 VoiceProcessingIO AEC）：
-/// - 使用 AVAudioSession(.playAndRecord, mode: .videoChat, options: [.defaultToSpeaker, .allowBluetoothHFP])；
+/// - 所有 AVAudioEngine / AVAudioPlayerNode / AVAudioSession 操作严格串行化在共享 audioControlQueue；
+/// - AVAudioPlayerNode.scheduleBuffer(.dataPlayedBack) 回调内零锁、零 stop()，仅异步投递回 audioControlQueue，
+///   彻底消除语音播完瞬间的 CoreAudio/libdispatch 死锁与闪退；
 /// - 单一 AVAudioEngine 同时承载麦克风输入与 AVAudioPlayerNode 输出，使 iOS 17+ 硬件 AEC
 ///   拿到准确的扬声器参考信号，实现外放与耳机双场景的自然开口打断（Barge-in）；
 /// - 输入侧：无状态线性重采样（硬件格式 → 16 kHz Int16 单声道 PCM）+ 自适应底噪 VAD + 播放后冷却防回声；
 /// - 输出侧：4 点 Catmull-Rom 三次插值重采样（24 kHz → 硬件采样率）+ 时长 watchdog 确保每轮必回调 onPlaybackIdle；
-/// - 完整监听 AVAudioEngineConfigurationChange / routeChange / interruption 自动恢复。
+/// - 完整监听 AVAudioEngineConfigurationChange（120ms 防抖）/ routeChange / interruption 自动恢复。
 private final class VoiceDuplexIO: @unchecked Sendable {
+    private static let audioControlQueue = DispatchQueue(label: "app.xuyu.voice.audio.control", qos: .userInitiated)
+    // 仅在 audioControlQueue 上读写，确保旧实例异步收尾不会误关新实例的 AVAudioSession
+    private static var activeSessionCounter: UInt64 = 0
+
     var onUtterance: (@Sendable (Data) -> Void)?
     var onBargeIn: (@Sendable () -> Void)?
     var onSpeechState: (@Sendable (Bool) -> Void)?
@@ -19,21 +25,34 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    private let queue = DispatchQueue(label: "app.xuyu.voice.duplex", qos: .userInitiated)
+    private let vadQueue = DispatchQueue(label: "app.xuyu.voice.vad", qos: .userInitiated)
     private let lock = NSLock()
 
-    private var playbackFormat: AVAudioFormat
-
+    // Small cross-thread state (guarded ONLY by `lock`)
     private var isStarted = false
+    private var playbackGen: UInt64 = 0
+    private var hasExternalOutput = false
+    private var aecEnabled = false
+    private var playbackStartUptime: TimeInterval = 0
+    private var observers: [NSObjectProtocol] = []
+    private var lastLevelEmitUptime: TimeInterval = 0
+
+    // Audio-control-queue-only state (ONLY touched on `Self.audioControlQueue`)
+    private var sessionToken: UInt64 = 0
+    private var playbackFormat: AVAudioFormat
     private var tapInstalled = false
     private var installedCaptureSR: Double = 0
     private var installedCaptureCh: AVAudioChannelCount = 0
     private var playerAttached = false
-    private var aecEnabled = false
-    private var hasExternalOutput = false
-    private var observers: [NSObjectProtocol] = []
+    private var isReconfiguring = false
+    private var configChangeWorkItem: DispatchWorkItem?
+    private var streamFinished = false
+    private var pendingBuffers = 0
+    private var idleDispatched = true
+    private var scheduledEndUptime: TimeInterval = 0
+    private var idleWatchdog: DispatchWorkItem?
 
-    // VAD state (only touched on `queue`)
+    // VAD state (ONLY touched on `vadQueue`)
     private var muted = false
     private var autoVAD = true
     private var bargeInMode = false
@@ -50,22 +69,18 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private var preRollBytes = 0
     private var utterancePCM = Data()
 
-    // Playback state (guarded by `lock`)
-    private var streamFinished = false
-    private var pendingBuffers = 0
-    private var playbackGen: UInt64 = 0
-    private var idleDispatched = true
-    private var scheduledEndUptime: TimeInterval = 0
-    private var playbackStartUptime: TimeInterval = 0
-    private var idleWatchdog: DispatchWorkItem?
-
     private let targetCaptureSR: Double = 16_000
     private let speechStartMs: Double = 150
     private let silenceEndMs: Double = 850
     private let maxUtteranceMs: Double = 30_000
     private let cooldownMs: Double = 300
     private let aecGraceSeconds: TimeInterval = 0.45
+    private let levelEmitInterval: TimeInterval = 0.05
     private let preRollMaxBytes = 16_000 * 2 * 300 / 1000 // 300ms @ 16kHz Int16 mono
+
+    private var isPlayerAttachedAndReady: Bool {
+        playerAttached && playerNode.engine === engine && engine.isRunning
+    }
 
     init() {
         self.playbackFormat = AVAudioFormat(
@@ -81,7 +96,33 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     }
 
     @discardableResult
-    func start() throws -> Bool {
+    func start() async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.audioControlQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(
+                        throwing: NSError(
+                            domain: "XuyuVoice",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "语音模块已释放。"]
+                        )
+                    )
+                    return
+                }
+                do {
+                    let hasExt = try self.startOnAudioQueue()
+                    continuation.resume(returning: hasExt)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func startOnAudioQueue() throws -> Bool {
+        Self.activeSessionCounter &+= 1
+        sessionToken = Self.activeSessionCounter
+
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
@@ -101,11 +142,12 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         hasExternalOutput = hasExternal
         lock.unlock()
 
-        configureGraphAndAEC()
+        configureGraphAndAECOnAudioQueue()
         installObservers()
 
         let hwFormat = engine.inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            cleanupFailedStartOnAudioQueue()
             throw NSError(
                 domain: "XuyuVoice",
                 code: -1,
@@ -113,27 +155,61 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             )
         }
 
-        installCaptureTapIfNeeded(force: true)
+        installCaptureTapIfNeededOnAudioQueue(force: true)
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            cleanupFailedStartOnAudioQueue()
+            throw error
+        }
 
         onRouteChange?(hasExternal)
         return hasExternal
     }
 
+    private func cleanupFailedStartOnAudioQueue() {
+        removeObservers()
+        lock.lock()
+        isStarted = false
+        playbackGen &+= 1
+        playbackStartUptime = 0
+        lock.unlock()
+
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+            installedCaptureSR = 0
+            installedCaptureCh = 0
+        }
+        if playerAttached && playerNode.engine === engine && playerNode.isPlaying {
+            playerNode.stop()
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
+        if playerAttached {
+            engine.detach(playerNode)
+            playerAttached = false
+        }
+        if Self.activeSessionCounter == sessionToken {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
     func setMuted(_ value: Bool) {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             self.muted = value
             if value {
                 self.resetUtteranceOnQueue()
-                self.onLevel?(0)
+                self.emitLevel(0, force: true)
             }
         }
     }
 
     func setAutoVAD(_ value: Bool) {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             self.autoVAD = value
             if !value { self.silenceAccumMs = 0 }
@@ -141,7 +217,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     }
 
     func setCapturing(_ value: Bool) {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             self.capturingEnabled = value
             if !value { self.resetUtteranceOnQueue() }
@@ -149,7 +225,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     }
 
     func setBargeInMode(_ value: Bool) {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             self.bargeInMode = value
             self.bargeAccumMs = 0
@@ -158,7 +234,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     }
 
     func resumeListeningWithCooldown() {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             self.bargeInMode = false
             self.bargeAccumMs = 0
@@ -167,12 +243,14 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             self.resetUtteranceOnQueue()
             self.preRoll.removeAll(keepingCapacity: false)
             self.preRollBytes = 0
-            self.ensureEngineRunning()
+        }
+        Self.audioControlQueue.async { [weak self] in
+            self?.ensureEngineRunningOnAudioQueue()
         }
     }
 
     func forceCommit() {
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             guard let self else { return }
             if self.inSpeech && !self.utterancePCM.isEmpty {
                 self.commitUtteranceOnQueue()
@@ -186,24 +264,38 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     }
 
     func beginPlaybackStream() {
-        stopPlayback()
         lock.lock()
-        let started = isStarted
-        playbackGen &+= 1
-        idleDispatched = false
-        streamFinished = false
-        scheduledEndUptime = 0
-        playbackStartUptime = 0
-        lock.unlock()
-        guard started else { return }
-
-        if !engine.isRunning {
-            configureGraphAndAEC()
-            installCaptureTapIfNeeded(force: false)
-            engine.prepare()
-            try? engine.start()
+        guard isStarted else {
+            lock.unlock()
+            return
         }
-        if !playerNode.isPlaying {
+        playbackGen &+= 1
+        let gen = playbackGen
+        lock.unlock()
+
+        Self.audioControlQueue.async { [weak self] in
+            self?.beginPlaybackOnAudioQueue(gen: gen)
+        }
+    }
+
+    private func beginPlaybackOnAudioQueue(gen: UInt64) {
+        lock.lock()
+        let active = isStarted && playbackGen == gen
+        if active {
+            playbackStartUptime = 0
+        }
+        lock.unlock()
+        guard active else { return }
+
+        idleWatchdog?.cancel()
+        idleWatchdog = nil
+        pendingBuffers = 0
+        streamFinished = false
+        idleDispatched = false
+        scheduledEndUptime = 0
+
+        ensureEngineRunningOnAudioQueue()
+        if isPlayerAttachedAndReady && !playerNode.isPlaying {
             playerNode.play()
         }
     }
@@ -211,19 +303,32 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     func enqueuePCM(_ pcmData: Data, sampleRate: Int = 24_000) {
         let usable = pcmData.count - (pcmData.count % 2)
         guard usable >= 2 else { return }
-        let srcFrames = usable / 2
-        let srcSR = Double(max(8_000, sampleRate))
 
         lock.lock()
         guard isStarted else {
             lock.unlock()
             return
         }
-        let targetFormat = playbackFormat
         let gen = playbackGen
-        pendingBuffers += 1
         lock.unlock()
 
+        Self.audioControlQueue.async { [weak self] in
+            self?.enqueuePCMOnAudioQueue(pcmData, sampleRate: sampleRate, gen: gen)
+        }
+    }
+
+    private func enqueuePCMOnAudioQueue(_ pcmData: Data, sampleRate: Int, gen: UInt64) {
+        let usable = pcmData.count - (pcmData.count % 2)
+        guard usable >= 2 else { return }
+        let srcFrames = usable / 2
+        let srcSR = Double(max(8_000, sampleRate))
+
+        lock.lock()
+        let active = isStarted && playbackGen == gen
+        lock.unlock()
+        guard active else { return }
+
+        let targetFormat = playbackFormat
         let dstSR = targetFormat.sampleRate
         let dstCh = Int(targetFormat.channelCount)
         let ratio = dstSR / srcSR
@@ -231,9 +336,6 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
         guard let buffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(dstFrames)),
               let channels = buffer.floatChannelData else {
-            lock.lock()
-            if playbackGen == gen { pendingBuffers = max(0, pendingBuffers - 1) }
-            lock.unlock()
             return
         }
         buffer.frameLength = AVAudioFrameCount(dstFrames)
@@ -250,7 +352,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             }
         }
         let rms = sqrt(sumSq / Float(max(1, srcFrames)))
-        onLevel?(min(1.0, rms * 4.5))
+        emitLevel(min(1.0, rms * 4.5), force: false)
 
         // 4 点 Catmull-Rom 三次插值重采样（比线性插值更顺滑自然），并写入全部输出声道
         let ch0 = channels[0]
@@ -289,68 +391,83 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             }
         }
 
-        let chunkDuration = Double(dstFrames) / max(1.0, dstSR)
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        if playbackGen == gen {
-            if playbackStartUptime == 0 {
-                playbackStartUptime = now
-            }
-            let baseStart = max(now, scheduledEndUptime)
-            scheduledEndUptime = baseStart + chunkDuration
-        }
-        lock.unlock()
+        ensureEngineRunningOnAudioQueue()
 
-        if !engine.isRunning {
-            configureGraphAndAEC()
-            installCaptureTapIfNeeded(force: false)
-            engine.prepare()
-            try? engine.start()
-        }
+        lock.lock()
+        let stillActive = isStarted && playbackGen == gen
+        lock.unlock()
+        guard stillActive, isPlayerAttachedAndReady else { return }
+
         if !playerNode.isPlaying {
             playerNode.play()
         }
+
+        let chunkDuration = Double(dstFrames) / max(1.0, dstSR)
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if playbackGen == gen && playbackStartUptime == 0 {
+            playbackStartUptime = now
+        }
+        lock.unlock()
+
+        pendingBuffers += 1
+        let baseStart = max(now, scheduledEndUptime)
+        scheduledEndUptime = baseStart + chunkDuration
+
+        // 严禁在 CoreAudio completion 回调内加锁或调用 AVAudioPlayerNode API，仅异步投递回 audioControlQueue
         playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock()
-            guard self.playbackGen == gen else {
-                self.lock.unlock()
-                return
+            Self.audioControlQueue.async {
+                self?.handleBufferPlayedOnAudioQueue(forGen: gen)
             }
-            self.pendingBuffers = max(0, self.pendingBuffers - 1)
-            let idleNow = (self.pendingBuffers == 0 && self.streamFinished)
-            self.lock.unlock()
-            if idleNow {
-                self.completePlaybackIfNeeded(forGen: gen)
-            }
+        }
+    }
+
+    private func handleBufferPlayedOnAudioQueue(forGen gen: UInt64) {
+        lock.lock()
+        let valid = isStarted && playbackGen == gen
+        lock.unlock()
+        guard valid else { return }
+
+        pendingBuffers = max(0, pendingBuffers - 1)
+        if pendingBuffers == 0 && streamFinished {
+            completePlaybackOnAudioQueue(forGen: gen, fromWatchdog: false)
         }
     }
 
     func markPlaybackStreamFinished() {
         lock.lock()
-        let gen = playbackGen
-        streamFinished = true
-        let idleNow = (pendingBuffers == 0)
-        let endAt = scheduledEndUptime
-        idleWatchdog?.cancel()
-        idleWatchdog = nil
-        var scheduledWatchdog: DispatchWorkItem?
-        var delay: TimeInterval = 0
-        if !idleNow {
-            let now = ProcessInfo.processInfo.systemUptime
-            delay = max(0.25, endAt - now + 0.50)
-            let item = DispatchWorkItem { [weak self] in
-                self?.completePlaybackIfNeeded(forGen: gen)
-            }
-            idleWatchdog = item
-            scheduledWatchdog = item
+        guard isStarted else {
+            lock.unlock()
+            return
         }
+        let gen = playbackGen
         lock.unlock()
 
-        if idleNow {
-            completePlaybackIfNeeded(forGen: gen)
-        } else if let scheduledWatchdog {
-            queue.asyncAfter(deadline: .now() + delay, execute: scheduledWatchdog)
+        Self.audioControlQueue.async { [weak self] in
+            self?.markPlaybackStreamFinishedOnAudioQueue(forGen: gen)
+        }
+    }
+
+    private func markPlaybackStreamFinishedOnAudioQueue(forGen gen: UInt64) {
+        lock.lock()
+        let valid = isStarted && playbackGen == gen
+        lock.unlock()
+        guard valid else { return }
+
+        streamFinished = true
+        idleWatchdog?.cancel()
+        idleWatchdog = nil
+
+        if pendingBuffers == 0 {
+            completePlaybackOnAudioQueue(forGen: gen, fromWatchdog: false)
+        } else {
+            let now = ProcessInfo.processInfo.systemUptime
+            let delay = max(0.25, scheduledEndUptime - now + 0.50)
+            let item = DispatchWorkItem { [weak self] in
+                self?.completePlaybackOnAudioQueue(forGen: gen, fromWatchdog: true)
+            }
+            idleWatchdog = item
+            Self.audioControlQueue.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
@@ -358,20 +475,32 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     func stopPlayback() {
         lock.lock()
         playbackGen &+= 1
-        idleDispatched = true
-        idleWatchdog?.cancel()
-        idleWatchdog = nil
-        pendingBuffers = 0
-        streamFinished = false
-        scheduledEndUptime = 0
         playbackStartUptime = 0
-        let started = isStarted
         lock.unlock()
 
-        if started {
+        Self.audioControlQueue.async { [weak self] in
+            self?.stopPlaybackOnAudioQueue()
+        }
+    }
+
+    private func stopPlaybackOnAudioQueue() {
+        idleWatchdog?.cancel()
+        idleWatchdog = nil
+        let hadPending = pendingBuffers > 0
+        pendingBuffers = 0
+        streamFinished = false
+        idleDispatched = true
+        scheduledEndUptime = 0
+
+        lock.lock()
+        let started = isStarted
+        playbackStartUptime = 0
+        lock.unlock()
+
+        if started && playerAttached && playerNode.engine === engine && (playerNode.isPlaying || hadPending) {
             playerNode.stop()
         }
-        onLevel?(0)
+        emitLevel(0, force: true)
     }
 
     func stopAll() {
@@ -380,81 +509,104 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         lock.lock()
         isStarted = false
         playbackGen &+= 1
-        idleDispatched = true
-        idleWatchdog?.cancel()
-        idleWatchdog = nil
-        pendingBuffers = 0
-        streamFinished = false
-        scheduledEndUptime = 0
         playbackStartUptime = 0
-        let hadTap = tapInstalled
-        tapInstalled = false
-        installedCaptureSR = 0
-        installedCaptureCh = 0
         lock.unlock()
 
-        if hadTap {
-            engine.inputNode.removeTap(onBus: 0)
+        // 强捕获 self，确保 endCall() 置空 io 后引擎清理与会话释放仍完整执行
+        Self.audioControlQueue.async {
+            self.stopAllOnAudioQueue()
         }
-        playerNode.stop()
+    }
+
+    private func stopAllOnAudioQueue() {
+        idleWatchdog?.cancel()
+        idleWatchdog = nil
+        configChangeWorkItem?.cancel()
+        configChangeWorkItem = nil
+        pendingBuffers = 0
+        streamFinished = false
+        idleDispatched = true
+        scheduledEndUptime = 0
+
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+            installedCaptureSR = 0
+            installedCaptureCh = 0
+        }
+        if playerAttached && playerNode.engine === engine && playerNode.isPlaying {
+            playerNode.stop()
+        }
         if engine.isRunning {
             engine.stop()
         }
-        lock.lock()
         if playerAttached {
             engine.detach(playerNode)
             playerAttached = false
         }
-        lock.unlock()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if Self.activeSessionCounter == sessionToken {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
-    // MARK: - Playback completion & AEC graph
+    // MARK: - Playback completion & AEC graph (audioControlQueue only)
 
-    private func completePlaybackIfNeeded(forGen gen: UInt64) {
+    private func completePlaybackOnAudioQueue(forGen gen: UInt64, fromWatchdog: Bool) {
         lock.lock()
-        guard playbackGen == gen, !idleDispatched else {
-            lock.unlock()
-            return
-        }
+        let valid = isStarted && playbackGen == gen
+        lock.unlock()
+        guard valid, !idleDispatched else { return }
+
         idleDispatched = true
+        streamFinished = false
         idleWatchdog?.cancel()
         idleWatchdog = nil
+        let hadPending = pendingBuffers > 0
         pendingBuffers = 0
-        streamFinished = false
         scheduledEndUptime = 0
+
+        lock.lock()
         playbackStartUptime = 0
+        playbackGen &+= 1
         let started = isStarted
         lock.unlock()
 
-        if started {
+        // 正常播完绝不调用 playerNode.stop()，避免打断/死锁 CoreAudio 内部管线；
+        // 仅在 watchdog 兜底且仍有挂起缓冲时才强制清理 playerNode 队列。
+        if fromWatchdog && hadPending && started && playerAttached && playerNode.engine === engine && playerNode.isPlaying {
             playerNode.stop()
         }
-        onLevel?(0)
+        emitLevel(0, force: true)
         onPlaybackIdle?()
     }
 
     /// 严格按照 Apple VoiceProcessingIO 顺序：
-    /// attach -> 停机态开启 inputNode.setVoiceProcessingEnabled(true) -> 读取对齐格式 -> connect。
-    private func configureGraphAndAEC() {
+    /// 移除 tap -> 停机 -> attach -> 仅在未启用时开启 setVoiceProcessingEnabled(true) -> 读取对齐格式 -> connect。
+    private func configureGraphAndAECOnAudioQueue() {
+        isReconfiguring = true
+        defer { isReconfiguring = false }
+
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+            installedCaptureSR = 0
+            installedCaptureCh = 0
+        }
         if engine.isRunning {
             engine.stop()
         }
 
-        lock.lock()
         let needAttach = !playerAttached
         if needAttach {
-            playerAttached = true
-        }
-        lock.unlock()
-
-        if needAttach {
             engine.attach(playerNode)
+            playerAttached = true
         }
 
         let enabled: Bool
         do {
-            try engine.inputNode.setVoiceProcessingEnabled(true)
+            if !engine.inputNode.isVoiceProcessingEnabled {
+                try engine.inputNode.setVoiceProcessingEnabled(true)
+            }
             engine.inputNode.isVoiceProcessingBypassed = false
             engine.inputNode.isVoiceProcessingAGCEnabled = true
             engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
@@ -483,8 +635,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
         lock.lock()
         aecEnabled = enabled
-        playbackFormat = resolvedPlayFormat
         lock.unlock()
+        playbackFormat = resolvedPlayFormat
 
         if !needAttach {
             engine.disconnectNodeOutput(playerNode)
@@ -495,32 +647,27 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         playerNode.volume = 1.0
     }
 
-    private func installCaptureTapIfNeeded(force: Bool) {
+    private func installCaptureTapIfNeededOnAudioQueue(force: Bool) {
         let inputNode = engine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
 
-        lock.lock()
         let formatChanged = abs(hwFormat.sampleRate - installedCaptureSR) > 1.0 || hwFormat.channelCount != installedCaptureCh
         let needInstall = force || !tapInstalled || formatChanged
-        let hadTap = tapInstalled
-        if needInstall {
-            tapInstalled = true
-            installedCaptureSR = hwFormat.sampleRate
-            installedCaptureCh = hwFormat.channelCount
-        }
-        lock.unlock()
-
         guard needInstall else { return }
-        if hadTap {
+
+        if tapInstalled {
             inputNode.removeTap(onBus: 0)
         }
+        tapInstalled = true
+        installedCaptureSR = hwFormat.sampleRate
+        installedCaptureCh = hwFormat.channelCount
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             self?.handleTapBuffer(buffer)
         }
     }
 
-    private func ensureEngineRunning() {
+    private func ensureEngineRunningOnAudioQueue() {
         lock.lock()
         let started = isStarted
         lock.unlock()
@@ -529,7 +676,10 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         let hwFormat = engine.inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
 
-        installCaptureTapIfNeeded(force: false)
+        if !playerAttached {
+            configureGraphAndAECOnAudioQueue()
+        }
+        installCaptureTapIfNeededOnAudioQueue(force: false)
         if !engine.isRunning {
             engine.prepare()
             try? engine.start()
@@ -548,8 +698,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.queue.async { [weak self] in
-                self?.handleConfigChange()
+            Self.audioControlQueue.async { [weak self] in
+                self?.scheduleConfigChangeOnAudioQueue()
             }
         }
 
@@ -559,8 +709,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.queue.async { [weak self] in
-                self?.handleRouteChange()
+            Self.audioControlQueue.async { [weak self] in
+                self?.handleRouteChangeOnAudioQueue()
             }
         }
 
@@ -571,8 +721,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         ) { [weak self] note in
             let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? UInt.max
             guard let self else { return }
-            self.queue.async { [weak self] in
-                self?.handleInterruption(typeRaw: typeRaw)
+            Self.audioControlQueue.async { [weak self] in
+                self?.handleInterruptionOnAudioQueue(typeRaw: typeRaw)
             }
         }
 
@@ -590,23 +740,37 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         for o in list { nc.removeObserver(o) }
     }
 
-    private func handleConfigChange() {
+    private func scheduleConfigChangeOnAudioQueue() {
         lock.lock()
         let started = isStarted
-        let playing = (pendingBuffers > 0 || !streamFinished)
+        lock.unlock()
+        guard started, !isReconfiguring else { return }
+
+        configChangeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.handleConfigChangeOnAudioQueue()
+        }
+        configChangeWorkItem = item
+        Self.audioControlQueue.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+
+    private func handleConfigChangeOnAudioQueue() {
+        lock.lock()
+        let started = isStarted
         lock.unlock()
         guard started else { return }
 
-        configureGraphAndAEC()
-        installCaptureTapIfNeeded(force: true)
+        let playing = !idleDispatched && (pendingBuffers > 0 || !streamFinished)
+        configureGraphAndAECOnAudioQueue()
+        installCaptureTapIfNeededOnAudioQueue(force: true)
         engine.prepare()
         try? engine.start()
-        if playing && !playerNode.isPlaying {
+        if playing && isPlayerAttachedAndReady && !playerNode.isPlaying {
             playerNode.play()
         }
     }
 
-    private func handleRouteChange() {
+    private func handleRouteChangeOnAudioQueue() {
         lock.lock()
         let started = isStarted
         lock.unlock()
@@ -620,10 +784,10 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         hasExternalOutput = hasExternal
         lock.unlock()
         onRouteChange?(hasExternal)
-        ensureEngineRunning()
+        ensureEngineRunningOnAudioQueue()
     }
 
-    private func handleInterruption(typeRaw: UInt) {
+    private func handleInterruptionOnAudioQueue(typeRaw: UInt) {
         lock.lock()
         let started = isStarted
         lock.unlock()
@@ -631,7 +795,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         guard let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
         switch type {
         case .began:
-            stopPlayback()
+            stopPlaybackOnAudioQueue()
             onPlaybackIdle?()
         case .ended:
             let session = AVAudioSession.sharedInstance()
@@ -644,10 +808,22 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             hasExternalOutput = hasExternal
             lock.unlock()
             onRouteChange?(hasExternal)
-            ensureEngineRunning()
+            ensureEngineRunningOnAudioQueue()
         @unknown default:
             break
         }
+    }
+
+    private func emitLevel(_ value: Float, force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if !force && value > 0 && (now - lastLevelEmitUptime) < levelEmitInterval {
+            lock.unlock()
+            return
+        }
+        lastLevelEmitUptime = now
+        lock.unlock()
+        onLevel?(value)
     }
 
     private static func detectExternalOutput(session: AVAudioSession) -> Bool {
@@ -673,7 +849,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
               !resampled.pcm.isEmpty else {
             return
         }
-        queue.async { [weak self] in
+        vadQueue.async { [weak self] in
             self?.processOnQueue(pcm: resampled.pcm, rms: resampled.rms, blockMs: resampled.blockMs)
         }
     }
@@ -825,14 +1001,14 @@ private final class VoiceDuplexIO: @unchecked Sendable {
                 let alpha: Float = rms < noiseFloor ? 0.20 : 0.05
                 noiseFloor = min(0.055, max(0.002, noiseFloor * (1 - alpha) + rms * alpha))
             }
-            onLevel?(0)
+            emitLevel(0, force: true)
             return
         }
 
         let speechStartThreshold = max(0.015, min(0.085, noiseFloor * 2.4 + 0.008))
         let silenceFloorThreshold = max(0.009, min(0.065, noiseFloor * 1.45 + 0.004))
         let normalizedLevel = min(1.0, max(0, (rms - noiseFloor * 0.8) * 10.0))
-        onLevel?(normalizedLevel)
+        emitLevel(normalizedLevel, force: false)
 
         if !inSpeech {
             if rms < speechStartThreshold {
@@ -1049,12 +1225,17 @@ final class VoiceCallManager {
             }
 
             do {
-                let hasExt = try duplex.start()
+                let hasExt = try await duplex.start()
+                guard self.isActive else {
+                    duplex.stopAll()
+                    return
+                }
                 self.hasExternalOutput = hasExt
                 self.io = duplex
                 self.phase = .listening
                 Haptics.soft()
             } catch {
+                guard self.isActive else { return }
                 self.errorMessage = error.localizedDescription
                 self.phase = .error(error.localizedDescription)
             }
