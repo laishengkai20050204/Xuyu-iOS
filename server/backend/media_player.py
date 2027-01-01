@@ -16,6 +16,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -45,7 +46,9 @@ _ALLOWED_ACTIONS = {"play", "enqueue", "pause", "resume", "stop", "next", "prev"
 
 
 def _clean_text(raw: Any) -> str:
-    s = html.unescape(str(raw or "")).replace("\xa0", " ").strip()
+    s = str(raw or "")
+    s = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    s = html.unescape(s).replace("\xa0", " ").strip()
     return " ".join(s.split())
 
 

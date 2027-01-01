@@ -257,6 +257,7 @@ final class SpeechRecognizer: ObservableObject {
     private var lastConfig: APIConfig?
     private var lastHint: String = ""
     private var isStarting = false
+    private var ownsAudioSession = false
     private var pendingFinish: (config: APIConfig, hint: String)?
 
     func start(config: APIConfig? = nil, hint: String = "") {
@@ -353,7 +354,7 @@ final class SpeechRecognizer: ObservableObject {
         let peak = capture?.stop() ?? -160.0
         capture = nil
         recordingStartedAt = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        releaseAudioSessionIfOwned()
 
         guard let url,
               let data = try? Data(contentsOf: url),
@@ -422,6 +423,7 @@ final class SpeechRecognizer: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
         try session.setActive(true, options: .notifyOthersOnDeactivation)
+        ownsAudioSession = true
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("xuyu-stt-\(UUID().uuidString).wav")
@@ -554,7 +556,17 @@ final class SpeechRecognizer: ObservableObject {
         }
         recordingURL = nil
         recordingStartedAt = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        releaseAudioSessionIfOwned()
+    }
+
+    private func releaseAudioSessionIfOwned() {
+        guard ownsAudioSession else { return }
+        ownsAudioSession = false
+        if PhoneMediaPlayer.shared.isPlaying {
+            PhoneMediaPlayer.shared.restorePlaybackSessionIfNeeded()
+        } else {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated private static func requestMicPermission() async -> Bool {

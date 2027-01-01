@@ -48,6 +48,41 @@ ALLOWED_AUDIO_MIMES = {
 
 _EMPTY_SENTINEL = "[EMPTY]"
 
+_NON_SPEECH_EVENTS = {
+    "<|BGM|>",
+    "<|Applause|>",
+    "<|Laughter|>",
+    "<|Cry|>",
+    "<|Sneeze|>",
+    "<|Cough|>",
+}
+
+_SHORT_EN_HALLUCINATIONS = {
+    "i", "a", "an", "the", "uh", "um", "ah", "oh", "eh", "er",
+    "mm", "hm", "hmm", "ye", "ya", "yeah", "yea", "yo", "so",
+    "it", "to", "of", "in", "on", "at", "or", "is", "be",
+    "my", "me", "we", "he", "she", "you", "and", "but", "for",
+    "hey", "hi", "thank you", "thanks",
+}
+
+_SHORT_ZH_FILLERS = {"嗯", "啊", "哦", "呃", "唉", "额", "哈", "呵"}
+
+
+def _is_noise_hallucination(text: str, duration_sec: float, rms: float, event: str = "") -> bool:
+    """过滤 SenseVoiceSmall(auto) 在短噪声、音乐外放泄露下常见的单字母/虚词幻觉。"""
+    core = (text or "").strip(" 。.,，！!？?~…·'\"“”‘’「」").strip()
+    if not core:
+        return True
+    if event in _NON_SPEECH_EVENTS and (duration_sec < 2.5 or len(core) <= 6):
+        return True
+    if core.isascii() and len(core) == 1:
+        return True
+    if duration_sec <= 1.8 and core.lower() in _SHORT_EN_HALLUCINATIONS:
+        return True
+    if duration_sec <= 1.2 and rms < 0.028 and core in _SHORT_ZH_FILLERS:
+        return True
+    return False
+
 _ASR_SYSTEM = (
     "你是一个极高精度的多语言语音转写引擎（中英混输、技术术语、口语纠错）。"
     "请仔细听取音频，将用户说的话准确转写为文字。\n"
@@ -294,8 +329,15 @@ def call_local_sense_voice(audio_bytes: bytes) -> tuple[str, str]:
             stream.accept_waveform(sample_rate, chunk)
             recognizer.decode_stream(stream)
             piece = _clean_transcript(getattr(stream.result, "text", "") or "")
-            if piece:
-                texts.append(piece)
+            if not piece:
+                continue
+            chunk_dur = float(chunk.size) / float(max(1, sample_rate))
+            chunk_rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            event = str(getattr(stream.result, "event", "") or "")
+            if _is_noise_hallucination(piece, chunk_dur, chunk_rms, event):
+                log(f"[stt] 过滤疑似幻觉/噪声片段: {piece!r} dur={chunk_dur:.2f}s rms={chunk_rms:.4f} event={event or '-'}")
+                continue
+            texts.append(piece)
 
     global _local_last_used
     with _local_lock:

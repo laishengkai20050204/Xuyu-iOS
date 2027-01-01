@@ -76,6 +76,13 @@ struct VoiceCallView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
 
+                if PhoneMediaPlayer.shared.currentTrack != nil {
+                    PhoneMediaMiniBar(showInlineVolume: true)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 Spacer(minLength: 12)
 
                 acousticOrb
@@ -114,6 +121,17 @@ struct VoiceCallView: View {
         .animation(.easeOut(duration: 0.2), value: toolSteps.count)
         .animation(.easeOut(duration: 0.2), value: turnCards.count)
         .animation(.easeOut(duration: 0.2), value: turnArtifacts.count)
+        .animation(.easeOut(duration: 0.2), value: PhoneMediaPlayer.shared.currentTrack != nil)
+        .sheet(isPresented: Binding(
+            get: { PhoneMediaPlayer.shared.showSheet },
+            set: { PhoneMediaPlayer.shared.showSheet = $0 }
+        )) {
+            NowPlayingSheet()
+                .tint(Theme.accent)
+                .preferredColorScheme(settings.appearanceMode.colorScheme)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     @ViewBuilder

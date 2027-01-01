@@ -57,6 +57,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private var autoVAD = true
     private var bargeInMode = false
     private var capturingEnabled = true
+    private var musicPlaying = false
     private var inSpeech = false
     private var speechAccumMs: Double = 0
     private var silenceAccumMs: Double = 0
@@ -70,10 +71,10 @@ private final class VoiceDuplexIO: @unchecked Sendable {
     private var utterancePCM = Data()
 
     private let targetCaptureSR: Double = 16_000
-    private let speechStartMs: Double = 150
+    private let speechStartMs: Double = 200
     private let silenceEndMs: Double = 850
     private let maxUtteranceMs: Double = 30_000
-    private let cooldownMs: Double = 300
+    private let cooldownMs: Double = 450
     private let aecGraceSeconds: TimeInterval = 0.45
     private let levelEmitInterval: TimeInterval = 0.05
     private let preRollMaxBytes = 16_000 * 2 * 300 / 1000 // 300ms @ 16kHz Int16 mono
@@ -127,7 +128,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         try session.setCategory(
             .playAndRecord,
             mode: .videoChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
+            options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
         )
         try? session.setPreferredIOBufferDuration(0.010)
         try session.setActive(true, options: [])
@@ -230,6 +231,13 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             self.bargeInMode = value
             self.bargeAccumMs = 0
             if value { self.resetUtteranceOnQueue() }
+        }
+    }
+
+    func setMusicPlaying(_ value: Bool) {
+        vadQueue.async { [weak self] in
+            guard let self else { return }
+            self.musicPlaying = value
         }
     }
 
@@ -503,7 +511,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         emitLevel(0, force: true)
     }
 
-    func stopAll() {
+    func stopAll(keepAudioSessionActive: Bool = false) {
         removeObservers()
 
         lock.lock()
@@ -514,11 +522,11 @@ private final class VoiceDuplexIO: @unchecked Sendable {
 
         // 强捕获 self，确保 endCall() 置空 io 后引擎清理与会话释放仍完整执行
         Self.audioControlQueue.async {
-            self.stopAllOnAudioQueue()
+            self.stopAllOnAudioQueue(keepAudioSessionActive: keepAudioSessionActive)
         }
     }
 
-    private func stopAllOnAudioQueue() {
+    private func stopAllOnAudioQueue(keepAudioSessionActive: Bool) {
         idleWatchdog?.cancel()
         idleWatchdog = nil
         configChangeWorkItem?.cancel()
@@ -544,7 +552,7 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             engine.detach(playerNode)
             playerAttached = false
         }
-        if Self.activeSessionCounter == sessionToken {
+        if !keepAudioSessionActive && Self.activeSessionCounter == sessionToken {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -1005,7 +1013,12 @@ private final class VoiceDuplexIO: @unchecked Sendable {
             return
         }
 
-        let speechStartThreshold = max(0.015, min(0.085, noiseFloor * 2.4 + 0.008))
+        lock.lock()
+        let hasExt = hasExternalOutput
+        lock.unlock()
+        let speechStartThreshold: Float = (musicPlaying && !hasExt)
+            ? max(0.036, min(0.11, noiseFloor * 2.8 + 0.016))
+            : max(0.015, min(0.085, noiseFloor * 2.4 + 0.008))
         let silenceFloorThreshold = max(0.009, min(0.065, noiseFloor * 1.45 + 0.004))
         let normalizedLevel = min(1.0, max(0, (rms - noiseFloor * 0.8) * 10.0))
         emitLevel(normalizedLevel, force: false)
@@ -1078,8 +1091,8 @@ private final class VoiceDuplexIO: @unchecked Sendable {
         resetUtteranceOnQueue()
         preRoll.removeAll(keepingCapacity: false)
         preRollBytes = 0
-        // 过滤极短杂音 (< 250ms @ 16kHz Int16 mono = 8000 bytes)
-        guard pcm.count >= 8000 else { return }
+        // 过滤极短杂音 (< 400ms @ 16kHz Int16 mono = 12800 bytes)
+        guard pcm.count >= 12_800 else { return }
         let wav = Self.wrapWAV(pcm: pcm, sampleRate: 16_000)
         onUtterance?(wav)
     }
@@ -1230,6 +1243,10 @@ final class VoiceCallManager {
                     duplex.stopAll()
                     return
                 }
+                duplex.setMusicPlaying(PhoneMediaPlayer.shared.isPlaying)
+                PhoneMediaPlayer.shared.onPlayingStateChanged = { [weak self] playing in
+                    self?.io?.setMusicPlaying(playing)
+                }
                 self.hasExternalOutput = hasExt
                 self.io = duplex
                 self.phase = .listening
@@ -1269,10 +1286,12 @@ final class VoiceCallManager {
         guard isActive else { return }
         isActive = false
         UIApplication.shared.isIdleTimerDisabled = false
-        PhoneMediaPlayer.shared.setVoiceCallActive(false)
+        PhoneMediaPlayer.shared.onPlayingStateChanged = nil
+        let keepMusic = PhoneMediaPlayer.shared.isPlaying
         cancelCurrentTurn(stopBackendRun: true)
-        io?.stopAll()
+        io?.stopAll(keepAudioSessionActive: keepMusic)
         io = nil
+        PhoneMediaPlayer.shared.setVoiceCallActive(false)
         lastTurnRunID = nil
         audioLevel = 0
         userSpeaking = false

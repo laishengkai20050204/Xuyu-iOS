@@ -16,12 +16,20 @@ final class PhoneMediaPlayer {
     var currentTrack: MediaTrackDTO? = nil
     var queue: [MediaTrackDTO] = []
     var currentIndex: Int = -1
-    var isPlaying: Bool = false
+    var isPlaying: Bool = false {
+        didSet {
+            if oldValue != isPlaying {
+                onPlayingStateChanged?(isPlaying)
+            }
+        }
+    }
     var position: Double = 0
     var duration: Double = 0
     var volume: Float = 0.85
     var showSheet: Bool = false
     var errorMessage: String = ""
+    var onPlayingStateChanged: ((Bool) -> Void)?
+    var isVoiceCallActive: Bool { voiceCallActive }
 
     private var player: AVPlayer?
     private var timeObserver: Any?
@@ -76,12 +84,28 @@ final class PhoneMediaPlayer {
     }
 
     func setVoiceCallActive(_ active: Bool) {
+        let wasActive = voiceCallActive
         voiceCallActive = active
         applyEffectiveVolume()
         if !active {
             voiceAISpeaking = false
             flushDeferredPlayIfReady()
+            if wasActive && isPlaying {
+                restorePlaybackSessionIfNeeded()
+            }
         }
+    }
+
+    func restorePlaybackSessionIfNeeded() {
+        guard !voiceCallActive, isPlaying else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [])
+        try? session.setActive(true, options: [])
+        applyEffectiveVolume()
+        if player?.timeControlStatus != .playing {
+            player?.play()
+        }
+        updateNowPlayingInfo()
     }
 
     func setVoiceAISpeaking(_ speaking: Bool) {
@@ -101,8 +125,18 @@ final class PhoneMediaPlayer {
     }
 
     private func applyEffectiveVolume() {
-        let effective: Float = (voiceCallActive && voiceAISpeaking) ? min(volume, 0.14) : volume
-        player?.volume = effective
+        guard let player else { return }
+        let base = max(0.0, min(1.0, volume))
+        if base <= 0.005 {
+            player.isMuted = true
+            player.volume = 0
+            return
+        }
+        player.isMuted = false
+        // 通话中 AI 说话时按比例闪避，保证拖动音量条任何时候都有明显实时变化
+        let scaled = (voiceCallActive && voiceAISpeaking) ? (base * 0.28) : base
+        let perceptual = powf(scaled, 1.5)
+        player.volume = max(0.01, min(1.0, perceptual))
     }
 
     // MARK: - 指令执行总线（支持 SSE 内联与轮询去重）
@@ -218,6 +252,7 @@ final class PhoneMediaPlayer {
                             self.duration = ds
                         }
                     }
+                    self.applyEffectiveVolume()
                     self.updateNowPlayingInfo()
                     self.maybeReportState()
                 }
@@ -421,9 +456,10 @@ final class PhoneMediaPlayer {
     }
 }
 
-/// 顶部紧凑迷你播放条（仅在当前有播放音轨时显示，轻点展开完整播放控制 Sheet）。
+/// 顶部紧凑迷你播放条（仅在当前有播放音轨时显示，轻点展开完整播放控制 Sheet；通话页可内联音量条）。
 struct PhoneMediaMiniBar: View {
     var media = PhoneMediaPlayer.shared
+    var showInlineVolume: Bool = false
 
     private var progress: Double {
         guard media.duration > 0 else { return 0 }
@@ -505,6 +541,39 @@ struct PhoneMediaMiniBar: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
 
+                if showInlineVolume {
+                    HStack(spacing: 8) {
+                        Button {
+                            Haptics.selection()
+                            media.setVolume(media.volume <= 0.01 ? 0.65 : 0)
+                        } label: {
+                            Image(systemName: media.volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.secondaryInk)
+                                .frame(width: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(media.volume <= 0.01 ? "取消静音" : "静音音乐")
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(media.volume) },
+                                set: { media.setVolume(Float($0)) }
+                            ),
+                            in: 0...1
+                        )
+                        .tint(Theme.accent)
+                        .controlSize(.mini)
+
+                        Text("\(Int((media.volume * 100).rounded()))%")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Theme.tertiaryInk)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 7)
+                }
+
                 GeometryReader { geo in
                     Rectangle()
                         .fill(Theme.accent.opacity(0.65))
@@ -514,7 +583,7 @@ struct PhoneMediaMiniBar: View {
                 .frame(height: 1.5)
                 .background(Theme.hairline.opacity(0.4))
             }
-            .background(Theme.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -525,7 +594,7 @@ struct PhoneMediaMiniBar: View {
     }
 }
 
-/// 完整正在播放控制面板（支持进度拖拽、上下首、音量调节与队列切换）。
+/// 完整正在播放控制面板（紧凑布局：音量条位于舒适居中位置，远离底部 Home 条）。
 struct NowPlayingSheet: View {
     var media = PhoneMediaPlayer.shared
     @Environment(\.dismiss) private var dismiss
@@ -539,114 +608,161 @@ struct NowPlayingSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 22) {
+            ScrollView {
                 if let track = media.currentTrack {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(Theme.surfaceSubtle)
-                            .frame(width: 168, height: 168)
-                        Image(systemName: "music.note")
-                            .font(.system(size: 54, weight: .light))
-                            .foregroundStyle(Theme.ink.opacity(0.75))
-                    }
-                    .padding(.top, 8)
-
-                    VStack(spacing: 6) {
-                        Text(track.title)
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                        Text(track.artist.isEmpty ? "絮语内置播放器" : track.artist)
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.secondaryInk)
-                    }
-                    .padding(.horizontal, 24)
-
-                    VStack(spacing: 4) {
-                        Slider(
-                            value: Binding(
-                                get: { scrubbing ? scrubValue : media.position },
-                                set: { v in
-                                    scrubValue = v
-                                    scrubbing = true
-                                }
-                            ),
-                            in: 0...max(1, media.duration),
-                            onEditingChanged: { editing in
-                                if !editing {
-                                    media.seek(to: scrubValue)
-                                    scrubbing = false
-                                }
+                    VStack(spacing: 18) {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(Theme.surfaceSubtle)
+                                    .frame(width: 58, height: 58)
+                                Image(systemName: media.isPlaying ? "waveform" : "music.note")
+                                    .font(.system(size: 24, weight: .medium))
+                                    .foregroundStyle(Theme.ink.opacity(0.85))
+                                    .symbolEffect(.variableColor.iterative, isActive: media.isPlaying)
                             }
-                        )
-                        .tint(Theme.accent)
 
-                        HStack {
-                            Text(fmt(scrubbing ? scrubValue : media.position))
-                            Spacer()
-                            Text(fmt(media.duration))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(track.title)
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(2)
+                                Text(track.artist.isEmpty ? "絮语内置播放器" : track.artist)
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(Theme.tertiaryInk)
-                    }
-                    .padding(.horizontal, 24)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
 
-                    HStack(spacing: 36) {
-                        Button {
-                            Haptics.selection()
-                            media.prev()
-                        } label: {
-                            Image(systemName: "backward.fill")
-                                .font(.system(size: 24))
-                                .foregroundStyle(Theme.ink)
-                        }
-                        .buttonStyle(.plain)
+                        VStack(spacing: 4) {
+                            Slider(
+                                value: Binding(
+                                    get: { scrubbing ? scrubValue : media.position },
+                                    set: { v in
+                                        scrubValue = v
+                                        scrubbing = true
+                                    }
+                                ),
+                                in: 0...max(1, media.duration),
+                                onEditingChanged: { editing in
+                                    if !editing {
+                                        media.seek(to: scrubValue)
+                                        scrubbing = false
+                                    }
+                                }
+                            )
+                            .tint(Theme.accent)
 
-                        Button {
-                            Haptics.tap()
-                            media.togglePlayPause()
-                        } label: {
-                            Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 26))
-                                .foregroundStyle(Theme.onAccent)
-                                .frame(width: 64, height: 64)
-                                .background(Theme.accent, in: Circle())
-                        }
-                        .buttonStyle(PressableStyle(scale: 0.94))
-
-                        Button {
-                            Haptics.selection()
-                            media.next()
-                        } label: {
-                            Image(systemName: "forward.fill")
-                                .font(.system(size: 24))
-                                .foregroundStyle(Theme.ink)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    HStack(spacing: 10) {
-                        Image(systemName: "speaker.fill")
-                            .font(.system(size: 12))
+                            HStack {
+                                Text(fmt(scrubbing ? scrubValue : media.position))
+                                Spacer()
+                                Text(fmt(media.duration))
+                            }
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(Theme.tertiaryInk)
-                        Slider(
-                            value: Binding(
-                                get: { Double(media.volume) },
-                                set: { media.setVolume(Float($0)) }
-                            ),
-                            in: 0...1
-                        )
-                        .tint(Theme.ink)
-                        Image(systemName: "speaker.wave.3.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.tertiaryInk)
-                    }
-                    .padding(.horizontal, 28)
+                        }
+                        .padding(.horizontal, 20)
 
-                    if media.queue.count > 1 {
-                        List {
-                            Section("播放队列（\(media.queue.count)）") {
+                        HStack(spacing: 38) {
+                            Button {
+                                Haptics.selection()
+                                media.prev()
+                            } label: {
+                                Image(systemName: "backward.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(Theme.ink)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.tap()
+                                media.togglePlayPause()
+                            } label: {
+                                Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(Theme.onAccent)
+                                    .frame(width: 56, height: 56)
+                                    .background(Theme.accent, in: Circle())
+                            }
+                            .buttonStyle(PressableStyle(scale: 0.94))
+
+                            Button {
+                                Haptics.selection()
+                                media.next()
+                            } label: {
+                                Image(systemName: "forward.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(Theme.ink)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label("音乐音量", systemImage: media.volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.ink)
+                                Spacer()
+                                Text("\(Int((media.volume * 100).rounded()))%")
+                                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+
+                            HStack(spacing: 12) {
+                                Button {
+                                    Haptics.selection()
+                                    media.setVolume(media.volume <= 0.01 ? 0.65 : 0)
+                                } label: {
+                                    Image(systemName: media.volume <= 0.01 ? "speaker.slash.fill" : "speaker.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.tertiaryInk)
+                                        .frame(width: 24, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(media.volume <= 0.01 ? "取消静音" : "静音音乐")
+
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(media.volume) },
+                                        set: { media.setVolume(Float($0)) }
+                                    ),
+                                    in: 0...1
+                                )
+                                .tint(Theme.accent)
+
+                                Image(systemName: "speaker.wave.3.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                    .frame(width: 22, alignment: .trailing)
+                            }
+
+                            if media.isVoiceCallActive {
+                                Text("通话中 AI 说话时会自动轻声闪避")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                        }
+                        .padding(.horizontal, 20)
+
+                        if media.queue.count > 1 {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text("播放队列（\(media.queue.count)）")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, 12)
+                                    .padding(.bottom, 6)
+
                                 ForEach(Array(media.queue.enumerated()), id: \.element.id) { idx, qTrack in
                                     Button {
                                         media.playNow(track: qTrack, baseURL: media.currentBaseURL)
@@ -656,10 +772,12 @@ struct NowPlayingSheet: View {
                                                 Text(qTrack.title)
                                                     .font(.system(size: 14, weight: idx == media.currentIndex ? .semibold : .regular))
                                                     .foregroundStyle(idx == media.currentIndex ? Theme.accent : Theme.ink)
+                                                    .lineLimit(1)
                                                 if !qTrack.artist.isEmpty {
                                                     Text(qTrack.artist)
                                                         .font(.system(size: 12))
                                                         .foregroundStyle(Theme.tertiaryInk)
+                                                        .lineLimit(1)
                                                 }
                                             }
                                             Spacer()
@@ -668,17 +786,30 @@ struct NowPlayingSheet: View {
                                                     .foregroundStyle(Theme.accent)
                                             }
                                         }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if idx < media.queue.count - 1 {
+                                        Divider().padding(.leading, 14)
                                     }
                                 }
                             }
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.7)
+                            }
+                            .padding(.horizontal, 20)
                         }
-                        .listStyle(.insetGrouped)
-                    } else {
-                        Spacer()
                     }
+                    .padding(.bottom, 32)
                 } else {
                     Text("当前没有正在播放的音频")
                         .foregroundStyle(Theme.secondaryInk)
+                        .padding(.top, 60)
                 }
             }
             .background(Theme.background)

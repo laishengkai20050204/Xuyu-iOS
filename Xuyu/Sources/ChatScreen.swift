@@ -335,13 +335,14 @@ struct ChatScreen: View {
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
             }
             .sheet(isPresented: Binding(
-                get: { PhoneMediaPlayer.shared.showSheet },
+                get: { !showVoiceCall && PhoneMediaPlayer.shared.showSheet },
                 set: { PhoneMediaPlayer.shared.showSheet = $0 }
             )) {
                 NowPlayingSheet()
                     .tint(Theme.accent)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
                     .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
         }
     }

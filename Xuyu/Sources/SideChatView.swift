@@ -116,7 +116,9 @@ struct SideChatDrawer: View {
         .onChange(of: sessionKey) { _, _ in
             clipboardJob = nil
             pendingAttachments.removeAll()
-            speech.cancel()
+            if speech.isActive || speech.errorMessage != nil {
+                speech.cancel()
+            }
             isHoldRecording = false
             slideToCancel = false
         }
