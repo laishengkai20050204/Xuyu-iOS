@@ -62,6 +62,8 @@ _SHORT_EN_HALLUCINATIONS = {
     "mm", "hm", "hmm", "ye", "ya", "yeah", "yea", "yo", "so",
     "it", "to", "of", "in", "on", "at", "or", "is", "be",
     "my", "me", "we", "he", "she", "you", "and", "but", "for",
+    "do", "by", "as", "up", "if", "us", "am", "wa", "la", "da",
+    "ha", "na", "ta", "ma", "pa", "ba",
     "hey", "hi", "thank you", "thanks",
 }
 

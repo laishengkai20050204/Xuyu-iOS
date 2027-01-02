@@ -317,6 +317,13 @@ def _search_kuwo(query: str) -> dict[str, Any] | None:
             cover = "https://" + cover[7:]
         tid = _safe_track_id(f"kuwo:{rid}")
         path, size = _download_to_cache(play_url, tid, ext="mp3", referer="http://www.kuwo.cn/")
+        if not _is_full_audio(size, dur):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            log(f"[media] kuwo skipped truncated download rid={rid} size={size} dur={dur}")
+            continue
         return {
             "id": tid,
             "title": title,

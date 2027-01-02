@@ -133,6 +133,105 @@ class TestVoiceAndMedia(unittest.TestCase):
         self.assertEqual(cmds[3]["index"], 1)
         self.assertEqual(cmds[4]["index"], 1)
 
+    def test_noise_hallucination_filter(self) -> None:
+        from backend.speech_transcriber import _is_noise_hallucination
+
+        self.assertTrue(_is_noise_hallucination("Do.", 0.8, 0.01))
+        self.assertTrue(_is_noise_hallucination("I.", 0.6, 0.01))
+        self.assertTrue(_is_noise_hallucination("la", 0.5, 0.01))
+        self.assertFalse(_is_noise_hallucination("OK", 0.8, 0.02))
+        self.assertFalse(_is_noise_hallucination("晴天", 0.8, 0.02))
+
+    def test_voice_ws_preserves_in_flight_turn_on_noise(self) -> None:
+        import asyncio
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from backend import voice_ws
+
+        class FakeWS:
+            def __init__(self) -> None:
+                self.sent = []
+
+            async def send(self, data) -> None:
+                self.sent.append(data)
+
+        class FakeStore:
+            def __init__(self) -> None:
+                self.aborted = []
+                self.stopped = []
+
+            async def abort_unspoken_voice_turn(self, run_id: str) -> bool:
+                self.aborted.append(run_id)
+                return True
+
+            async def request_stop(self, run_id: str) -> None:
+                self.stopped.append(run_id)
+
+        async def _scenario() -> None:
+            ws = FakeWS()
+            store = FakeStore()
+            with patch.object(voice_ws, "_create_vad", return_value=None), patch.object(
+                voice_ws, "_get_online_recognizer", return_value=None
+            ):
+                sess = voice_ws.VoiceWSSession(ws, SimpleNamespace(id="u_test"), store)
+
+            cancelled_first = False
+
+            async def fake_first_turn():
+                nonlocal cancelled_first
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    cancelled_first = True
+                    raise
+
+            sess.turn_counter = 1
+            sess.latest_turn_gen = 1
+            sess.active_turn_id = 1
+            sess.active_run_id = "run-1"
+            sess.active_turn_text = "今天天气怎么样？"
+            sess.last_commit_text = "今天天气怎么样？"
+            sess.last_commit_ts = voice_ws.time.monotonic()
+            sess.ai_emitted_audio = False
+            sess.active_cancel_event = threading.Event()
+            sess.active_turn_task = asyncio.create_task(fake_first_turn())
+            await asyncio.sleep(0)
+
+            # 1) Short <300ms VAD blip must NOT cancel in-flight turn
+            sess.in_speech = True
+            sess.utterance_pcm = bytearray(b"\x01\x00" * 1000)  # ~62ms
+            await sess._commit_utterance(forced=False)
+            await asyncio.sleep(0.02)
+            self.assertFalse(cancelled_first)
+            self.assertEqual(store.aborted, [])
+
+            # 2) Longer noise filtered out by SenseVoice ("") must NOT cancel in-flight turn
+            with patch.object(voice_ws, "call_local_sense_voice", return_value=("", "local")):
+                await sess._verify_and_dispatch_utterance(b"wav", "")
+            self.assertFalse(cancelled_first)
+            self.assertEqual(store.aborted, [])
+            self.assertEqual(sess.active_turn_text, "今天天气怎么样？")
+
+            # 3) Genuine continuation within merge window cancels (abort_db=True) and merges
+            dispatched = []
+
+            async def fake_run_turn(turn_id, final_text, merged, cancel_ev):
+                dispatched.append((turn_id, final_text, merged))
+
+            sess._run_turn = fake_run_turn  # type: ignore[method-assign]
+            with patch.object(voice_ws, "call_local_sense_voice", return_value=("我在厦门。", "local")):
+                await sess._verify_and_dispatch_utterance(b"wav", "我在厦门")
+            await asyncio.sleep(0.02)
+            self.assertTrue(cancelled_first)
+            self.assertEqual(store.aborted, ["run-1"])
+            self.assertEqual(dispatched, [(2, "今天天气怎么样，我在厦门。", True)])
+
+            await sess.close()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

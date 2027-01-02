@@ -43,7 +43,7 @@ _MIN_UTTERANCE_BYTES = int(_SAMPLE_RATE * 0.30) * _BYTES_PER_SAMPLE  # 300ms min
 _MAX_UTTERANCE_BYTES = int(_SAMPLE_RATE * 28.0) * _BYTES_PER_SAMPLE  # 28s max turn
 _DECODE_STEP_SAMPLES = 1600  # 100ms step for streaming partial decode
 _AEC_GRACE_SEC = 0.40
-_BARGE_IN_SEC = 0.22
+_BARGE_IN_SEC = 0.28
 _MERGE_WINDOW_SEC = 5.5
 
 _INCOMPLETE_SUFFIXES = (
@@ -227,9 +227,12 @@ class VoiceWSSession:
         self.noise_floor = 0.008
 
         # Turn & playback lifecycle
+        self._dispatch_lock = asyncio.Lock()
+        self._dispatch_tasks: set[asyncio.Task] = set()
         self.turn_counter = 0
         self.latest_turn_gen = 0
         self.active_turn_id = 0
+        self.active_turn_text = ""
         self.active_run_id: str | None = None
         self.active_turn_task: asyncio.Task | None = None
         self.active_cancel_event: threading.Event | None = None
@@ -281,11 +284,15 @@ class VoiceWSSession:
             await self.close()
 
     async def close(self) -> None:
-        if self._closed and self.active_turn_task is None:
+        if self._closed and self.active_turn_task is None and not self._dispatch_tasks:
             return
         self._closed = True
         if self.playback_clear_task is not None and not self.playback_clear_task.done():
             self.playback_clear_task.cancel()
+        for t in list(self._dispatch_tasks):
+            if not t.done():
+                t.cancel()
+        self._dispatch_tasks.clear()
         await self._cancel_active_turn(stop_backend=True, abort_db=False)
         self.online_stream = None
         self.vad = None
@@ -492,6 +499,9 @@ class VoiceWSSession:
             if self.music_playing and rms < 0.028:
                 self.barge_sec = max(0.0, self.barge_sec - chunk_sec * 0.5)
                 return
+            if not self.music_playing and rms < 0.015:
+                self.barge_sec = max(0.0, self.barge_sec - chunk_sec * 0.5)
+                return
             if has_voice:
                 self.barge_sec += chunk_sec
                 if self.barge_sec >= _BARGE_IN_SEC:
@@ -512,25 +522,8 @@ class VoiceWSSession:
             if has_voice:
                 self.speech_sec += chunk_sec
                 if self.speech_sec >= 0.096:
-                    # 续句合并：AI 还没开口播音时用户又继续补充，自动撤回半截轮次并拼接
-                    if (
-                        self.active_turn_task is not None
-                        and not self.active_turn_task.done()
-                        and not self.ai_emitted_audio
-                        and (now - self.last_commit_ts) <= _MERGE_WINDOW_SEC
-                        and self.last_commit_text
-                    ):
-                        prev_text = self.last_commit_text
-                        await self._cancel_active_turn(stop_backend=True, abort_db=True)
-                        self.merged_prefix = prev_text
-                        log(f"[voice-ws] user={self.user.id} 续句合并启动 prefix={prev_text!r}")
-                    elif (
-                        self.active_turn_task is not None
-                        and not self.active_turn_task.done()
-                        and not self.ai_emitted_audio
-                    ):
-                        await self._cancel_active_turn(stop_backend=True, abort_db=False)
-                        self.merged_prefix = ""
+                    # 绝不在原始 VAD 触发时立即取消正在思考/精修的上一轮！
+                    # 等新语音经过 SenseVoice 确认为真实人声后，再决定续句合并或替换。
                     await self._enter_speech_with_preroll(chunk_bytes, samples)
             else:
                 self.speech_sec = max(0.0, self.speech_sec - chunk_sec * 0.5)
@@ -541,8 +534,7 @@ class VoiceWSSession:
         new_partial = self._feed_online_decode(samples, flush_decode=False)
         if new_partial and new_partial != self.last_partial:
             self.last_partial = new_partial
-            display = _merge_utterances(self.merged_prefix, new_partial) if self.merged_prefix else new_partial
-            await self.send_json({"type": "user_partial", "text": display})
+            await self._maybe_emit_partial(new_partial)
 
         if len(self.utterance_pcm) >= _MAX_UTTERANCE_BYTES:
             await self._commit_utterance(forced=True)
@@ -556,6 +548,27 @@ class VoiceWSSession:
                 patience = _compute_silence_patience(self.last_partial)
                 if self.silence_sec >= patience:
                     await self._commit_utterance(forced=False)
+
+    def _is_turn_thinking(self) -> bool:
+        return (
+            self.active_turn_task is not None
+            and not self.active_turn_task.done()
+            and not self.ai_emitted_audio
+        )
+
+    async def _maybe_emit_partial(self, partial: str) -> None:
+        p = (partial or "").strip()
+        if not p:
+            return
+        if self._is_turn_thinking():
+            # 思考期间避免单字误触把用户原问题字幕冲掉
+            if len(p) < 2:
+                return
+            within_merge = bool(self.active_turn_text) and (time.monotonic() - self.last_commit_ts) <= _MERGE_WINDOW_SEC
+            display = _merge_utterances(self.active_turn_text, p) if within_merge else p
+        else:
+            display = _merge_utterances(self.merged_prefix, p) if self.merged_prefix else p
+        await self.send_json({"type": "user_partial", "text": display})
 
     async def _enter_speech_with_preroll(self, chunk_bytes: bytes, samples: np.ndarray) -> None:
         self.in_speech = True
@@ -575,39 +588,80 @@ class VoiceWSSession:
             self.last_partial = self._feed_online_decode(pre_samples, flush_decode=True)
         await self.send_json({"type": "vad", "speaking": True})
         if self.last_partial:
-            display = _merge_utterances(self.merged_prefix, self.last_partial) if self.merged_prefix else self.last_partial
-            await self.send_json({"type": "user_partial", "text": display})
+            await self._maybe_emit_partial(self.last_partial)
 
     async def _commit_utterance(self, *, forced: bool) -> None:
         pcm_bytes = bytes(self.utterance_pcm)
         # 冲刷流式识别尾部文字
         stream_text = self._feed_online_decode(np.zeros(0, dtype=np.float32), flush_decode=True)
-        prefix = self.merged_prefix
         self._reset_capture_state(clear_merge=True)
         await self.send_json({"type": "vad", "speaking": False})
 
         if not forced and len(pcm_bytes) < _MIN_UTTERANCE_BYTES:
-            if prefix:
-                # 极短误触不丢掉前半句
-                self.merged_prefix = prefix
+            # 极短误触直接忽略，正在思考/精修的上一轮不受任何影响
             return
 
         wav_bytes = _wrap_wav(pcm_bytes, _SAMPLE_RATE)
-        self.turn_counter += 1
-        turn_id = self.turn_counter
-        self.latest_turn_gen = turn_id
-        cancel_ev = threading.Event()
-        self.active_turn_id = turn_id
-        self.active_cancel_event = cancel_ev
-        self.ai_emitted_audio = False
-        self.ai_speaking = False
-        self.first_audio_ts = 0.0
-        self.estimated_audio_end = 0.0
-        self.last_commit_ts = time.monotonic()
+        task = asyncio.create_task(self._verify_and_dispatch_utterance(wav_bytes, stream_text))
+        self._dispatch_tasks.add(task)
+        task.add_done_callback(self._dispatch_tasks.discard)
 
-        self.active_turn_task = asyncio.create_task(
-            self._finalize_and_run_turn(turn_id, wav_bytes, stream_text, prefix, cancel_ev)
-        )
+    async def _verify_and_dispatch_utterance(self, wav_bytes: bytes, stream_text: str) -> None:
+        refined = ""
+        try:
+            refined, _ = await asyncio.to_thread(call_local_sense_voice, wav_bytes)
+        except Exception as e:
+            log(f"[voice-ws] SenseVoice refine fallback: {type(e).__name__}: {e}")
+            refined = (stream_text or "").strip()
+
+        refined = (refined or "").strip()
+        if self._closed or not refined:
+            # 噪声/幻觉被过滤掉，不碰任何正在进行的轮次
+            return
+
+        async with self._dispatch_lock:
+            if self._closed:
+                return
+            merged = False
+            final_text = refined
+            if self.active_turn_task is not None and not self.active_turn_task.done():
+                if not self.ai_emitted_audio:
+                    prev_text = self.active_turn_text
+                    within_merge = bool(prev_text) and (time.monotonic() - self.last_commit_ts) <= _MERGE_WINDOW_SEC
+                    if within_merge:
+                        await self._cancel_active_turn(stop_backend=True, abort_db=True)
+                        final_text = _merge_utterances(prev_text, refined)
+                        merged = True
+                        log(f"[voice-ws] user={self.user.id} 续句合并 prefix={prev_text!r} + suffix={refined!r}")
+                    else:
+                        await self._cancel_active_turn(stop_backend=True, abort_db=False)
+                        final_text = refined
+                        merged = False
+                else:
+                    old_tid = self.active_turn_id
+                    await self._cancel_active_turn(stop_backend=True, abort_db=False)
+                    self.ai_speaking = False
+                    self.ai_emitted_audio = False
+                    await self.send_json({"type": "barge_in", "turn_id": old_tid})
+                    final_text = refined
+                    merged = False
+
+            self.turn_counter += 1
+            turn_id = self.turn_counter
+            self.latest_turn_gen = turn_id
+            cancel_ev = threading.Event()
+            self.active_turn_id = turn_id
+            self.active_cancel_event = cancel_ev
+            self.active_turn_text = final_text
+            self.last_commit_text = final_text
+            self.last_commit_ts = time.monotonic()
+            self.ai_emitted_audio = False
+            self.ai_speaking = False
+            self.first_audio_ts = 0.0
+            self.estimated_audio_end = 0.0
+            self.active_turn_task = asyncio.create_task(
+                self._run_turn(turn_id, final_text, merged, cancel_ev)
+            )
 
     async def _cancel_active_turn(self, *, stop_backend: bool, abort_db: bool) -> None:
         self.latest_turn_gen += 1
@@ -619,6 +673,7 @@ class VoiceWSSession:
         self.active_turn_task = None
         run_id = self.active_run_id
         self.active_run_id = None
+        self.active_turn_text = ""
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -631,31 +686,16 @@ class VoiceWSSession:
             else:
                 asyncio.create_task(self.store.request_stop(run_id))
 
-    async def _finalize_and_run_turn(
+    async def _run_turn(
         self,
         turn_id: int,
-        wav_bytes: bytes,
-        stream_text: str,
-        prefix: str,
+        final_text: str,
+        merged: bool,
         cancel_ev: threading.Event,
     ) -> None:
         try:
-            refined = ""
-            try:
-                refined, _ = await asyncio.to_thread(call_local_sense_voice, wav_bytes)
-            except Exception as e:
-                log(f"[voice-ws] SenseVoice refine fallback: {type(e).__name__}: {e}")
-                refined = (stream_text or "").strip()
-
             if cancel_ev.is_set() or self._closed or turn_id != self.latest_turn_gen:
                 return
-
-            final_text = _merge_utterances(prefix, refined) if prefix else refined.strip()
-            if not final_text:
-                # 噪声/幻觉被 SenseVoice 过滤掉，保持无缝聆听
-                return
-
-            self.last_commit_text = final_text
             if not self.conv_id:
                 self.conv_id = str(uuid.uuid4())
             if not self.model:
@@ -685,7 +725,7 @@ class VoiceWSSession:
                 "conv_id": self.conv_id,
                 "run_id": run_id,
                 "text": final_text,
-                "merged": bool(prefix),
+                "merged": bool(merged),
             })
 
             saw_audio = False
