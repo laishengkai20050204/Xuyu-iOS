@@ -566,7 +566,10 @@ def _build_dynamic_tool_specs(include_local_tools: bool = False) -> list[dict[st
         {
             "type": "function",
             "name": "play_music",
-            "description": "在用户手机/电脑的絮语内置播放器中搜索并播放单曲、设置或批量追加播放列表，并可同时指定播放模式（支持后台熄屏与锁屏控制）。",
+            "description": (
+                "在用户手机/电脑的絮语内置播放器中搜索并播放单曲、设置或批量追加播放列表，并可同时指定播放模式（支持后台熄屏与锁屏控制）。"
+                "query/queries 必须填具体歌名（或“歌名 歌手”），禁止填“最近热门歌曲/好听的歌”这类泛词；用户要听某歌手热门歌或泛推荐时，由你直接挑选 4–6 首具体代表作填入 queries。"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {

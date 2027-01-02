@@ -414,7 +414,7 @@ def _search_netease(query: str) -> dict[str, Any] | None:
 
 @dataclass
 class _UserMediaState:
-    seq: int = 0
+    seq: int = field(default_factory=lambda: int(time.time() * 1000))
     commands: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
     client_state: dict[str, Any] = field(default_factory=dict)
     play_mode: str = "list_loop"
@@ -546,7 +546,7 @@ class PhoneMediaManager:
     def _enqueue_cmd(self, user_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             u = self._user(user_id)
-            u.seq += 1
+            u.seq = max(u.seq + 1, int(time.time() * 1000))
             entry = dict(cmd)
             entry["seq"] = u.seq
             entry["created_at"] = time.time()

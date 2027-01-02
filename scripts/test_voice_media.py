@@ -42,19 +42,32 @@ class TestVoiceAndMedia(unittest.TestCase):
         self.assertFalse(mgr.verify_stream_sig("abc123", "1000", query["sig"]))
 
     def test_media_command_queue_and_state(self) -> None:
+        import time
+
         mgr = media_player.PhoneMediaManager()
-        self.assertEqual(mgr.current_seq("u_test"), 0)
+        base_seq = mgr.current_seq("u_test")
+        self.assertGreater(base_seq, 1_000_000_000_000)
         ok, msg = mgr.control_music("u_test", "pause")
         self.assertTrue(ok)
         self.assertIn("暂停", msg)
         ok2, _ = mgr.control_music("u_test", "volume", value=60)
         self.assertTrue(ok2)
-        seq, cmds = mgr.get_commands_after("u_test", 0)
-        self.assertEqual(seq, 2)
+        seq, cmds = mgr.get_commands_after("u_test", base_seq)
+        self.assertEqual(len(cmds), 2)
+        self.assertGreater(seq, base_seq)
         self.assertEqual([c["action"] for c in cmds], ["pause", "volume"])
         self.assertAlmostEqual(cmds[1]["volume"], 0.6)
         _, empty = mgr.get_commands_after("u_test", seq)
         self.assertEqual(empty, [])
+
+        # Simulate backend restart: fresh manager must issue strictly larger seq
+        time.sleep(0.005)
+        mgr_restarted = media_player.PhoneMediaManager()
+        ok_r, _ = mgr_restarted.control_music("u_test", "resume")
+        self.assertTrue(ok_r)
+        seq_r, cmds_r = mgr_restarted.get_commands_after("u_test", seq)
+        self.assertEqual([c["action"] for c in cmds_r], ["resume"])
+        self.assertGreater(seq_r, seq)
 
         mgr.update_client_state("u_test", {"playing": True, "title": "晴天", "artist": "周杰伦"})
         ok3, status_msg = mgr.control_music("u_test", "status")
@@ -123,7 +136,8 @@ class TestVoiceAndMedia(unittest.TestCase):
         self.assertEqual(len(mgr.get_client_state("u_pl")["queue"]), 0)
 
         seq, cmds = mgr.get_commands_after("u_pl", 0)
-        self.assertEqual(seq, 6)
+        self.assertEqual(len(cmds), 6)
+        self.assertGreater(seq, 1_000_000_000_000)
         self.assertEqual(
             [c["action"] for c in cmds],
             ["set_playlist", "enqueue_batch", "set_mode", "play_index", "remove_track", "clear_queue"],
@@ -228,6 +242,112 @@ class TestVoiceAndMedia(unittest.TestCase):
             self.assertEqual(store.aborted, ["run-1"])
             self.assertEqual(dispatched, [(2, "今天天气怎么样，我在厦门。", True)])
 
+            await sess.close()
+
+        asyncio.run(_scenario())
+
+    def test_voice_ws_mute_commits_in_progress_speech(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from backend import voice_ws
+
+        class FakeWS:
+            def __init__(self) -> None:
+                self.sent = []
+
+            async def send(self, data) -> None:
+                self.sent.append(data)
+
+        class FakeStore:
+            async def abort_unspoken_voice_turn(self, run_id: str) -> bool:
+                return True
+
+            async def request_stop(self, run_id: str) -> None:
+                pass
+
+        async def _scenario() -> None:
+            with patch.object(voice_ws, "_create_vad", return_value=None), patch.object(
+                voice_ws, "_get_online_recognizer", return_value=None
+            ):
+                sess = voice_ws.VoiceWSSession(FakeWS(), SimpleNamespace(id="u_mute"), FakeStore())
+
+            committed = []
+
+            async def fake_commit(*, forced: bool):
+                committed.append((forced, len(sess.utterance_pcm)))
+                sess._reset_capture_state(clear_merge=True)
+
+            sess._commit_utterance = fake_commit  # type: ignore[method-assign]
+            sess.mode = "call"
+            sess.in_speech = True
+            sess.utterance_pcm = bytearray(b"\x10\x00" * 4000)
+            await sess._apply_mute(True)
+            self.assertTrue(sess.muted)
+            self.assertEqual(committed, [(True, 8000)])
+            await sess.close()
+
+        asyncio.run(_scenario())
+
+    def test_voice_ws_barge_in_injects_unspoken_hint(self) -> None:
+        import asyncio
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from backend import voice_ws
+
+        class FakeWS:
+            def __init__(self) -> None:
+                self.sent = []
+
+            async def send(self, data) -> None:
+                self.sent.append(data)
+
+        class FakeStore:
+            def __init__(self) -> None:
+                self.created = []
+
+            def create_message(self, conv_id: str, body: dict):
+                self.created.append((conv_id, dict(body)))
+                return 200, {"run_id": "run-next"}
+
+            async def abort_unspoken_voice_turn(self, run_id: str) -> bool:
+                return True
+
+            async def request_stop(self, run_id: str) -> None:
+                pass
+
+        async def _scenario() -> None:
+            store = FakeStore()
+            with patch.object(voice_ws, "_create_vad", return_value=None), patch.object(
+                voice_ws, "_get_online_recognizer", return_value=None
+            ):
+                sess = voice_ws.VoiceWSSession(FakeWS(), SimpleNamespace(id="u_barge"), store)
+
+            sess.ai_emitted_audio = True
+            sess.ai_speaking = True
+            sess.first_audio_ts = voice_ws.time.monotonic() - 3.0
+            sess.turn_audio_total_sec = 10.0
+            sess.turn_full_text = "今天天气很好，适合出门散步。另外晚上可能降温，记得多带一件外套。"
+            sess._record_interruption_if_unspoken()
+            self.assertIsNotNone(sess.interrupted_context)
+            self.assertTrue(len(sess.interrupted_context["unspoken"]) >= 4)
+
+            async def empty_stream(*args, **kwargs):
+                if False:
+                    yield ("done", {})
+
+            with patch.object(voice_ws, "stream_run_voice", side_effect=empty_stream):
+                sess.latest_turn_gen = 2
+                await sess._run_turn(2, "帮我把音量调小一点", False, threading.Event())
+
+            self.assertEqual(len(store.created), 1)
+            sys_hint = store.created[0][1].get("system") or ""
+            self.assertIn("上一轮语音播报被打断", sys_hint)
+            self.assertIn("还没来得及说出", sys_hint)
+            self.assertIsNone(sess.interrupted_context)
             await sess.close()
 
         asyncio.run(_scenario())

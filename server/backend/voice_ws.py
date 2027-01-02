@@ -188,6 +188,30 @@ def _merge_utterances(prefix: str, suffix: str) -> str:
     return f"{p}，{s}" if p and s else (p or s)
 
 
+def _split_spoken_unspoken(full_text: str, played_sec: float, total_sec: float) -> tuple[str, str]:
+    text = (full_text or "").strip()
+    if not text or total_sec <= 0.4 or played_sec >= total_sec * 0.90:
+        return text, ""
+    ratio = max(0.0, min(0.92, played_sec / total_sec))
+    cut = int(round(len(text) * ratio))
+    if cut >= len(text):
+        return text, ""
+    bounds = set("，。！？；、,.!?; \n")
+    best = cut
+    best_dist = 9
+    for pos in range(max(0, cut - 8), min(len(text), cut + 9)):
+        if text[pos] in bounds:
+            dist = abs(pos - cut)
+            if dist < best_dist:
+                best_dist = dist
+                best = pos + 1
+    spoken = text[:best].strip()
+    unspoken = text[best:].strip()
+    if len(unspoken) < 4:
+        return text, ""
+    return spoken, unspoken
+
+
 class VoiceWSSession:
     def __init__(self, ws, user, store) -> None:
         self.ws = ws
@@ -242,6 +266,9 @@ class VoiceWSSession:
         self.ai_speaking = False
         self.first_audio_ts = 0.0
         self.estimated_audio_end = 0.0
+        self.turn_full_text = ""
+        self.turn_audio_total_sec = 0.0
+        self.interrupted_context: dict[str, Any] | None = None
         self.playback_clear_task: asyncio.Task | None = None
 
     async def send_json(self, obj: dict[str, Any]) -> None:
@@ -329,19 +356,13 @@ class VoiceWSSession:
             if "auto_vad" in obj:
                 self.auto_vad = bool(obj.get("auto_vad"))
             if "muted" in obj:
-                new_muted = bool(obj.get("muted"))
-                if new_muted and not self.muted:
-                    self._reset_capture_state(clear_merge=False)
-                self.muted = new_muted
+                await self._apply_mute(bool(obj.get("muted")))
             if "music_playing" in obj:
                 self.music_playing = bool(obj.get("music_playing"))
             if "client_device" in obj and str(obj.get("client_device") or "").strip():
                 self.client_device = str(obj.get("client_device")).strip()[:40]
         elif mtype == "mute":
-            new_muted = bool(obj.get("muted", True))
-            if new_muted and not self.muted:
-                self._reset_capture_state(clear_merge=False)
-            self.muted = new_muted
+            await self._apply_mute(bool(obj.get("muted", True)))
         elif mtype == "commit":
             if self.mode == "dictate":
                 await self._commit_dictation()
@@ -354,6 +375,7 @@ class VoiceWSSession:
             if self.mode == "dictate":
                 self._reset_capture_state(clear_merge=True)
             else:
+                self._record_interruption_if_unspoken()
                 old_tid = self.active_turn_id
                 await self._cancel_active_turn(stop_backend=True, abort_db=False)
                 self.ai_speaking = False
@@ -361,6 +383,7 @@ class VoiceWSSession:
                 self._reset_capture_state(clear_merge=True)
                 await self.send_json({"type": "barge_in", "turn_id": old_tid})
         elif mtype == "interrupt":
+            self._record_interruption_if_unspoken()
             old_tid = self.active_turn_id
             await self._cancel_active_turn(stop_backend=True, abort_db=False)
             self.ai_speaking = False
@@ -372,8 +395,42 @@ class VoiceWSSession:
             if tid == 0 or tid == self.active_turn_id:
                 self.ai_speaking = False
                 self.barge_sec = 0.0
+                self.interrupted_context = None
                 if self.playback_clear_task is not None and not self.playback_clear_task.done():
                     self.playback_clear_task.cancel()
+
+    async def _apply_mute(self, new_muted: bool) -> None:
+        if new_muted and not self.muted:
+            if self.mode == "call" and self.in_speech and self.utterance_pcm:
+                await self._commit_utterance(forced=True)
+            elif self.mode == "call" and self.speech_sec >= 0.06 and self.pre_roll:
+                self.utterance_pcm.extend(self.pre_roll)
+                await self._commit_utterance(forced=True)
+            else:
+                self._reset_capture_state(clear_merge=False)
+        self.muted = new_muted
+
+    def _record_interruption_if_unspoken(self) -> None:
+        if (
+            self.ai_emitted_audio
+            and self.turn_full_text
+            and self.turn_audio_total_sec > 0.5
+            and self.first_audio_ts > 0
+        ):
+            played_sec = max(0.0, time.monotonic() - self.first_audio_ts - 0.15)
+            spoken, unspoken = _split_spoken_unspoken(
+                self.turn_full_text, played_sec, self.turn_audio_total_sec
+            )
+            if unspoken:
+                self.interrupted_context = {
+                    "spoken": spoken,
+                    "unspoken": unspoken,
+                    "ts": time.monotonic(),
+                }
+                log(
+                    f"[voice-ws] user={self.user.id} 打断保留未说完 "
+                    f"spoken={spoken[:60]!r} unspoken={unspoken[:60]!r}"
+                )
 
     def _reset_capture_state(self, *, clear_merge: bool) -> None:
         self.in_speech = False
@@ -505,6 +562,7 @@ class VoiceWSSession:
             if has_voice:
                 self.barge_sec += chunk_sec
                 if self.barge_sec >= _BARGE_IN_SEC:
+                    self._record_interruption_if_unspoken()
                     old_tid = self.active_turn_id
                     await self._cancel_active_turn(stop_backend=True, abort_db=False)
                     self.ai_speaking = False
@@ -638,6 +696,7 @@ class VoiceWSSession:
                         final_text = refined
                         merged = False
                 else:
+                    self._record_interruption_if_unspoken()
                     old_tid = self.active_turn_id
                     await self._cancel_active_turn(stop_backend=True, abort_db=False)
                     self.ai_speaking = False
@@ -659,6 +718,8 @@ class VoiceWSSession:
             self.ai_speaking = False
             self.first_audio_ts = 0.0
             self.estimated_audio_end = 0.0
+            self.turn_full_text = ""
+            self.turn_audio_total_sec = 0.0
             self.active_turn_task = asyncio.create_task(
                 self._run_turn(turn_id, final_text, merged, cancel_ev)
             )
@@ -674,6 +735,8 @@ class VoiceWSSession:
         run_id = self.active_run_id
         self.active_run_id = None
         self.active_turn_text = ""
+        self.turn_full_text = ""
+        self.turn_audio_total_sec = 0.0
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -702,12 +765,27 @@ class VoiceWSSession:
                 # 兜底取最近模型
                 self.model = "openai-agent/gpt-6.2-sol"
 
-            code, resp = self.store.create_message(self.conv_id, {
+            msg_body: dict[str, Any] = {
                 "text": final_text,
                 "model": self.model,
                 "voice_mode": True,
                 "client_device": self.client_device,
-            })
+            }
+            ic = self.interrupted_context
+            self.interrupted_context = None
+            if ic and (time.monotonic() - float(ic.get("ts") or 0.0)) <= 90.0 and ic.get("unspoken"):
+                spoken_part = str(ic.get("spoken") or "").strip()
+                unspoken_part = str(ic.get("unspoken") or "").strip()
+                msg_body["system"] = (
+                    "【上一轮语音播报被打断】\n"
+                    f"你上一句实际只播到：「{spoken_part}」\n"
+                    f"还没来得及说出：「{unspoken_part}」\n"
+                    "处理规则：\n"
+                    "1. 如果用户只是插话、顺手让你做个小事（如调音量/暂停）、简短追问或让你接着说：先自然回应插话，再把没说完的核心内容自然补完（不要重复前面已经说过的）。\n"
+                    "2. 如果用户明确换了新话题或喊停：直接回应新话题，不要强行继续旧内容。"
+                )
+
+            code, resp = self.store.create_message(self.conv_id, msg_body)
             if code >= 400 or not resp.get("run_id"):
                 emsg = ((resp.get("error") or {}).get("message")) or "消息发送失败"
                 await self.send_json({"type": "error", "turn_id": turn_id, "message": emsg})
@@ -748,11 +826,14 @@ class VoiceWSSession:
                         "step_count": int(payload.get("step_count") or 0),
                     })
                 elif ev_name == "text":
+                    full_txt = payload.get("full") or ""
+                    if full_txt:
+                        self.turn_full_text = full_txt
                     await self.send_json({
                         "type": "assistant_text",
                         "turn_id": turn_id,
                         "delta": payload.get("delta") or "",
-                        "full": payload.get("full") or "",
+                        "full": full_txt,
                     })
                 elif ev_name == "audio":
                     import base64
@@ -768,6 +849,7 @@ class VoiceWSSession:
                             self.ai_speaking = True
                             self.first_audio_ts = now
                         dur = len(raw_pcm) / float(2 * max(8000, sr))
+                        self.turn_audio_total_sec += dur
                         self.estimated_audio_end = max(now, self.estimated_audio_end) + dur
                         await self.send_audio_binary(turn_id, sr, raw_pcm)
                 elif ev_name == "media":
@@ -785,13 +867,16 @@ class VoiceWSSession:
                 elif ev_name == "done":
                     saw_done = True
                     self.active_run_id = None
+                    done_content = payload.get("content") or ""
+                    if done_content:
+                        self.turn_full_text = done_content
                     await self.send_json({
                         "type": "assistant_done",
                         "turn_id": turn_id,
                         "run_id": run_id,
                         "conv_id": self.conv_id,
                         "status": payload.get("status") or "done",
-                        "content": payload.get("content") or "",
+                        "content": done_content,
                         "error": payload.get("error"),
                     })
 
