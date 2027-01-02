@@ -336,7 +336,7 @@ final class VoiceWSClient: @unchecked Sendable {
                 error: obj["error"] as? String
             ))
         case "error":
-            onEvent?(.error((obj["message"] as? String) ?? "全双工语音通道异常"))
+            onEvent?(.error((obj["message"] as? String) ?? "语音连接异常"))
         default:
             break
         }

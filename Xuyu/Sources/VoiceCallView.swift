@@ -18,16 +18,15 @@ struct VoiceCallView: View {
         }
         switch manager.phase {
         case .connecting:
-            return "正在连接麦克风…"
+            return "连接中…"
         case .listening:
-            if manager.userSpeaking { return "正在聆听你说的话…" }
-            return manager.autoVAD ? "全双工聆听中 · 随时开口" : "聆听中 · 点中间发送"
+            return manager.userSpeaking ? "聆听中…" : "聆听中"
         case .thinking(let label):
-            return label.isEmpty ? "正在思考 · 可随时补充" : "\(label) · 可随时补充"
+            return label.isEmpty ? "思考中…" : label
         case .speaking:
-            return "絮语正在说话 · 随时开口或轻点打断"
+            return "说话中"
         case .error:
-            return "麦克风不可用"
+            return "通话中断"
         }
     }
 
@@ -508,15 +507,15 @@ struct VoiceCallMiniBar: View {
         }
         switch manager.phase {
         case .connecting:
-            return "正在连接…"
+            return "连接中…"
         case .listening:
-            return manager.userSpeaking ? "正在聆听你说的话…" : "语音通话中 · 聆听中"
+            return "聆听中"
         case .thinking(let label):
-            return label.isEmpty ? "正在思考…" : label
+            return label.isEmpty ? "思考中…" : label
         case .speaking:
-            return "絮语正在说话"
+            return "说话中"
         case .error:
-            return "麦克风不可用"
+            return "通话中断"
         }
     }
 

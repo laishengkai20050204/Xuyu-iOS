@@ -108,7 +108,7 @@ extension SideChatDrawer {
                     ProgressView()
                         .controlSize(.small)
                         .tint(Theme.accent)
-                    Text("正在精修标点与术语…")
+                    Text("识别中…")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.secondaryInk)
                     Spacer()
@@ -133,7 +133,7 @@ extension SideChatDrawer {
                         text: draftBinding,
                         focused: inputFocused,
                         placeholder: isHoldRecording
-                            ? (slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消")
+                            ? (slideToCancel ? "松手取消" : "上滑取消")
                             : "临时问一句，长按说话…",
                         fontSize: 15.5,
                         maxLines: 5,
@@ -270,7 +270,7 @@ extension SideChatDrawer {
                                 Text(String(format: "%d:%02d", speech.elapsedSeconds / 60, speech.elapsedSeconds % 60))
                                     .font(.system(size: 12, weight: .medium).monospacedDigit())
                                     .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
-                                Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
+                                Text(slideToCancel ? "松手取消" : "上滑取消")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
                                     .padding(.horizontal, 9)

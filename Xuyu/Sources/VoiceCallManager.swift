@@ -1168,7 +1168,7 @@ final class VoiceCallManager {
             }
         case .closed(let reason):
             if isActive {
-                errorMessage = reason.map { "全双工连接已断开：\($0)" } ?? "全双工连接已断开，请挂断重拨。"
+                errorMessage = reason.map { "连接已断开：\($0)" } ?? "连接已断开，请挂断重拨。"
                 phase = .error(errorMessage)
             }
         }

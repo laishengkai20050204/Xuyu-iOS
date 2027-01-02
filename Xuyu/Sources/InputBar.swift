@@ -455,13 +455,13 @@ struct InputBar: View {
 
     private var inputPlaceholder: String {
         if isHoldRecording {
-            return slideToCancel ? "松手取消录音" : "正在聆听，松手精修 · 上滑取消"
+            return slideToCancel ? "松手取消" : "上滑取消"
         }
         if speech.isRecording {
-            return "正在聆听，说完点右侧 ✓ 精修…"
+            return "聆听中…"
         }
         if speech.isTranscribing {
-            return "正在精修标点与术语…"
+            return "识别中…"
         }
         return "给絮语发消息，长按说话…"
     }
@@ -537,7 +537,7 @@ struct InputBar: View {
                 .foregroundStyle(slideToCancel ? Theme.destructive : Theme.secondaryInk)
                 .frame(minWidth: 32, alignment: .trailing)
 
-            Text(slideToCancel ? "松手取消" : "松手精修 · 上滑取消")
+            Text(slideToCancel ? "松手取消" : "上滑取消")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(slideToCancel ? Color.white : Theme.secondaryInk)
                 .padding(.horizontal, 10)
@@ -600,7 +600,7 @@ struct InputBar: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel("完成录音并精修")
+            .accessibilityLabel("完成录音")
         }
         .frame(height: 34)
     }
@@ -612,7 +612,7 @@ struct InputBar: View {
                 .tint(Theme.accent)
                 .padding(.leading, 6)
 
-            Text("正在精修标点与术语…")
+            Text("识别中…")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(Theme.secondaryInk)
 
@@ -631,7 +631,7 @@ struct InputBar: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressableStyle(scale: 0.92))
-            .accessibilityLabel("跳过精修")
+            .accessibilityLabel("取消识别")
         }
         .frame(height: 34)
     }
