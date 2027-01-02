@@ -432,24 +432,48 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
 
     @tool(
         "play_music",
-        "在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接（支持后台熄屏与锁屏控制）。"
-        "mode 可选 play（默认，立即播放）或 enqueue（加入队列）。",
-        {"query": str, "mode": str},
+        "在用户手机/电脑的絮语内置播放器中搜索并播放单曲、设置或批量追加播放列表，也可同时指定播放模式（支持后台熄屏与锁屏控制）。",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "单曲：歌名、歌手+歌名、风格关键词或公开音频 URL"},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "歌单/批量：多首歌曲名列表（最多 12 首）",
+                },
+                "mode": {"type": "string", "description": "play（默认，立即播放）/ enqueue（加入队列）/ replace（替换整个播放列表）"},
+                "play_mode": {"type": "string", "description": "可选：list_loop（列表循环）/ sequence（顺序播放）/ single_loop（单曲循环）/ shuffle（随机播放）"},
+            },
+        },
     )
     async def play_music(args):
         from backend.media_player import PHONE_MEDIA
+        raw_qs = args.get("queries")
+        qs = raw_qs if isinstance(raw_qs, list) else None
         ok, msg, _track = await asyncio.to_thread(
             PHONE_MEDIA.play_music,
             inp.user_id,
             str(args.get("query") or ""),
             mode=str(args.get("mode") or "play"),
+            queries=qs,
+            play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
         )
         return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
 
     @tool(
         "control_music",
-        "控制用户手机/电脑上的絮语内置播放器。action 取 pause / resume / stop / next / prev / volume / seek / status。",
-        {"action": str, "value": float},
+        "控制用户手机/电脑上的絮语内置播放器（pause / resume / stop / next / prev / volume / seek / mode / play_index / remove / clear / status）。",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "pause / resume / stop / next / prev / volume / seek / mode / play_index / remove / clear / status"},
+                "value": {"type": "number", "description": "可选：volume 传 0~1 或 0~100；seek 传秒数；play_index / remove 传从 1 开始的序号"},
+                "play_mode": {"type": "string", "description": "可选：action=mode 时指定 list_loop / sequence / single_loop / shuffle"},
+                "query": {"type": "string", "description": "可选：action=remove 时按歌名/歌手关键词移除"},
+            },
+            "required": ["action"],
+        },
     )
     async def control_music(args):
         from backend.media_player import PHONE_MEDIA
@@ -460,6 +484,8 @@ def build_claude_xuyu_tools(agent, rec, web_search_fn):
             inp.user_id,
             str(args.get("action") or "status"),
             value=val,
+            play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
+            query=(str(args.get("query")) if args.get("query") else None),
         )
         return {"content": [{"type": "text", "text": msg}], "is_error": not ok}
 

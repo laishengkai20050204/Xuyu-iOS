@@ -1053,15 +1053,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "state": st})
 
     def r_media_control(self, query):
-        body = self._body()
-        action = str((body or {}).get("action") or "").strip().lower()
-        if action in ("play", "enqueue"):
-            q = str((body or {}).get("query") or "").strip()
-            ok, msg, track = PHONE_MEDIA.play_music(self.user.id, q, mode=action)
+        body = self._body() or {}
+        action = str(body.get("action") or "").strip().lower()
+        play_mode = str(body.get("play_mode")).strip() if body.get("play_mode") else None
+        if action in ("play", "enqueue", "replace", "set_playlist", "enqueue_batch"):
+            q = str(body.get("query") or "").strip()
+            raw_qs = body.get("queries")
+            qs = raw_qs if isinstance(raw_qs, list) else None
+            mode_arg = "enqueue" if action in ("enqueue", "enqueue_batch") else ("replace" if action in ("replace", "set_playlist") else "play")
+            ok, msg, track = PHONE_MEDIA.play_music(self.user.id, q, mode=mode_arg, queries=qs, play_mode=play_mode)
             return self._send(200 if ok else 400, {"ok": ok, "message": msg, "track": track})
-        raw_val = (body or {}).get("value")
+        raw_val = body.get("value")
         val = float(raw_val) if isinstance(raw_val, (int, float)) else None
-        ok, msg = PHONE_MEDIA.control_music(self.user.id, action, value=val)
+        q_arg = str(body.get("query")) if body.get("query") else None
+        ok, msg = PHONE_MEDIA.control_music(self.user.id, action, value=val, play_mode=play_mode, query=q_arg)
         self._send(200 if ok else 400, {"ok": ok, "message": msg})
 
     def r_list(self, query):

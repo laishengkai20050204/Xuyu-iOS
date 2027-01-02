@@ -566,25 +566,32 @@ def _build_dynamic_tool_specs(include_local_tools: bool = False) -> list[dict[st
         {
             "type": "function",
             "name": "play_music",
-            "description": "在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接（支持后台熄屏与锁屏控制）。",
+            "description": "在用户手机/电脑的絮语内置播放器中搜索并播放单曲、设置或批量追加播放列表，并可同时指定播放模式（支持后台熄屏与锁屏控制）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "歌名、歌手+歌名、音乐风格关键词，或公开音频 URL"},
-                    "mode": {"type": "string", "description": "play（默认，立即播放）或 enqueue（加入队列）"},
+                    "query": {"type": "string", "description": "单曲：歌名、歌手+歌名、风格关键词或公开音频 URL"},
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "歌单/批量：多首歌曲名列表（最多 12 首）",
+                    },
+                    "mode": {"type": "string", "description": "play（默认，立即播放）/ enqueue（加入队列）/ replace（替换整个播放列表）"},
+                    "play_mode": {"type": "string", "description": "可选：list_loop（列表循环）/ sequence（顺序播放）/ single_loop（单曲循环）/ shuffle（随机播放）"},
                 },
-                "required": ["query"],
             },
         },
         {
             "type": "function",
             "name": "control_music",
-            "description": "控制用户手机/电脑上的絮语内置播放器（pause / resume / stop / next / prev / volume / seek / status）。",
+            "description": "控制用户手机/电脑上的絮语内置播放器（pause / resume / stop / next / prev / volume / seek / mode / play_index / remove / clear / status）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "description": "pause / resume / stop / next / prev / volume / seek / status"},
-                    "value": {"type": "number", "description": "可选：volume 传 0~1 或 0~100；seek 传秒数"},
+                    "action": {"type": "string", "description": "pause / resume / stop / next / prev / volume / seek / mode / play_index / remove / clear / status"},
+                    "value": {"type": "number", "description": "可选：volume 传 0~1 或 0~100；seek 传秒数；play_index / remove 传从 1 开始的序号"},
+                    "play_mode": {"type": "string", "description": "可选：action=mode 时指定 list_loop / sequence / single_loop / shuffle"},
+                    "query": {"type": "string", "description": "可选：action=remove 时按歌名/歌手关键词移除"},
                 },
                 "required": ["action"],
             },

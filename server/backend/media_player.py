@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,7 +43,95 @@ _UA = (
 )
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-_ALLOWED_ACTIONS = {"play", "enqueue", "pause", "resume", "stop", "next", "prev", "volume", "seek", "status"}
+_ALLOWED_ACTIONS = {
+    "play", "enqueue", "set_playlist", "enqueue_batch",
+    "pause", "resume", "stop", "next", "prev", "volume", "seek", "status",
+    "mode", "play_mode", "set_mode", "play_index", "remove", "remove_track",
+    "clear", "clear_queue",
+}
+
+PLAY_MODE_LABELS: dict[str, str] = {
+    "list_loop": "列表循环",
+    "sequence": "顺序播放",
+    "single_loop": "单曲循环",
+    "shuffle": "随机播放",
+}
+
+_PLAY_MODE_ALIASES: dict[str, str] = {
+    "list_loop": "list_loop",
+    "list": "list_loop",
+    "loop": "list_loop",
+    "repeat_all": "list_loop",
+    "all": "list_loop",
+    "cycle": "list_loop",
+    "列表循环": "list_loop",
+    "循环播放": "list_loop",
+    "循环": "list_loop",
+    "全部循环": "list_loop",
+    "sequence": "sequence",
+    "sequential": "sequence",
+    "order": "sequence",
+    "ordered": "sequence",
+    "in_order": "sequence",
+    "顺序": "sequence",
+    "顺序播放": "sequence",
+    "single_loop": "single_loop",
+    "single": "single_loop",
+    "repeat_one": "single_loop",
+    "one": "single_loop",
+    "单曲": "single_loop",
+    "单曲循环": "single_loop",
+    "shuffle": "shuffle",
+    "random": "shuffle",
+    "rand": "shuffle",
+    "随机": "shuffle",
+    "随机播放": "shuffle",
+}
+
+
+def normalize_play_mode(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    return _PLAY_MODE_ALIASES.get(s) or _PLAY_MODE_ALIASES.get(str(raw).strip())
+
+
+def _normalize_queries(queries: Any) -> list[str]:
+    items: list[Any]
+    if queries is None:
+        return []
+    if isinstance(queries, str):
+        raw = queries.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else [raw]
+            except Exception:
+                items = [raw]
+        else:
+            items = [x.strip() for x in re.split(r"[\n,;；]+", raw) if x.strip()]
+    elif isinstance(queries, (list, tuple)):
+        items = list(queries)
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        s = str(it or "").strip()
+        if not s:
+            continue
+        k = " ".join(s.lower().split())
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(s)
+        if len(out) >= 12:
+            break
+    return out
 
 
 def _clean_text(raw: Any) -> str:
@@ -321,6 +410,8 @@ class _UserMediaState:
     seq: int = 0
     commands: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=64))
     client_state: dict[str, Any] = field(default_factory=dict)
+    play_mode: str = "list_loop"
+    queue: list[dict[str, Any]] = field(default_factory=list)
     updated_at: float = 0.0
 
 
@@ -468,6 +559,26 @@ class PhoneMediaManager:
             return u.seq, cmds
 
     def update_client_state(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        pm = normalize_play_mode(payload.get("play_mode"))
+        raw_queue = payload.get("queue")
+        clean_queue: list[dict[str, Any]] = []
+        if isinstance(raw_queue, list):
+            for it in raw_queue[:100]:
+                if not isinstance(it, dict):
+                    continue
+                title = _clean_text(it.get("title"))
+                tid = str(it.get("id") or "").strip()[:64]
+                if not title and not tid:
+                    continue
+                clean_queue.append({
+                    "id": tid,
+                    "title": title or "未命名音轨",
+                    "artist": _clean_text(it.get("artist")),
+                })
+        try:
+            q_idx = int(payload.get("queue_index")) if payload.get("queue_index") is not None else -1
+        except (TypeError, ValueError):
+            q_idx = -1
         st = {
             "playing": bool(payload.get("playing")),
             "title": _clean_text(payload.get("title")),
@@ -477,9 +588,18 @@ class PhoneMediaManager:
             "duration": max(0.0, float(payload.get("duration") or 0.0)),
             "volume": max(0.0, min(1.0, float(payload.get("volume") if payload.get("volume") is not None else 1.0))),
             "device": _clean_text(payload.get("device"))[:40],
+            "play_mode": pm or "",
+            "queue_index": q_idx,
+            "queue": clean_queue,
         }
         with self._lock:
             u = self._user(user_id)
+            if pm:
+                u.play_mode = pm
+            else:
+                st["play_mode"] = u.play_mode
+            if clean_queue:
+                u.queue = clean_queue
             u.client_state = st
             u.updated_at = time.time()
         return st
@@ -488,32 +608,243 @@ class PhoneMediaManager:
         with self._lock:
             u = self._user(user_id)
             out = dict(u.client_state)
+            out["play_mode"] = u.play_mode
+            out["queue"] = list(u.queue)
             out["seq"] = u.seq
             out["updated_at"] = u.updated_at
             return out
 
-    def play_music(self, user_id: str, query: str, *, mode: str = "play") -> tuple[bool, str, dict[str, Any] | None]:
-        act = "enqueue" if str(mode or "").strip().lower() == "enqueue" else "play"
+    def _track_summary(self, track: dict[str, Any]) -> dict[str, str]:
+        return {
+            "id": str(track.get("id") or ""),
+            "title": _clean_text(track.get("title")) or "未命名音轨",
+            "artist": _clean_text(track.get("artist")),
+        }
+
+    def set_playlist(
+        self,
+        user_id: str,
+        queries: list[str],
+        *,
+        replace: bool = True,
+        play_mode: str | None = None,
+        start_index: int | None = None,
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        clean_qs = _normalize_queries(queries)
+        if not clean_qs:
+            return False, "播放列表不能为空，请提供至少一首歌曲名称。", []
+
+        pm = normalize_play_mode(play_mode)
+        if play_mode and not pm:
+            return False, f"不支持的播放模式：{play_mode}（可选：list_loop / sequence / single_loop / shuffle）。", []
+
+        resolved_slots: list[dict[str, Any] | None] = [None] * len(clean_qs)
+        failed: list[str] = []
+
+        def _fetch(idx_q: tuple[int, str]) -> tuple[int, str, dict[str, Any] | None]:
+            i, q = idx_q
+            try:
+                return i, q, self.resolve_track(q)
+            except Exception as e:
+                log(f"[media] playlist resolve failed for {q!r}: {e}")
+                return i, q, None
+
+        workers = max(1, min(4, len(clean_qs)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for i, q, tr in ex.map(_fetch, enumerate(clean_qs)):
+                if tr is not None:
+                    resolved_slots[i] = tr
+                else:
+                    failed.append(q)
+
+        resolved: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for tr in resolved_slots:
+            if tr is None:
+                continue
+            tid = str(tr.get("id") or "")
+            if tid and tid in seen_ids:
+                continue
+            if tid:
+                seen_ids.add(tid)
+            resolved.append(tr)
+
+        if not resolved:
+            return False, f"未能解析到可完整播放的歌曲（失败：{'、'.join(failed)}）。", []
+
+        with self._lock:
+            u = self._user(user_id)
+            if pm:
+                u.play_mode = pm
+            summaries = [self._track_summary(t) for t in resolved]
+            if replace:
+                u.queue = summaries
+            else:
+                existing_ids = {x.get("id") for x in u.queue if x.get("id")}
+                for s in summaries:
+                    if s["id"] and s["id"] in existing_ids:
+                        continue
+                    u.queue.append(s)
+                    if s["id"]:
+                        existing_ids.add(s["id"])
+            active_mode = u.play_mode
+
+        cmd: dict[str, Any] = {
+            "action": "set_playlist" if replace else "enqueue_batch",
+            "tracks": resolved,
+        }
+        if pm:
+            cmd["play_mode"] = pm
+        if start_index is not None:
+            cmd["index"] = max(0, min(len(resolved) - 1, int(start_index)))
+        self._enqueue_cmd(user_id, cmd)
+
+        titles = "、".join(
+            f"{idx + 1}. {t['title']}" + (f"({t['artist']})" if t.get("artist") else "")
+            for idx, t in enumerate(resolved)
+        )
+        mode_lbl = PLAY_MODE_LABELS.get(active_mode, active_mode)
+        verb = "已设置播放列表" if replace else "已批量加入播放列表"
+        msg = f"{verb}（共 {len(resolved)} 首，当前{mode_lbl}）：{titles}。"
+        if failed:
+            msg += f" 未找到：{'、'.join(failed)}。"
+        return True, msg, resolved
+
+    def play_music(
+        self,
+        user_id: str,
+        query: str = "",
+        *,
+        mode: str = "play",
+        queries: list[str] | None = None,
+        play_mode: str | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        mode_l = str(mode or "play").strip().lower()
+        clean_qs = _normalize_queries(queries)
+        if clean_qs:
+            replace = mode_l not in ("enqueue", "append", "add")
+            ok, msg, tracks = self.set_playlist(user_id, clean_qs, replace=replace, play_mode=play_mode)
+            return ok, msg, (tracks[0] if tracks else None)
+
+        if mode_l in ("replace", "playlist", "set_playlist"):
+            q_one = (query or "").strip()
+            if q_one:
+                ok, msg, tracks = self.set_playlist(user_id, [q_one], replace=True, play_mode=play_mode)
+                return ok, msg, (tracks[0] if tracks else None)
+            return False, "请提供歌名或歌曲列表 queries。", None
+
+        pm = normalize_play_mode(play_mode)
+        if play_mode and not pm:
+            return False, f"不支持的播放模式：{play_mode}（可选：list_loop / sequence / single_loop / shuffle）。", None
+
+        act = "enqueue" if mode_l in ("enqueue", "append", "add") else "play"
         try:
             track = self.resolve_track(query)
         except Exception as e:
             return False, str(e), None
-        self._enqueue_cmd(user_id, {"action": act, "track": track})
+
+        with self._lock:
+            u = self._user(user_id)
+            if pm:
+                u.play_mode = pm
+            summary = self._track_summary(track)
+            if not any(x.get("id") == summary["id"] for x in u.queue if summary["id"]):
+                u.queue.append(summary)
+            active_mode = u.play_mode
+
+        cmd: dict[str, Any] = {"action": act, "track": track}
+        if pm:
+            cmd["play_mode"] = pm
+        self._enqueue_cmd(user_id, cmd)
         verb = "已加入播放队列" if act == "enqueue" else "已开始在手机上播放"
         artist_part = f" - {track['artist']}" if track.get("artist") else ""
         dur_part = f"（{track['duration'] // 60}:{track['duration'] % 60:02d}）" if track.get("duration") else ""
-        return True, f"{verb}：《{track['title']}》{artist_part}{dur_part}", track
+        mode_part = f"，{PLAY_MODE_LABELS.get(active_mode, active_mode)}" if pm else ""
+        return True, f"{verb}：《{track['title']}》{artist_part}{dur_part}{mode_part}", track
 
-    def control_music(self, user_id: str, action: str, value: float | None = None) -> tuple[bool, str]:
+    def control_music(
+        self,
+        user_id: str,
+        action: str,
+        value: float | None = None,
+        *,
+        play_mode: str | None = None,
+        query: str | None = None,
+    ) -> tuple[bool, str]:
         act = str(action or "").strip().lower()
         if act not in _ALLOWED_ACTIONS:
             return False, f"不支持的播放控制指令：{act}"
+
         if act == "status":
             st = self.get_client_state(user_id)
-            if not st.get("title"):
-                return True, "当前没有正在播放的歌曲。"
-            state_txt = "播放中" if st.get("playing") else "已暂停"
-            return True, f"当前{state_txt}：《{st['title']}》{(' - ' + st['artist']) if st.get('artist') else ''}。"
+            mode_lbl = PLAY_MODE_LABELS.get(st.get("play_mode") or "list_loop", "列表循环")
+            vol_pct = int(round(float(st.get("volume") if st.get("volume") is not None else 0.85) * 100))
+            parts: list[str] = []
+            if st.get("title"):
+                state_txt = "播放中" if st.get("playing") else "已暂停"
+                parts.append(f"当前{state_txt}：《{st['title']}》{(' - ' + st['artist']) if st.get('artist') else ''}")
+            else:
+                parts.append("当前没有正在播放的歌曲")
+            parts.append(f"模式：{mode_lbl}")
+            parts.append(f"音量：{vol_pct}%")
+            q = st.get("queue") or []
+            if q:
+                shown = q[:15]
+                items = "、".join(
+                    f"{i + 1}. {t.get('title') or '未命名'}" + (f"({t['artist']})" if t.get("artist") else "")
+                    for i, t in enumerate(shown)
+                )
+                more = f" 等共 {len(q)} 首" if len(q) > 15 else f"（共 {len(q)} 首）"
+                parts.append(f"播放列表{more}：{items}")
+            else:
+                parts.append("播放列表为空")
+            return True, "；".join(parts) + "。"
+
+        if act in ("mode", "play_mode", "set_mode"):
+            raw_mode = play_mode if play_mode is not None else query
+            pm = normalize_play_mode(raw_mode)
+            if not pm:
+                return False, "请指定有效播放模式：list_loop（列表循环）/ sequence（顺序播放）/ single_loop（单曲循环）/ shuffle（随机播放）。"
+            with self._lock:
+                self._user(user_id).play_mode = pm
+            self._enqueue_cmd(user_id, {"action": "set_mode", "play_mode": pm})
+            return True, f"已切换为{PLAY_MODE_LABELS[pm]}。"
+
+        if act == "play_index":
+            if value is None:
+                return False, "请提供要播放的曲目序号 value（从 1 开始）。"
+            idx = max(0, int(value) - 1)
+            self._enqueue_cmd(user_id, {"action": "play_index", "index": idx})
+            return True, f"已切换到播放列表第 {idx + 1} 首。"
+
+        if act in ("remove", "remove_track"):
+            q_txt = str(query or "").strip()
+            if value is not None:
+                idx = max(0, int(value) - 1)
+                with self._lock:
+                    u = self._user(user_id)
+                    removed_title = ""
+                    if 0 <= idx < len(u.queue):
+                        removed_title = u.queue.pop(idx).get("title") or ""
+                self._enqueue_cmd(user_id, {"action": "remove_track", "index": idx})
+                return True, f"已从播放列表移除第 {idx + 1} 首{f'《{removed_title}》' if removed_title else ''}。"
+            if q_txt:
+                ql = q_txt.lower()
+                with self._lock:
+                    u = self._user(user_id)
+                    u.queue = [
+                        it for it in u.queue
+                        if ql not in (it.get("title") or "").lower() and ql not in (it.get("artist") or "").lower()
+                    ]
+                self._enqueue_cmd(user_id, {"action": "remove_track", "query": q_txt})
+                return True, f"已尝试从播放列表移除包含「{q_txt}」的歌曲。"
+            return False, "移除歌曲请提供序号 value（从 1 开始）或关键词 query。"
+
+        if act in ("clear", "clear_queue"):
+            with self._lock:
+                self._user(user_id).queue = []
+            self._enqueue_cmd(user_id, {"action": "clear_queue"})
+            return True, "已清空播放列表。"
 
         cmd: dict[str, Any] = {"action": act}
         if act == "volume":

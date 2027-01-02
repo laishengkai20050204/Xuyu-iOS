@@ -241,10 +241,14 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
             return "action 必须是 save、delete 或 list。", False
 
         if tool_name == "play_music":
+            raw_qs = args.get("queries")
+            qs = raw_qs if isinstance(raw_qs, list) else None
             ok, msg, _track = PHONE_MEDIA.play_music(
                 inp.user_id,
                 str(args.get("query") or ""),
                 mode=str(args.get("mode") or "play"),
+                queries=qs,
+                play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
             )
             return msg, ok
 
@@ -255,6 +259,8 @@ def exec_codex_dynamic_tool(engine, rec, tool_name: str, arguments: Any) -> tupl
                 inp.user_id,
                 str(args.get("action") or "status"),
                 value=val,
+                play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
+                query=(str(args.get("query")) if args.get("query") else None),
             )
             return msg, ok
 

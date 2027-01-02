@@ -39,27 +39,37 @@ _FAST_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": _PLAY_MUSIC_TOOL_NAME,
             "description": (
-                "直接在用户手机/电脑的絮语内置播放器中搜索并播放歌曲、纯音乐或公开音频链接。"
-                "用户说“放一首歌/播放周杰伦的晴天/来点轻音乐/把这首加入队列”时直接调用此工具。"
+                "直接在用户手机/电脑的絮语内置播放器中搜索并播放单曲、设置或批量追加播放列表，也可同时指定播放模式。"
+                "用户说“放一首歌/播放周杰伦的晴天/帮我排个歌单/随机放几首周杰伦的歌/把这首加入队列”时直接调用此工具。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "歌曲名、歌手+歌名、音乐风格关键词，或公开音频 URL。",
+                        "description": "单曲模式：歌曲名、歌手+歌名、风格关键词或公开音频 URL。",
+                    },
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "歌单/批量模式：多首歌曲名列表（最多 12 首，如 [\"晴天 周杰伦\", \"七里香 周杰伦\"]）。",
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["play", "enqueue"],
-                        "description": "play 立即播放（默认），enqueue 加入播放队列。",
+                        "enum": ["play", "enqueue", "replace"],
+                        "description": "play 立即播放（默认），enqueue 追加到播放列表，replace 用新歌单替换整个播放列表。",
+                    },
+                    "play_mode": {
+                        "type": "string",
+                        "enum": ["list_loop", "sequence", "single_loop", "shuffle"],
+                        "description": "可选：同时设置播放模式（list_loop 列表循环、sequence 顺序播放、single_loop 单曲循环、shuffle 随机播放）。",
                     },
                     "spoken_ack": {
                         "type": "string",
-                        "description": "立刻说给用户听的一句简短自然口语（如“好呀，我这就给你放晴天。”）。",
+                        "description": "立刻说给用户听的一句简短自然口语（如“好呀，我这就给你排好歌单。”）。",
                     },
                 },
-                "required": ["query", "spoken_ack"],
+                "required": ["spoken_ack"],
             },
         },
     },
@@ -67,22 +77,31 @@ _FAST_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": _CONTROL_MUSIC_TOOL_NAME,
-            "description": "控制用户手机/电脑上的絮语内置播放器（暂停、继续、停止、上一首、下一首、调音量、查当前歌曲）。",
+            "description": "控制用户手机/电脑上的絮语内置播放器（暂停、继续、停止、上下首、调音量、跳转进度、切换播放模式、按序号播放、移除歌曲、清空列表、查看状态与歌单）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["pause", "resume", "stop", "next", "prev", "volume", "seek", "status"],
+                        "enum": ["pause", "resume", "stop", "next", "prev", "volume", "seek", "mode", "play_index", "remove", "clear", "status"],
                         "description": "播放控制动作。",
                     },
                     "value": {
                         "type": "number",
-                        "description": "可选：volume 时传 0~1 或 0~100；seek 时传秒数。",
+                        "description": "可选：volume 传 0~1 或 0~100；seek 传秒数；play_index / remove 传从 1 开始的序号。",
+                    },
+                    "play_mode": {
+                        "type": "string",
+                        "enum": ["list_loop", "sequence", "single_loop", "shuffle"],
+                        "description": "可选：action=mode 时指定播放模式（list_loop 列表循环 / sequence 顺序播放 / single_loop 单曲循环 / shuffle 随机播放）。",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "可选：action=remove 时按歌名/歌手关键词移除。",
                     },
                     "spoken_ack": {
                         "type": "string",
-                        "description": "立刻说给用户听的一句简短确认（如“好，已暂停。”）。",
+                        "description": "立刻说给用户听的一句简短确认（如“好，已切到随机播放。”）。",
                     },
                 },
                 "required": ["action", "spoken_ack"],
@@ -529,23 +548,30 @@ class VoiceFastEngine(AgentEngine):
                 self._mutate(rec, _start_media)
 
                 if tname == _PLAY_MUSIC_TOOL_NAME:
+                    raw_qs = args.get("queries")
+                    qs = raw_qs if isinstance(raw_qs, list) else None
                     ok, msg, _track = await asyncio.to_thread(
                         PHONE_MEDIA.play_music,
                         rec.inp.user_id,
                         str(args.get("query") or ""),
                         mode=str(args.get("mode") or "play"),
+                        queries=qs,
+                        play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
                     )
                     extra_text = "" if ok else msg
                 else:
                     raw_val = args.get("value")
                     val = float(raw_val) if isinstance(raw_val, (int, float)) else None
+                    act_name = str(args.get("action") or "pause")
                     ok, msg = await asyncio.to_thread(
                         PHONE_MEDIA.control_music,
                         rec.inp.user_id,
-                        str(args.get("action") or "pause"),
+                        act_name,
                         value=val,
+                        play_mode=(str(args.get("play_mode")) if args.get("play_mode") else None),
+                        query=(str(args.get("query")) if args.get("query") else None),
                     )
-                    extra_text = msg if (str(args.get("action") or "").lower() == "status" or not ok) else ""
+                    extra_text = msg if (act_name.lower() == "status" or not ok) else ""
 
                 step_done = dict(step_item)
                 step_done["running"] = False

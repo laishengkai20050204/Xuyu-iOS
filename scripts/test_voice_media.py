@@ -66,6 +66,73 @@ class TestVoiceAndMedia(unittest.TestCase):
         self.assertTrue(media_player._is_full_audio(3_157_877, 197))
         self.assertTrue(media_player._is_full_audio(8_100_863, 506))
 
+    def test_normalize_play_mode_aliases(self) -> None:
+        self.assertEqual(media_player.normalize_play_mode("shuffle"), "shuffle")
+        self.assertEqual(media_player.normalize_play_mode("随机播放"), "shuffle")
+        self.assertEqual(media_player.normalize_play_mode("order"), "sequence")
+        self.assertEqual(media_player.normalize_play_mode("顺序"), "sequence")
+        self.assertEqual(media_player.normalize_play_mode("repeat_one"), "single_loop")
+        self.assertEqual(media_player.normalize_play_mode("单曲循环"), "single_loop")
+        self.assertEqual(media_player.normalize_play_mode("loop"), "list_loop")
+        self.assertEqual(media_player.normalize_play_mode("列表循环"), "list_loop")
+        self.assertIsNone(media_player.normalize_play_mode("invalid_xyz"))
+
+    def test_playlist_and_play_modes(self) -> None:
+        mgr = media_player.PhoneMediaManager()
+        fake_db = {
+            "晴天": {"id": "t1", "title": "晴天", "artist": "周杰伦", "duration": 269, "cover_url": "", "source": "kuwo", "mime": "audio/mpeg", "stream_path": "/v2/media/stream/t1"},
+            "七里香": {"id": "t2", "title": "七里香", "artist": "周杰伦", "duration": 299, "cover_url": "", "source": "kuwo", "mime": "audio/mpeg", "stream_path": "/v2/media/stream/t2"},
+            "稻香": {"id": "t3", "title": "稻香", "artist": "周杰伦", "duration": 223, "cover_url": "", "source": "kuwo", "mime": "audio/mpeg", "stream_path": "/v2/media/stream/t3"},
+        }
+        def fake_resolve(q: str):
+            if q in fake_db:
+                return dict(fake_db[q])
+            raise RuntimeError(f"not found: {q}")
+        mgr.resolve_track = fake_resolve  # type: ignore[method-assign]
+
+        ok, msg, tracks = mgr.set_playlist("u_pl", ["晴天", "七里香", "不存在"], replace=True, play_mode="随机播放")
+        self.assertTrue(ok)
+        self.assertEqual(len(tracks), 2)
+        self.assertIn("随机播放", msg)
+        self.assertIn("不存在", msg)
+
+        ok_enq, _, enq_tracks = mgr.play_music("u_pl", mode="enqueue", queries=["稻香"])
+        self.assertTrue(ok_enq)
+        self.assertEqual([t["id"] for t in enq_tracks] if isinstance(enq_tracks, list) else [enq_tracks["id"]], ["t3"])
+
+        ok_m, msg_m = mgr.control_music("u_pl", "mode", play_mode="顺序播放")
+        self.assertTrue(ok_m)
+        self.assertIn("顺序播放", msg_m)
+
+        ok_pi, _ = mgr.control_music("u_pl", "play_index", value=2)
+        self.assertTrue(ok_pi)
+
+        ok_st, st_msg = mgr.control_music("u_pl", "status")
+        self.assertTrue(ok_st)
+        self.assertIn("顺序播放", st_msg)
+        self.assertIn("晴天", st_msg)
+        self.assertIn("七里香", st_msg)
+        self.assertIn("稻香", st_msg)
+
+        ok_rm, _ = mgr.control_music("u_pl", "remove", value=2)
+        self.assertTrue(ok_rm)
+        self.assertEqual(len(mgr.get_client_state("u_pl")["queue"]), 2)
+
+        ok_clr, _ = mgr.control_music("u_pl", "clear")
+        self.assertTrue(ok_clr)
+        self.assertEqual(len(mgr.get_client_state("u_pl")["queue"]), 0)
+
+        seq, cmds = mgr.get_commands_after("u_pl", 0)
+        self.assertEqual(seq, 6)
+        self.assertEqual(
+            [c["action"] for c in cmds],
+            ["set_playlist", "enqueue_batch", "set_mode", "play_index", "remove_track", "clear_queue"],
+        )
+        self.assertEqual(cmds[0]["play_mode"], "shuffle")
+        self.assertEqual(cmds[2]["play_mode"], "sequence")
+        self.assertEqual(cmds[3]["index"], 1)
+        self.assertEqual(cmds[4]["index"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

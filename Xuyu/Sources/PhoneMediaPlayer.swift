@@ -4,18 +4,62 @@ import MediaPlayer
 import SwiftUI
 import UIKit
 
+enum MediaPlayMode: String, CaseIterable, Sendable {
+    case listLoop = "list_loop"
+    case sequence = "sequence"
+    case singleLoop = "single_loop"
+    case shuffle = "shuffle"
+
+    var label: String {
+        switch self {
+        case .listLoop: return "列表循环"
+        case .sequence: return "顺序播放"
+        case .singleLoop: return "单曲循环"
+        case .shuffle: return "随机播放"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .listLoop: return "repeat"
+        case .sequence: return "arrow.right.to.line"
+        case .singleLoop: return "repeat.1"
+        case .shuffle: return "shuffle"
+        }
+    }
+
+    static func parse(_ raw: String?) -> MediaPlayMode? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
+        case "list_loop", "list", "loop", "repeat_all", "all", "cycle", "列表循环", "循环":
+            return .listLoop
+        case "sequence", "sequential", "order", "ordered", "in_order", "顺序", "顺序播放":
+            return .sequence
+        case "single_loop", "single", "repeat_one", "one", "单曲", "单曲循环":
+            return .singleLoop
+        case "shuffle", "random", "rand", "随机", "随机播放":
+            return .shuffle
+        default:
+            return nil
+        }
+    }
+}
+
 /// 絮语内置流媒体音乐播放器（Option A）：
-/// - 支持智能体通过 `play_music` / `control_music` 直接下发播放/切歌/暂停/调音量指令；
+/// - 支持智能体通过 `play_music` / `control_music` 直接下发单曲、播放列表、播放模式、切歌/暂停/调音量指令；
 /// - 支持后台熄屏播放（UIBackgroundModes: audio）+ 锁屏封面/进度条/AirPods 切歌；
 /// - 通话期间与 VoiceCallManager 协同：不抢占 `.playAndRecord` 会话，说话期间自动压低音量（ducking）。
 @MainActor
 @Observable
 final class PhoneMediaPlayer {
     static let shared = PhoneMediaPlayer()
+    private static let playModeKey = "xuyu_media_play_mode"
 
     var currentTrack: MediaTrackDTO? = nil
     var queue: [MediaTrackDTO] = []
     var currentIndex: Int = -1
+    var playMode: MediaPlayMode = .listLoop
     var isPlaying: Bool = false {
         didSet {
             if oldValue != isPlaying {
@@ -39,6 +83,7 @@ final class PhoneMediaPlayer {
     private var voiceAISpeaking = false
     private var deferredTrack: MediaTrackDTO? = nil
     private var deferredBaseURL: String = ""
+    private var playHistory: [String] = []
 
     private var lastAppliedSeq: Int = -1
     private var syncTask: Task<Void, Never>?
@@ -47,6 +92,10 @@ final class PhoneMediaPlayer {
     fileprivate var currentBaseURL: String { activeConfig?.baseURL ?? SettingsStore.defaultServer }
 
     private init() {
+        if let saved = UserDefaults.standard.string(forKey: Self.playModeKey),
+           let parsed = MediaPlayMode(rawValue: saved) {
+            playMode = parsed
+        }
         setupRemoteCommandsIfNeeded()
     }
 
@@ -145,6 +194,10 @@ final class PhoneMediaPlayer {
         for cmd in commands.sorted(by: { $0.seq < $1.seq }) {
             if cmd.seq <= lastAppliedSeq { continue }
             lastAppliedSeq = cmd.seq
+            if let pm = MediaPlayMode.parse(cmd.play_mode) {
+                playMode = pm
+                UserDefaults.standard.set(pm.rawValue, forKey: Self.playModeKey)
+            }
             switch cmd.action {
             case "play":
                 if let track = cmd.track {
@@ -164,11 +217,69 @@ final class PhoneMediaPlayer {
                 }
             case "enqueue":
                 if let track = cmd.track {
-                    queue.append(track)
+                    if !queue.contains(where: { $0.id == track.id }) {
+                        queue.append(track)
+                    }
                     if currentTrack == nil {
                         playNow(track: track, baseURL: baseURL)
+                    } else {
+                        maybeReportState(force: true)
                     }
                 }
+            case "set_playlist":
+                if let tracks = cmd.tracks, !tracks.isEmpty {
+                    queue = tracks
+                    playHistory.removeAll()
+                    let targetIdx: Int
+                    if let idx = cmd.index, idx >= 0, idx < tracks.count {
+                        targetIdx = idx
+                    } else if playMode == .shuffle && tracks.count > 1 {
+                        targetIdx = Int.random(in: 0..<tracks.count)
+                    } else {
+                        targetIdx = 0
+                    }
+                    let startTrack = tracks[targetIdx]
+                    if voiceCallActive && voiceAISpeaking {
+                        deferredTrack = startTrack
+                        deferredBaseURL = baseURL
+                        currentTrack = startTrack
+                        currentIndex = targetIdx
+                        maybeReportState(force: true)
+                    } else {
+                        playNow(track: startTrack, baseURL: baseURL, recordHistory: false)
+                    }
+                }
+            case "enqueue_batch":
+                if let tracks = cmd.tracks, !tracks.isEmpty {
+                    let wasEmpty = (currentTrack == nil)
+                    for t in tracks where !queue.contains(where: { $0.id == t.id }) {
+                        queue.append(t)
+                    }
+                    if wasEmpty, let first = queue.first {
+                        playNow(track: first, baseURL: baseURL, recordHistory: false)
+                    } else {
+                        maybeReportState(force: true)
+                    }
+                }
+            case "set_mode":
+                maybeReportState(force: true)
+            case "play_index":
+                if let idx = cmd.index {
+                    playAt(index: idx, baseURL: baseURL)
+                }
+            case "remove_track":
+                if let idx = cmd.index, idx >= 0, idx < queue.count {
+                    removeTrack(at: idx)
+                } else if let q = cmd.query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !q.isEmpty {
+                    let matches = queue.enumerated().filter {
+                        $0.element.title.lowercased().contains(q) || $0.element.artist.lowercased().contains(q)
+                    }.map(\.offset)
+                    for i in matches.reversed() {
+                        removeTrack(at: i)
+                    }
+                }
+            case "clear_queue":
+                clearQueue()
             case "pause":
                 pause()
             case "resume":
@@ -195,12 +306,69 @@ final class PhoneMediaPlayer {
 
     // MARK: - 播放控制
 
-    func playNow(track: MediaTrackDTO, baseURL: String) {
+    func setPlayMode(_ mode: MediaPlayMode) {
+        playMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.playModeKey)
+        maybeReportState(force: true)
+    }
+
+    func playAt(index: Int, baseURL: String) {
+        guard index >= 0, index < queue.count else { return }
+        playNow(track: queue[index], baseURL: baseURL)
+    }
+
+    func removeTrack(at index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        let removed = queue.remove(at: index)
+        playHistory.removeAll { $0 == removed.id }
+        if queue.isEmpty {
+            stopAndDismiss()
+            return
+        }
+        if index == currentIndex {
+            let nextIdx = min(index, queue.count - 1)
+            let base = activeConfig?.baseURL ?? SettingsStore.defaultServer
+            if isPlaying {
+                playNow(track: queue[nextIdx], baseURL: base, recordHistory: false)
+            } else {
+                currentIndex = nextIdx
+                currentTrack = queue[nextIdx]
+                maybeReportState(force: true)
+            }
+        } else if index < currentIndex {
+            currentIndex -= 1
+            maybeReportState(force: true)
+        } else {
+            maybeReportState(force: true)
+        }
+    }
+
+    func clearQueue() {
+        queue.removeAll()
+        playHistory.removeAll()
+        currentIndex = -1
+        stopAndDismiss()
+    }
+
+    private func pickRandomIndex(excluding current: Int) -> Int {
+        guard queue.count > 1 else { return 0 }
+        let candidates = queue.indices.filter { $0 != current }
+        return candidates.randomElement() ?? 0
+    }
+
+    func playNow(track: MediaTrackDTO, baseURL: String, recordHistory: Bool = true) {
         guard let url = resolveStreamURL(track.stream_path, baseURL: baseURL) else {
             errorMessage = "音频地址无效。"
             return
         }
         errorMessage = ""
+
+        if recordHistory, let prev = currentTrack, prev.id != track.id {
+            playHistory.append(prev.id)
+            if playHistory.count > 40 {
+                playHistory.removeFirst(playHistory.count - 40)
+            }
+        }
 
         if !voiceCallActive {
             let session = AVAudioSession.sharedInstance()
@@ -293,7 +461,12 @@ final class PhoneMediaPlayer {
 
     func next() {
         guard !queue.isEmpty, let base = activeConfig?.baseURL else { return }
-        let nextIdx = (currentIndex + 1) % queue.count
+        let nextIdx: Int
+        if playMode == .shuffle && queue.count > 1 {
+            nextIdx = pickRandomIndex(excluding: currentIndex)
+        } else {
+            nextIdx = (currentIndex + 1) % queue.count
+        }
         playNow(track: queue[nextIdx], baseURL: base)
     }
 
@@ -303,8 +476,16 @@ final class PhoneMediaPlayer {
             seek(to: 0)
             return
         }
+        if playMode == .shuffle {
+            while let lastID = playHistory.popLast() {
+                if let idx = queue.firstIndex(where: { $0.id == lastID }) {
+                    playNow(track: queue[idx], baseURL: base, recordHistory: false)
+                    return
+                }
+            }
+        }
         let prevIdx = (currentIndex - 1 + queue.count) % queue.count
-        playNow(track: queue[prevIdx], baseURL: base)
+        playNow(track: queue[prevIdx], baseURL: base, recordHistory: false)
     }
 
     func seek(to seconds: Double) {
@@ -343,14 +524,37 @@ final class PhoneMediaPlayer {
     }
 
     private func handleTrackEnded() {
-        if queue.count > 1 && currentIndex + 1 < queue.count, let base = activeConfig?.baseURL {
-            playNow(track: queue[currentIndex + 1], baseURL: base)
-        } else {
-            isPlaying = false
+        let base = activeConfig?.baseURL ?? SettingsStore.defaultServer
+        switch playMode {
+        case .singleLoop:
             position = 0
             player?.seek(to: .zero)
+            player?.play()
+            isPlaying = true
             updateNowPlayingInfo()
             maybeReportState(force: true)
+        case .shuffle:
+            if queue.count > 1 {
+                let nextIdx = pickRandomIndex(excluding: currentIndex)
+                playNow(track: queue[nextIdx], baseURL: base)
+            } else if let cur = currentTrack {
+                playNow(track: cur, baseURL: base, recordHistory: false)
+            }
+        case .listLoop:
+            if !queue.isEmpty {
+                let nextIdx = (currentIndex + 1) % queue.count
+                playNow(track: queue[nextIdx], baseURL: base)
+            }
+        case .sequence:
+            if queue.count > 1 && currentIndex + 1 < queue.count {
+                playNow(track: queue[currentIndex + 1], baseURL: base)
+            } else {
+                isPlaying = false
+                position = 0
+                player?.seek(to: .zero)
+                updateNowPlayingInfo()
+                maybeReportState(force: true)
+            }
         }
     }
 
@@ -448,7 +652,10 @@ final class PhoneMediaPlayer {
             position: position,
             duration: duration,
             volume: Double(volume),
-            device: UIDevice.current.name
+            device: UIDevice.current.name,
+            play_mode: playMode.rawValue,
+            queue_index: currentIndex,
+            queue: queue.prefix(100).map { MediaQueueSummaryItem(id: $0.id, title: $0.title, artist: $0.artist) }
         )
         Task {
             await BackendAPI.reportMediaState(body, config: cfg)
@@ -666,13 +873,35 @@ struct NowPlayingSheet: View {
                         }
                         .padding(.horizontal, 20)
 
-                        HStack(spacing: 38) {
+                        HStack(spacing: 28) {
+                            Menu {
+                                ForEach(MediaPlayMode.allCases, id: \.self) { m in
+                                    Button {
+                                        Haptics.selection()
+                                        media.setPlayMode(m)
+                                    } label: {
+                                        if m == media.playMode {
+                                            Label(m.label, systemImage: "checkmark")
+                                        } else {
+                                            Label(m.label, systemImage: m.icon)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: media.playMode.icon)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .frame(width: 36, height: 36)
+                                    .background(Theme.surfaceSubtle, in: Circle())
+                            }
+                            .accessibilityLabel("播放模式：\(media.playMode.label)")
+
                             Button {
                                 Haptics.selection()
                                 media.prev()
                             } label: {
                                 Image(systemName: "backward.fill")
-                                    .font(.system(size: 22))
+                                    .font(.system(size: 21))
                                     .foregroundStyle(Theme.ink)
                             }
                             .buttonStyle(.plain)
@@ -694,10 +923,13 @@ struct NowPlayingSheet: View {
                                 media.next()
                             } label: {
                                 Image(systemName: "forward.fill")
-                                    .font(.system(size: 22))
+                                    .font(.system(size: 21))
                                     .foregroundStyle(Theme.ink)
                             }
                             .buttonStyle(.plain)
+
+                            Color.clear
+                                .frame(width: 36, height: 36)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -738,12 +970,6 @@ struct NowPlayingSheet: View {
                                     .foregroundStyle(Theme.tertiaryInk)
                                     .frame(width: 22, alignment: .trailing)
                             }
-
-                            if media.isVoiceCallActive {
-                                Text("通话中 AI 说话时会自动轻声闪避")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Theme.tertiaryInk)
-                            }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
@@ -754,46 +980,74 @@ struct NowPlayingSheet: View {
                         }
                         .padding(.horizontal, 20)
 
-                        if media.queue.count > 1 {
+                        if !media.queue.isEmpty {
                             VStack(alignment: .leading, spacing: 0) {
-                                Text("播放队列（\(media.queue.count)）")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(Theme.secondaryInk)
-                                    .padding(.horizontal, 14)
-                                    .padding(.top, 12)
-                                    .padding(.bottom, 6)
+                                HStack {
+                                    Text("播放列表（\(media.queue.count)）· \(media.playMode.label)")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(Theme.secondaryInk)
+                                    Spacer()
+                                    Button("清空") {
+                                        Haptics.tap()
+                                        media.clearQueue()
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.tertiaryInk)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 12)
+                                .padding(.bottom, 6)
 
                                 ForEach(Array(media.queue.enumerated()), id: \.element.id) { idx, qTrack in
-                                    Button {
-                                        media.playNow(track: qTrack, baseURL: media.currentBaseURL)
-                                    } label: {
-                                        HStack {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(qTrack.title)
-                                                    .font(.system(size: 14, weight: idx == media.currentIndex ? .semibold : .regular))
-                                                    .foregroundStyle(idx == media.currentIndex ? Theme.accent : Theme.ink)
-                                                    .lineLimit(1)
-                                                if !qTrack.artist.isEmpty {
-                                                    Text(qTrack.artist)
-                                                        .font(.system(size: 12))
-                                                        .foregroundStyle(Theme.tertiaryInk)
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            media.playAt(index: idx, baseURL: media.currentBaseURL)
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Text("\(idx + 1)")
+                                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                                    .foregroundStyle(idx == media.currentIndex ? Theme.accent : Theme.tertiaryInk)
+                                                    .frame(width: 18, alignment: .center)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(qTrack.title)
+                                                        .font(.system(size: 14, weight: idx == media.currentIndex ? .semibold : .regular))
+                                                        .foregroundStyle(idx == media.currentIndex ? Theme.accent : Theme.ink)
                                                         .lineLimit(1)
+                                                    if !qTrack.artist.isEmpty {
+                                                        Text(qTrack.artist)
+                                                            .font(.system(size: 12))
+                                                            .foregroundStyle(Theme.tertiaryInk)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                Spacer()
+                                                if idx == media.currentIndex {
+                                                    Image(systemName: "waveform")
+                                                        .font(.system(size: 12))
+                                                        .foregroundStyle(Theme.accent)
                                                 }
                                             }
-                                            Spacer()
-                                            if idx == media.currentIndex {
-                                                Image(systemName: "waveform")
-                                                    .foregroundStyle(Theme.accent)
-                                            }
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            Haptics.selection()
+                                            media.removeTrack(at: idx)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Theme.tertiaryInk)
+                                                .frame(width: 24, height: 24)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("移除 \(qTrack.title)")
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
 
                                     if idx < media.queue.count - 1 {
-                                        Divider().padding(.leading, 14)
+                                        Divider().padding(.leading, 42)
                                     }
                                 }
                             }

@@ -40,13 +40,23 @@ struct MediaCommandDTO: Decodable, Sendable, Equatable {
     let seq: Int
     let action: String
     let track: MediaTrackDTO?
+    let tracks: [MediaTrackDTO]?
     let volume: Double?
     let position: Double?
+    let play_mode: String?
+    let index: Int?
+    let query: String?
 }
 
 struct MediaCommandsResponse: Decodable, Sendable {
     let seq: Int
     let commands: [MediaCommandDTO]
+}
+
+struct MediaQueueSummaryItem: Encodable, Sendable {
+    let id: String
+    let title: String
+    let artist: String
 }
 
 struct MediaStateBody: Encodable, Sendable {
@@ -58,6 +68,9 @@ struct MediaStateBody: Encodable, Sendable {
     let duration: Double
     let volume: Double
     let device: String
+    let play_mode: String
+    let queue_index: Int
+    let queue: [MediaQueueSummaryItem]
 }
 
 private struct MediaStateResp: Decodable {
